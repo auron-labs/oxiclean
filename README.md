@@ -108,10 +108,14 @@ $ oxiclean -A -y
   `settings.gradle.kts`, `build.gradle`, or `build.gradle.kts`
 - Terragrunt `.terragrunt-cache` directories belonging to the nearest
   `terragrunt.hcl`
+- Dart `.dart_tool` directories belonging to the nearest `pubspec.yaml`
+- Zig `.zig-cache` and `zig-out` directories belonging to the nearest `build.zig`
+- Swift `.build` directories belonging to the nearest `Package.swift`
 - Shared `dist` directories use the nearest Node or Python marker; a `dist`
   without one is preserved
-- Same-named `vendor`, `.gradle`, and `.terragrunt-cache` directories without
-  their exact supporting marker are preserved
+- Same-named `vendor`, `.gradle`, `.terragrunt-cache`, `.dart_tool`, `.zig-cache`,
+  `zig-out`, and `.build` directories without their exact supporting marker are
+  preserved; `.build` is Swift-only
 - Only artifacts older than `--projects-min-age` are eligible; the default is 7
   complete days
 
@@ -220,8 +224,8 @@ oxiclean --projects-root ~/src --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14 --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14
 
-# Node, Python, Cargo, Composer, Gradle, and Terragrunt artifacts are handled
-# together in one tree
+# Node, Python, Cargo, Composer, Gradle, Terragrunt, Dart, Zig, and Swift
+# artifacts are handled together in one tree
 oxiclean --projects-root ~/src/workspaces --dry-run --json | jq .projects
 ```
 
@@ -383,13 +387,13 @@ image swaps, not the package manager — while user-level cleanup still runs.
 **Project cleanup is deliberately separate.** `--projects-root` is opt-in and
 is not enabled by `--all`. It never escalates privileges. The canonical root is
 the containment boundary, and the filesystem root, your home directory, and
-protected system subtrees are rejected as roots. Nested Node and Python projects
-own artifacts through their nearest exact supporting marker; a same-directory
-Node and Python marker pair uses `package.json` as the deterministic `dist`
-identity marker. Composer, Gradle, and Terragrunt use only their exact markers
-for `vendor`, `.gradle`, and `.terragrunt-cache`; unowned names are preserved.
-Uncertain descendants are preserved and reported instead of being forcefully
-removed.
+protected system subtrees are rejected as roots. Nested projects own artifacts
+through their nearest exact supporting marker; a same-directory Node and Python
+marker pair uses `package.json` as the deterministic `dist` identity marker.
+Composer, Gradle, Terragrunt, Dart, Zig, and Swift use only their exact markers
+for their listed artifact families. In particular, `.build` is claimed only by
+`Package.swift`; unowned names are preserved. Uncertain descendants are
+preserved and reported instead of being forcefully removed.
 
 **HDD warning.** If your root filesystem lives on a spinning disk, you'll see a heads-up at startup that cleanup may take a while. Reading directory sizes on an HDD with millions of small files (looking at you, `~/.cargo/registry`) is genuinely slow. Not a bug, just physics.
 
@@ -461,10 +465,11 @@ they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
 selecting a HuggingFace/torch model cache for deletion, and never claiming a
 model can be cleaned with `--dev` (it can't); `--all` never enabling
 `--dev`/`--trim` or project cleanup; project roots,
-Cargo/Node/Python/Composer/Gradle/Terragrunt ownership, exact artifact allowlists,
-shared `dist` mapping, relative reports, dry-runs, recent artifacts, quiet
-output, JSON status, and no-privilege project runs staying within their
-contracts; trizen's clean staying scoped to the AUR cache
+Cargo/Node/Python/Composer/Gradle/Terragrunt/Dart/Zig/Swift ownership, exact
+artifact allowlists, shared `dist` mapping, Swift-only `.build`, relative
+reports, dry-runs, recent artifacts, quiet output, JSON status, and no-privilege
+project runs staying within their contracts; trizen's clean staying scoped to
+the AUR cache
 so a plain run can't wipe every cached pacman package; aura's prune lists never
 naming `snapshots/` (saved restore points) or `hashes/` (build bookkeeping), and
 its cache dir never being wiped wholesale in either mode; deferring an AUR

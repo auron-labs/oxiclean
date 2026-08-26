@@ -685,6 +685,162 @@ fn test_projects_composer_gradle_terragrunt_json_order_and_deletion() {
 }
 
 #[test]
+fn test_projects_dart_zig_swift_json_dry_run_and_deletion() {
+    let root = temp_root("dart_zig_swift");
+    let dart = marker_project(&root, "dart", "pubspec.yaml");
+    let dart_tool = old_artifact(&dart, ".dart_tool");
+    let swift = marker_project(&root, "swift", "Package.swift");
+    let swift_build = old_artifact(&swift, ".build");
+    let zig = marker_project(&root, "zig", "build.zig");
+    let zig_cache = old_artifact(&zig, ".zig-cache");
+    let zig_out = old_artifact(&zig, "zig-out");
+    let expected_paths = [
+        "dart/.dart_tool",
+        "swift/.build",
+        "zig/.zig-cache",
+        "zig/zig-out",
+    ];
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--projects-min-age",
+            "7",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .lines()
+            .count(),
+        1
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_json_report_shape(&json);
+    assert_projects_shape(&json["projects"]);
+    assert_eq!(json["projects"]["status"], "ok");
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), expected_paths.len());
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected_paths.to_vec()
+    );
+    for candidate in candidates {
+        assert_candidate_shape(candidate);
+        assert_eq!(candidate["status"], "would_remove");
+        assert!(candidate["reason"].is_null());
+        assert!(candidate["bytes"].as_u64().unwrap() > 0);
+    }
+    assert_eq!(
+        json["operations"]["projects"],
+        candidates
+            .iter()
+            .map(|candidate| candidate["bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    assert_eq!(json["total_freed_bytes"], json["operations"]["projects"]);
+    assert!(dart_tool.exists() && swift_build.exists() && zig_cache.exists() && zig_out.exists());
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--projects-min-age",
+            "7",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("dart/.dart_tool"));
+    assert!(stdout.contains("removed"));
+    assert!(
+        !dart_tool.exists() && !swift_build.exists() && !zig_cache.exists() && !zig_out.exists()
+    );
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_dart_zig_swift_nested_ownership_and_swift_only_build() {
+    let root = temp_root("nested_dart_zig_swift");
+    let outer = marker_project(&root, "outer", "pubspec.yaml");
+    let outer_dart_tool = old_artifact(&outer, ".dart_tool");
+    let foreign = marker_project(&outer, "foreign", "pubspec.yaml");
+    let foreign_build = old_artifact(&foreign, ".build");
+
+    let nested = marker_project(&outer, "nested", "pubspec.yaml");
+    let nested_dart_tool = old_artifact(&nested, ".dart_tool");
+    let nested_swift = marker_project(&nested, "swift", "Package.swift");
+    let nested_swift_build = old_artifact(&nested_swift, ".build");
+    let nested_zig = marker_project(&nested, "zig", "build.zig");
+    let nested_zig_cache = old_artifact(&nested_zig, ".zig-cache");
+    let nested_zig_out = old_artifact(&nested_zig, "zig-out");
+    let expected_paths = [
+        "outer/.dart_tool",
+        "outer/foreign/.build",
+        "outer/nested/.dart_tool",
+        "outer/nested/swift/.build",
+        "outer/nested/zig/.zig-cache",
+        "outer/nested/zig/zig-out",
+    ];
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["projects"]["status"], "ok");
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected_paths.to_vec()
+    );
+    let foreign_candidate = candidates
+        .iter()
+        .find(|candidate| candidate["path"] == "outer/foreign/.build")
+        .unwrap();
+    assert_eq!(foreign_candidate["status"], "skipped");
+    assert_eq!(foreign_candidate["reason"], "artifact_guard_failed");
+    for candidate in candidates {
+        if candidate["path"] != "outer/foreign/.build" {
+            assert_eq!(candidate["status"], "would_remove");
+            assert!(candidate["reason"].is_null());
+        }
+    }
+    assert_eq!(
+        json["operations"]["projects"],
+        candidates
+            .iter()
+            .filter(|candidate| candidate["status"] == "would_remove")
+            .map(|candidate| candidate["bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    assert!(outer_dart_tool.exists());
+    assert!(foreign_build.exists());
+    assert!(nested_dart_tool.exists());
+    assert!(nested_swift_build.exists());
+    assert!(nested_zig_cache.exists() && nested_zig_out.exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn test_projects_new_families_git_uncertainty_is_reported_and_exits_one() {
     let root = temp_root("new_family_git_uncertainty");
     let artifacts = new_family_artifacts(&root);
@@ -730,6 +886,60 @@ fn test_projects_new_families_git_uncertainty_is_reported_and_exits_one() {
         assert_eq!(candidate["status"], "skipped");
         assert_eq!(candidate["reason"], "git_check_failed");
         assert!(artifact.exists(), "dry-run must preserve {relative}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_dart_zig_swift_git_uncertainty_is_reported_and_exits_one() {
+    let root = temp_root("dart_zig_swift_git_uncertainty");
+    let artifacts = [
+        old_artifact(&marker_project(&root, "dart", "pubspec.yaml"), ".dart_tool"),
+        old_artifact(
+            &marker_project(&root, "zig-cache-project", "build.zig"),
+            ".zig-cache",
+        ),
+        old_artifact(
+            &marker_project(&root, "zig-out-project", "build.zig"),
+            "zig-out",
+        ),
+        old_artifact(&marker_project(&root, "swift", "Package.swift"), ".build"),
+    ];
+    for artifact in &artifacts {
+        fs::create_dir(artifact.join(".git")).unwrap();
+    }
+
+    let output = oxiclean()
+        .env("PATH", "/definitely-no-project-tools")
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["projects"]["status"], "incomplete");
+    assert_eq!(json["operations"]["projects"], 0);
+    assert_eq!(json["projects"]["candidates"].as_array().unwrap().len(), 4);
+    for artifact in &artifacts {
+        let relative = artifact
+            .strip_prefix(&root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let candidate = json["projects"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["path"] == relative)
+            .unwrap_or_else(|| panic!("missing candidate {relative}"));
+        assert_eq!(candidate["status"], "skipped");
+        assert_eq!(candidate["reason"], "git_check_failed");
+        assert!(artifact.exists());
     }
     let _ = fs::remove_dir_all(root);
 }

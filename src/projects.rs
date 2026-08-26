@@ -23,6 +23,9 @@ const NODE_OR_PYTHON_FAMILY: &str = "node_or_python";
 const COMPOSER_FAMILY: &str = "composer";
 const GRADLE_FAMILY: &str = "gradle";
 const TERRAGRUNT_FAMILY: &str = "terragrunt";
+const DART_FAMILY: &str = "dart";
+const ZIG_FAMILY: &str = "zig";
+const SWIFT_FAMILY: &str = "swift";
 
 /// Parse the CLI's positive, ASCII whole-day age value.
 pub fn parse_min_age(value: &str) -> Result<u64, String> {
@@ -328,6 +331,9 @@ pub fn artifact_family(name: &OsStr) -> Option<&'static str> {
         "vendor" => Some(COMPOSER_FAMILY),
         ".gradle" => Some(GRADLE_FAMILY),
         ".terragrunt-cache" => Some(TERRAGRUNT_FAMILY),
+        ".dart_tool" => Some(DART_FAMILY),
+        ".zig-cache" | "zig-out" => Some(ZIG_FAMILY),
+        ".build" => Some(SWIFT_FAMILY),
         _ => None,
     }
 }
@@ -1478,6 +1484,9 @@ fn marker_in_directory(directory: &Path, family: &str) -> Result<MarkerMatch, Ca
             Ok(MarkerMatch::None)
         }
         TERRAGRUNT_FAMILY => marker_file(directory, "terragrunt.hcl"),
+        DART_FAMILY => marker_file(directory, "pubspec.yaml"),
+        ZIG_FAMILY => marker_file(directory, "build.zig"),
+        SWIFT_FAMILY => marker_file(directory, "Package.swift"),
         NODE_OR_PYTHON_FAMILY => {
             let node = marker_in_directory(directory, NODE_FAMILY)?;
             let python = marker_in_directory(directory, PYTHON_FAMILY)?;
@@ -1758,6 +1767,28 @@ mod tests {
     }
 
     #[test]
+    fn artifact_family_has_exact_dart_zig_and_swift_names() {
+        for (name, family) in [
+            (".dart_tool", DART_FAMILY),
+            (".zig-cache", ZIG_FAMILY),
+            ("zig-out", ZIG_FAMILY),
+            (".build", SWIFT_FAMILY),
+        ] {
+            assert_eq!(artifact_family(OsStr::new(name)), Some(family));
+        }
+        for name in [
+            "dart_tool",
+            ".dart_tool.bak",
+            "zig-cache",
+            "zig-out.bak",
+            "build",
+            ".Build",
+        ] {
+            assert_eq!(artifact_family(OsStr::new(name)), None);
+        }
+    }
+
+    #[test]
     fn discovery_supports_exact_composer_gradle_and_terragrunt_markers() {
         let root = temp_root("composer_gradle_terragrunt_families");
         let cases = [
@@ -1934,6 +1965,144 @@ mod tests {
                     Some(project.join(marker).as_path())
                 );
             }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovery_supports_exact_dart_zig_and_swift_markers_and_artifacts() {
+        let root = temp_root("dart_zig_swift_families");
+        for (relative, marker, family, artifact) in [
+            ("dart", "pubspec.yaml", DART_FAMILY, ".dart_tool"),
+            ("zig-cache-project", "build.zig", ZIG_FAMILY, ".zig-cache"),
+            ("zig-out-project", "build.zig", ZIG_FAMILY, "zig-out"),
+            ("swift", "Package.swift", SWIFT_FAMILY, ".build"),
+        ] {
+            let project = marker_project(&root, relative, marker);
+            fs::create_dir(project.join(artifact)).unwrap();
+
+            let discovery = discover(&root);
+            let candidate_path = project.join(artifact);
+            let candidate = discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == candidate_path)
+                .unwrap_or_else(|| panic!("missing candidate {relative}/{artifact}"));
+            assert_eq!(candidate.family, family);
+            assert_eq!(candidate.project_marker, Some(project.join(marker)));
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovery_preserves_markerless_artifacts_and_uses_nearest_mixed_ownership() {
+        let root = temp_root("nested_mixed_dart_zig_swift");
+        let outer_dart = marker_project(&root, "outer", "pubspec.yaml");
+        let outer_dart_tool = outer_dart.join(".dart_tool");
+        fs::create_dir(&outer_dart_tool).unwrap();
+        let outer_build = outer_dart.join(".build");
+        fs::create_dir(&outer_build).unwrap();
+
+        let nested_dart = marker_project(&outer_dart, "nested", "pubspec.yaml");
+        let nested_dart_tool = nested_dart.join(".dart_tool");
+        fs::create_dir(&nested_dart_tool).unwrap();
+        let nested_zig = marker_project(&nested_dart, "zig", "build.zig");
+        let nested_zig_cache = nested_zig.join(".zig-cache");
+        let nested_zig_out = nested_zig.join("zig-out");
+        fs::create_dir(&nested_zig_cache).unwrap();
+        fs::create_dir(&nested_zig_out).unwrap();
+        let nested_swift = marker_project(&nested_zig, "swift", "Package.swift");
+        let nested_swift_build = nested_swift.join(".build");
+        fs::create_dir(&nested_swift_build).unwrap();
+
+        let unowned = root.join("unowned");
+        for artifact in [".dart_tool", ".zig-cache", "zig-out", ".build"] {
+            fs::create_dir_all(unowned.join(artifact)).unwrap();
+        }
+
+        let discovery = discover(&root);
+        let marker = |path: &Path| {
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == path)
+                .and_then(|candidate| candidate.project_marker.as_deref())
+        };
+        assert_eq!(
+            marker(&outer_dart_tool),
+            Some(outer_dart.join("pubspec.yaml").as_path())
+        );
+        assert_eq!(marker(&outer_build), None);
+        assert_eq!(
+            marker(&nested_dart_tool),
+            Some(nested_dart.join("pubspec.yaml").as_path())
+        );
+        assert_eq!(
+            marker(&nested_zig_cache),
+            Some(nested_zig.join("build.zig").as_path())
+        );
+        assert_eq!(
+            marker(&nested_zig_out),
+            Some(nested_zig.join("build.zig").as_path())
+        );
+        assert_eq!(
+            marker(&nested_swift_build),
+            Some(nested_swift.join("Package.swift").as_path())
+        );
+        for artifact in [".dart_tool", ".zig-cache", "zig-out", ".build"] {
+            assert_eq!(marker(&unowned.join(artifact)), None);
+        }
+
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+        for path in [
+            "outer/.build",
+            "unowned/.dart_tool",
+            "unowned/.zig-cache",
+            "unowned/zig-out",
+            "unowned/.build",
+        ] {
+            let candidate = report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == path)
+                .unwrap_or_else(|| panic!("missing candidate {path}"));
+            assert_eq!(candidate.status, CandidateStatus::Skipped);
+            assert_eq!(candidate.reason, Some(CandidateReason::ArtifactGuardFailed));
+            assert!(root.join(path).exists());
+        }
+        assert_eq!(
+            report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == "outer/nested/zig/swift/.build")
+                .map(|candidate| candidate.status),
+            Some(CandidateStatus::WouldRemove)
+        );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn new_family_git_check_failures_preserve_candidates() {
+        let root = temp_root("new_family_git_failure");
+        for (relative, marker, artifact) in [
+            ("dart", "pubspec.yaml", ".dart_tool"),
+            ("zig-cache", "build.zig", ".zig-cache"),
+            ("zig-out-project", "build.zig", "zig-out"),
+            ("swift", "Package.swift", ".build"),
+        ] {
+            let project = marker_project(&root, relative, marker);
+            let artifact = project.join(artifact);
+            fs::create_dir(&artifact).unwrap();
+            fs::create_dir(artifact.join(".git")).unwrap();
+        }
+
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+        assert_eq!(report.status, ProjectStatus::Incomplete);
+        assert_eq!(report.candidates.len(), 4);
+        for candidate in &report.candidates {
+            assert_eq!(candidate.status, CandidateStatus::Skipped);
+            assert_eq!(candidate.reason, Some(CandidateReason::GitCheckFailed));
+            assert!(candidate.path_abs.exists());
         }
         let _ = fs::remove_dir_all(root);
     }
