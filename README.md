@@ -103,6 +103,8 @@ $ oxiclean -A -y
   `.nox`, `__pycache__`, and `dist` belonging to the nearest `pyproject.toml`,
   `setup.py`, or `setup.cfg`
 - Cargo `target` directories belonging to the nearest `Cargo.toml`
+- .NET `bin` and `obj` directories belonging to the nearest `*.csproj`,
+  `*.fsproj`, or `*.vbproj` marker (`*.sln` files never establish ownership)
 - Composer `vendor` directories belonging to the nearest `composer.json`
 - Gradle `.gradle` directories belonging to the nearest `settings.gradle`,
   `settings.gradle.kts`, `build.gradle`, or `build.gradle.kts`
@@ -113,9 +115,15 @@ $ oxiclean -A -y
 - Swift `.build` directories belonging to the nearest `Package.swift`
 - Shared `dist` directories use the nearest Node or Python marker; a `dist`
   without one is preserved
+- .NET `obj` is eligible only with recursive `project.assets.json` or an exact
+  `<project-filename>.nuget.g.props`/`.targets` file matching the marker
+  extension. .NET `bin` is eligible only with a recursive output named exactly
+  `<project-stem>.dll`, `.exe`, `.pdb`, `.deps.json`, or `.runtimeconfig.json`.
+  Missing, mismatched, or ambiguous generated shape is preserved.
 - Same-named `vendor`, `.gradle`, `.terragrunt-cache`, `.dart_tool`, `.zig-cache`,
   `zig-out`, and `.build` directories without their exact supporting marker are
-  preserved; `.build` is Swift-only
+  preserved; `.build` is Swift-only. Markerless `bin` and `obj` directories are
+  also preserved.
 - Only artifacts older than `--projects-min-age` are eligible; the default is 7
   complete days
 
@@ -224,16 +232,21 @@ oxiclean --projects-root ~/src --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14 --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14
 
-# Node, Python, Cargo, Composer, Gradle, Terragrunt, Dart, Zig, and Swift
+# Node, Python, Cargo, .NET, Composer, Gradle, Terragrunt, Dart, Zig, and Swift
 # artifacts are handled together in one tree
 oxiclean --projects-root ~/src/workspaces --dry-run --json | jq .projects
+
+# .NET bin/obj are considered only when their generated shape matches the marker
+oxiclean --projects-root ~/src/dotnet-workspace --dry-run
 ```
 
 Project cleanup never requests sudo or doas. It skips tracked, recent, mounted,
 unreadable, changed, and not-owned artifacts rather than deleting when
 safety cannot be established. Only the exact markers and artifact names listed
 above establish ownership; same-named directories without a supporting marker
-are preserved. Use `--dry-run` before a real project cleanup.
+are preserved. .NET `bin` and `obj` additionally need the exact generated-shape
+evidence described above; solution files alone do not qualify. Use `--dry-run`
+before a real project cleanup.
 
 Or run everything *except* a couple of things with `--skip` (only valid
 alongside `--all`):
@@ -465,8 +478,9 @@ they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
 selecting a HuggingFace/torch model cache for deletion, and never claiming a
 model can be cleaned with `--dev` (it can't); `--all` never enabling
 `--dev`/`--trim` or project cleanup; project roots,
-Cargo/Node/Python/Composer/Gradle/Terragrunt/Dart/Zig/Swift ownership, exact
-artifact allowlists, shared `dist` mapping, Swift-only `.build`, relative
+Cargo/Node/Python/.NET/Composer/Gradle/Terragrunt/Dart/Zig/Swift ownership,
+exact artifact allowlists, shared `dist` mapping, guarded .NET `bin`/`obj`,
+solution-file exclusion, Swift-only `.build`, relative
 reports, dry-runs, recent artifacts, quiet output, JSON status, and no-privilege
 project runs staying within their contracts; trizen's clean staying scoped to
 the AUR cache

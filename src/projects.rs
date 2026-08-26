@@ -20,6 +20,7 @@ const CARGO_FAMILY: &str = "cargo";
 const NODE_FAMILY: &str = "node";
 const PYTHON_FAMILY: &str = "python";
 const NODE_OR_PYTHON_FAMILY: &str = "node_or_python";
+const DOTNET_FAMILY: &str = "dotnet";
 const COMPOSER_FAMILY: &str = "composer";
 const GRADLE_FAMILY: &str = "gradle";
 const TERRAGRUNT_FAMILY: &str = "terragrunt";
@@ -328,6 +329,7 @@ pub fn artifact_family(name: &OsStr) -> Option<&'static str> {
             Some(PYTHON_FAMILY)
         }
         "dist" => Some(NODE_OR_PYTHON_FAMILY),
+        "bin" | "obj" => Some(DOTNET_FAMILY),
         "vendor" => Some(COMPOSER_FAMILY),
         ".gradle" => Some(GRADLE_FAMILY),
         ".terragrunt-cache" => Some(TERRAGRUNT_FAMILY),
@@ -682,6 +684,38 @@ fn evaluate_candidate(
     };
     candidate.mount = Some(mount);
 
+    let mounts = match mounts {
+        FsState::Present(mounts) => mounts,
+        FsState::Missing | FsState::Uncertain => {
+            return skip_candidate(
+                candidate,
+                CandidateReason::IncompleteScan,
+                true,
+                root,
+                warnings,
+            )
+        }
+    };
+    if candidate.family == DOTNET_FAMILY {
+        match generated_shape_guard(
+            &candidate.path_abs,
+            candidate.project_marker.as_deref(),
+            root,
+            mounts,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                return skip_candidate(
+                    candidate,
+                    CandidateReason::ArtifactGuardFailed,
+                    false,
+                    root,
+                    warnings,
+                )
+            }
+            Err(reason) => return skip_candidate(candidate, reason, true, root, warnings),
+        }
+    }
     match git_eligibility_inner(&candidate.path_abs, candidate.project_marker.as_deref()) {
         FsState::Present(GitEligibility::Tracked) => {
             return skip_candidate(
@@ -703,19 +737,6 @@ fn evaluate_candidate(
             )
         }
     }
-
-    let mounts = match mounts {
-        FsState::Present(mounts) => mounts,
-        FsState::Missing | FsState::Uncertain => {
-            return skip_candidate(
-                candidate,
-                CandidateReason::IncompleteScan,
-                true,
-                root,
-                warnings,
-            )
-        }
-    };
     match assess_activity_with(&candidate.path_abs, root, mounts) {
         Ok(activity) if is_stale(now, activity.latest, threshold) => {
             candidate.status = CandidateStatus::WouldRemove;
@@ -828,11 +849,22 @@ fn revalidate_candidate(
         return Revalidation::Skipped(CandidateReason::ChangedDuringScan, true);
     }
 
-    match assess_activity_with(&candidate.path_abs, root, &mounts) {
-        Ok(activity) if is_stale(now, activity.latest, threshold) => Revalidation::Ready(activity),
-        Ok(activity) => Revalidation::Recent(activity),
-        Err(ActivityFailure::Missing) => Revalidation::Disappeared,
-        Err(ActivityFailure::Uncertain(reason)) => Revalidation::Skipped(reason, true),
+    let activity = match assess_activity_with(&candidate.path_abs, root, &mounts) {
+        Ok(activity) => activity,
+        Err(ActivityFailure::Missing) => return Revalidation::Disappeared,
+        Err(ActivityFailure::Uncertain(reason)) => return Revalidation::Skipped(reason, true),
+    };
+    if candidate.family == DOTNET_FAMILY {
+        match generated_shape_guard(&candidate.path_abs, marker.as_deref(), root, &mounts) {
+            Ok(true) => {}
+            Ok(false) => return Revalidation::Skipped(CandidateReason::ArtifactGuardFailed, false),
+            Err(reason) => return Revalidation::Skipped(reason, true),
+        }
+    }
+    if is_stale(now, activity.latest, threshold) {
+        Revalidation::Ready(activity)
+    } else {
+        Revalidation::Recent(activity)
     }
 }
 
@@ -1442,6 +1474,7 @@ fn nearest_marker_for_family(
         }
         match marker_in_directory(directory, family)? {
             MarkerMatch::Found(marker) => return Ok(Some(marker)),
+            MarkerMatch::Ambiguous => return Ok(None),
             MarkerMatch::None => {}
         }
         if root == Some(directory) {
@@ -1454,6 +1487,7 @@ fn nearest_marker_for_family(
 
 enum MarkerMatch {
     Found(PathBuf),
+    Ambiguous,
     None,
 }
 
@@ -1469,6 +1503,7 @@ fn marker_in_directory(directory: &Path, family: &str) -> Result<MarkerMatch, Ca
             }
             Ok(MarkerMatch::None)
         }
+        DOTNET_FAMILY => dotnet_marker(directory),
         COMPOSER_FAMILY => marker_file(directory, "composer.json"),
         GRADLE_FAMILY => {
             for name in [
@@ -1498,9 +1533,183 @@ fn marker_in_directory(directory: &Path, family: &str) -> Result<MarkerMatch, Ca
                 (MarkerMatch::Found(marker), MarkerMatch::None)
                 | (MarkerMatch::None, MarkerMatch::Found(marker)) => Ok(MarkerMatch::Found(marker)),
                 (MarkerMatch::None, MarkerMatch::None) => Ok(MarkerMatch::None),
+                (MarkerMatch::Ambiguous, _) | (_, MarkerMatch::Ambiguous) => {
+                    Ok(MarkerMatch::Ambiguous)
+                }
             }
         }
         _ => Ok(MarkerMatch::None),
+    }
+}
+
+fn dotnet_marker(directory: &Path) -> Result<MarkerMatch, CandidateReason> {
+    let entries = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(MarkerMatch::None),
+        Err(_) => return Err(CandidateReason::Unreadable),
+    };
+    let mut markers = Vec::new();
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(CandidateReason::Unreadable),
+        };
+        let name = entry.file_name();
+        if !is_dotnet_marker(name.as_os_str()) {
+            continue;
+        }
+        let path = entry.path();
+        match fs::symlink_metadata(&path) {
+            Ok(metadata) if metadata.file_type().is_file() => markers.push(path),
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CandidateReason::Unreadable),
+        }
+    }
+    markers.sort();
+    match markers.as_slice() {
+        [] => Ok(MarkerMatch::None),
+        [marker] => Ok(MarkerMatch::Found(marker.clone())),
+        _ => Ok(MarkerMatch::Ambiguous),
+    }
+}
+
+fn is_dotnet_marker(name: &OsStr) -> bool {
+    let name = match name.to_str() {
+        Some(name) => name,
+        None => return false,
+    };
+    [".csproj", ".fsproj", ".vbproj"]
+        .iter()
+        .copied()
+        .any(|extension| {
+            name.strip_suffix(extension)
+                .is_some_and(|stem| !stem.is_empty())
+        })
+}
+
+fn generated_shape_guard(
+    path: &Path,
+    marker: Option<&Path>,
+    boundary: &Path,
+    mounts: &MountTable,
+) -> Result<bool, CandidateReason> {
+    let marker = match marker {
+        Some(marker) => marker,
+        None => return Ok(false),
+    };
+    let marker_name = match marker.file_name().and_then(OsStr::to_str) {
+        Some(name) => name,
+        None => return Ok(false),
+    };
+    let extension = [".csproj", ".fsproj", ".vbproj"]
+        .iter()
+        .copied()
+        .find(|extension| marker_name.ends_with(*extension));
+    let stem = match extension.and_then(|extension| marker_name.strip_suffix(extension)) {
+        Some(stem) if !stem.is_empty() => stem,
+        _ => return Ok(false),
+    };
+    let artifact = match path.file_name().and_then(OsStr::to_str) {
+        Some("bin") => "bin",
+        Some("obj") => "obj",
+        _ => return Ok(false),
+    };
+    let expected = if artifact == "obj" {
+        vec![
+            "project.assets.json".to_string(),
+            format!("{marker_name}.nuget.g.props"),
+            format!("{marker_name}.nuget.g.targets"),
+        ]
+    } else {
+        [".dll", ".exe", ".pdb", ".deps.json", ".runtimeconfig.json"]
+            .iter()
+            .map(|suffix| format!("{stem}{suffix}"))
+            .collect()
+    };
+    let mut found = false;
+    scan_generated_shape(path, boundary, mounts, &expected, &mut found)?;
+    Ok(found)
+}
+
+fn scan_generated_shape(
+    directory: &Path,
+    boundary: &Path,
+    mounts: &MountTable,
+    expected: &[String],
+    found: &mut bool,
+) -> Result<(), CandidateReason> {
+    let before = match fs::symlink_metadata(directory) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(CandidateReason::Unreadable),
+    };
+    if !before.file_type().is_dir() || before.file_type().is_symlink() {
+        return Ok(());
+    }
+    if mounts.contains_nested_mount(boundary, directory) {
+        return Err(CandidateReason::NestedMount);
+    }
+    let read_dir = match fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(_) => return Err(CandidateReason::Unreadable),
+    };
+    let mut entries = Vec::new();
+    for entry in read_dir {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(CandidateReason::Unreadable),
+        };
+        entries.push(entry);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        let name = entry.file_name();
+        if VCS_ADMIN_DIRS
+            .iter()
+            .any(|directory| name.as_os_str() == OsStr::new(directory))
+        {
+            continue;
+        }
+        let child = entry.path();
+        let child_before = match fs::symlink_metadata(&child) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(CandidateReason::Unreadable),
+        };
+        if child_before.file_type().is_file()
+            && name
+                .to_str()
+                .is_some_and(|name| expected.iter().any(|item| item.as_str() == name))
+        {
+            *found = true;
+        } else if child_before.file_type().is_dir() && !child_before.file_type().is_symlink() {
+            if mounts.contains_nested_mount(boundary, &child) {
+                return Err(CandidateReason::NestedMount);
+            }
+            scan_generated_shape(&child, boundary, mounts, expected, found)?;
+        }
+        match fs::symlink_metadata(&child) {
+            Ok(child_after)
+                if FileIdentity::from(&child_before) != FileIdentity::from(&child_after) =>
+            {
+                return Err(CandidateReason::ChangedDuringScan)
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CandidateReason::Unreadable),
+        }
+    }
+    match fs::symlink_metadata(directory) {
+        Ok(after) if FileIdentity::from(&before) != FileIdentity::from(&after) => {
+            Err(CandidateReason::ChangedDuringScan)
+        }
+        Ok(_) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(_) => Err(CandidateReason::Unreadable),
     }
 }
 
@@ -1651,6 +1860,28 @@ mod tests {
         project
     }
 
+    fn old_dotnet_artifact(
+        project: &Path,
+        marker: &str,
+        artifact: &str,
+        evidence: &str,
+    ) -> PathBuf {
+        let artifact_path = project.join(artifact);
+        fs::create_dir_all(artifact_path.join("nested")).unwrap();
+        let evidence_path = artifact_path.join("nested").join(evidence);
+        fs::write(&evidence_path, "generated").unwrap();
+        assert!(Command::new("touch")
+            .args(["-d", "2000-01-01", "--"])
+            .arg(&evidence_path)
+            .arg(artifact_path.join("nested"))
+            .arg(&artifact_path)
+            .status()
+            .unwrap()
+            .success());
+        assert!(project.join(marker).is_file());
+        artifact_path
+    }
+
     fn stale_now() -> SystemTime {
         SystemTime::now() + Duration::from_secs(8 * SECONDS_PER_DAY)
     }
@@ -1786,6 +2017,227 @@ mod tests {
         ] {
             assert_eq!(artifact_family(OsStr::new(name)), None);
         }
+    }
+
+    #[test]
+    fn artifact_family_has_exact_dotnet_names() {
+        assert_eq!(artifact_family(OsStr::new("bin")), Some(DOTNET_FAMILY));
+        assert_eq!(artifact_family(OsStr::new("obj")), Some(DOTNET_FAMILY));
+        for name in ["Bin", "obj.bak", "bin-old"] {
+            assert_eq!(artifact_family(OsStr::new(name)), None);
+        }
+    }
+
+    #[test]
+    fn discovery_supports_dotnet_markers_and_excludes_solution_files() {
+        let root = temp_root("dotnet_discovery");
+        let cases = [
+            ("csharp", "App.csproj"),
+            ("fsharp", "Lib.fsproj"),
+            ("visual-basic", "Legacy.vbproj"),
+        ];
+        for (relative, marker) in cases.iter().copied() {
+            let project = marker_project(&root, relative, marker);
+            fs::create_dir(project.join("bin")).unwrap();
+            fs::create_dir(project.join("obj")).unwrap();
+        }
+        let solution = marker_project(&root, "solution", "App.sln");
+        fs::create_dir(solution.join("bin")).unwrap();
+        fs::create_dir(solution.join("obj")).unwrap();
+        let markerless = root.join("markerless");
+        fs::create_dir_all(markerless.join("bin")).unwrap();
+        fs::create_dir_all(markerless.join("obj")).unwrap();
+        let near_miss = marker_project(&root, "near-miss", "App.csproj.bak");
+        fs::create_dir(near_miss.join("bin")).unwrap();
+        fs::create_dir(near_miss.join("obj")).unwrap();
+
+        let discovery = discover(&root);
+        for (relative, marker) in cases.iter().copied() {
+            let project = root.join(relative);
+            for artifact in ["bin", "obj"] {
+                let candidate = discovery
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.path == project.join(artifact))
+                    .unwrap_or_else(|| panic!("missing {relative}/{artifact}"));
+                assert_eq!(candidate.family, DOTNET_FAMILY);
+                assert_eq!(candidate.project_marker, Some(project.join(marker)));
+            }
+        }
+        for project in [solution, markerless, near_miss] {
+            for artifact in ["bin", "obj"] {
+                let candidate = discovery
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.path == project.join(artifact))
+                    .unwrap_or_else(|| panic!("missing {}/{}", project.display(), artifact));
+                assert_eq!(candidate.project_marker, None);
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dotnet_generated_shape_matrix_requires_exact_marker_stems_and_extensions() {
+        for (label, marker, artifact, evidence, valid) in [
+            ("csproj-bin-dll", "App.csproj", "bin", "App.dll", true),
+            ("csproj-bin-exe", "App.csproj", "bin", "App.exe", true),
+            ("csproj-bin-pdb", "App.csproj", "bin", "App.pdb", true),
+            (
+                "csproj-bin-deps",
+                "App.csproj",
+                "bin",
+                "App.deps.json",
+                true,
+            ),
+            (
+                "csproj-bin-runtime",
+                "App.csproj",
+                "bin",
+                "App.runtimeconfig.json",
+                true,
+            ),
+            (
+                "fsproj-obj-assets",
+                "Lib.fsproj",
+                "obj",
+                "project.assets.json",
+                true,
+            ),
+            (
+                "vbproj-obj-targets",
+                "Legacy.vbproj",
+                "obj",
+                "Legacy.vbproj.nuget.g.targets",
+                true,
+            ),
+            (
+                "fsproj-obj-props",
+                "Lib.fsproj",
+                "obj",
+                "Lib.fsproj.nuget.g.props",
+                true,
+            ),
+            (
+                "fsproj-obj-targets",
+                "Lib.fsproj",
+                "obj",
+                "Lib.fsproj.nuget.g.targets",
+                true,
+            ),
+            (
+                "csproj-obj-props",
+                "App.csproj",
+                "obj",
+                "App.csproj.nuget.g.props",
+                true,
+            ),
+            (
+                "csproj-obj-targets",
+                "App.csproj",
+                "obj",
+                "App.csproj.nuget.g.targets",
+                true,
+            ),
+            (
+                "vbproj-obj-props",
+                "Legacy.vbproj",
+                "obj",
+                "Legacy.vbproj.nuget.g.props",
+                true,
+            ),
+            ("wrong-bin-stem", "App.csproj", "bin", "Other.dll", false),
+            ("wrong-bin-suffix", "App.csproj", "bin", "App.json", false),
+            (
+                "wrong-obj-stem",
+                "App.csproj",
+                "obj",
+                "Other.csproj.nuget.g.props",
+                false,
+            ),
+            (
+                "wrong-obj-extension",
+                "App.csproj",
+                "obj",
+                "App.fsproj.nuget.g.props",
+                false,
+            ),
+            (
+                "wrong-obj-suffix",
+                "App.csproj",
+                "obj",
+                "App.csproj.nuget.g.props.bak",
+                false,
+            ),
+        ] {
+            let root = temp_root(&format!("dotnet_shape_{label}"));
+            let project = marker_project(&root, "project", marker);
+            let artifact_path = old_dotnet_artifact(&project, marker, artifact, evidence);
+            let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+            let candidate = report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == format!("project/{artifact}"))
+                .unwrap();
+            if valid {
+                assert_eq!(candidate.status, CandidateStatus::WouldRemove, "{label}");
+                assert_eq!(candidate.reason, None, "{label}");
+            } else {
+                assert_eq!(candidate.status, CandidateStatus::Skipped, "{label}");
+                assert_eq!(
+                    candidate.reason,
+                    Some(CandidateReason::ArtifactGuardFailed),
+                    "{label}"
+                );
+            }
+            assert!(artifact_path.exists());
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn dotnet_nested_markers_own_artifacts_and_markerless_candidates_are_skipped() {
+        let root = temp_root("dotnet_nested_ownership");
+        let outer = marker_project(&root, "outer", "App.csproj");
+        let outer_bin = old_dotnet_artifact(&outer, "App.csproj", "bin", "App.dll");
+        let nested = marker_project(&outer, "nested", "Lib.fsproj");
+        let nested_obj = old_dotnet_artifact(&nested, "Lib.fsproj", "obj", "project.assets.json");
+        let markerless = root.join("markerless");
+        let markerless_bin = markerless.join("bin");
+        fs::create_dir_all(&markerless_bin).unwrap();
+
+        let discovery = discover(&root);
+        assert_eq!(
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == outer_bin)
+                .and_then(|candidate| candidate.project_marker.as_deref()),
+            Some(outer.join("App.csproj").as_path())
+        );
+        assert_eq!(
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == nested_obj)
+                .and_then(|candidate| candidate.project_marker.as_deref()),
+            Some(nested.join("Lib.fsproj").as_path())
+        );
+
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+        let markerless = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == "markerless/bin")
+            .unwrap();
+        assert_eq!(markerless.status, CandidateStatus::Skipped);
+        assert_eq!(
+            markerless.reason,
+            Some(CandidateReason::ArtifactGuardFailed)
+        );
+        assert_eq!(report.status, ProjectStatus::Ok);
+        assert!(outer_bin.exists() && nested_obj.exists() && markerless_bin.exists());
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
@@ -2740,6 +3192,79 @@ mod tests {
             ));
             let _ = fs::remove_dir_all(root);
         }
+    }
+
+    #[test]
+    fn dotnet_generated_shape_is_revalidated_before_action() {
+        let root = temp_root("dotnet_guard_revalidation");
+        let project = marker_project(&root, "project", "App.csproj");
+        let bin = old_dotnet_artifact(&project, "App.csproj", "bin", "App.dll");
+        let evidence = bin.join("nested/App.dll");
+        let now = stale_now();
+        let mounts = MountTable::load();
+        let discovered = discover_with(&root, &mounts).candidates.pop().unwrap();
+        let mut warnings = Vec::new();
+        let mut candidate = evaluate_candidate(
+            discovered,
+            &root,
+            7,
+            Duration::from_secs(7 * SECONDS_PER_DAY),
+            now,
+            current_uid(),
+            &mounts,
+            &mut warnings,
+        );
+        assert!(candidate.eligible);
+
+        fs::remove_file(evidence).unwrap();
+        assert!(Command::new("touch")
+            .args(["-d", "2000-01-01", "--"])
+            .arg(bin.join("nested"))
+            .arg(&bin)
+            .status()
+            .unwrap()
+            .success());
+        candidate.identity = Some(FileIdentity::from(&fs::symlink_metadata(&bin).unwrap()));
+
+        assert!(matches!(
+            revalidate_candidate(
+                &candidate,
+                &root,
+                now,
+                Duration::from_secs(7 * SECONDS_PER_DAY),
+                current_uid(),
+            ),
+            Revalidation::Skipped(CandidateReason::ArtifactGuardFailed, false)
+        ));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dotnet_guard_traversal_uncertainty_is_reported() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if current_uid() == Some(0) {
+            return;
+        }
+        let root = temp_root("dotnet_guard_uncertainty");
+        let project = marker_project(&root, "project", "App.csproj");
+        let obj = project.join("obj");
+        fs::create_dir_all(obj.join("unreadable")).unwrap();
+        fs::write(obj.join("App.csproj.nuget.g.props"), "generated").unwrap();
+        fs::set_permissions(obj.join("unreadable"), fs::Permissions::from_mode(0o000)).unwrap();
+
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+        let candidate = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == "project/obj")
+            .unwrap();
+        assert_eq!(candidate.status, CandidateStatus::Skipped);
+        assert_eq!(candidate.reason, Some(CandidateReason::Unreadable));
+        assert_eq!(report.status, ProjectStatus::Incomplete);
+
+        fs::set_permissions(obj.join("unreadable"), fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

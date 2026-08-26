@@ -57,6 +57,22 @@ fn old_target(project: &Path) -> PathBuf {
     old_artifact(project, "target")
 }
 
+fn old_dotnet_artifact(project: &Path, artifact: &str, evidence: &str) -> PathBuf {
+    let artifact_path = project.join(artifact);
+    fs::create_dir_all(artifact_path.join("nested")).unwrap();
+    let evidence_path = artifact_path.join("nested").join(evidence);
+    fs::write(&evidence_path, b"generated").unwrap();
+    assert!(Command::new("touch")
+        .args(["-d", "2000-01-01", "--"])
+        .arg(&evidence_path)
+        .arg(artifact_path.join("nested"))
+        .arg(&artifact_path)
+        .status()
+        .unwrap()
+        .success());
+    artifact_path
+}
+
 fn new_family_artifacts(root: &Path) -> Vec<PathBuf> {
     [
         ("composer", "composer.json", "vendor"),
@@ -552,6 +568,231 @@ fn test_projects_json_reports_all_node_and_python_artifacts() {
             .sum::<u64>()
     );
     assert!(node.join("dist").exists() && pyproject.join("dist").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_dotnet_markers_guards_json_dry_run_and_deletion() {
+    let root = temp_root("dotnet_families");
+    let csharp = marker_project(&root, "csharp", "App.csproj");
+    let csharp_bin = old_dotnet_artifact(&csharp, "bin", "App.dll");
+    let csharp_obj = old_dotnet_artifact(&csharp, "obj", "App.csproj.nuget.g.props");
+    let fsharp = marker_project(&root, "fsharp", "Lib.fsproj");
+    let fsharp_bin = old_dotnet_artifact(&fsharp, "bin", "Lib.runtimeconfig.json");
+    let fsharp_obj = old_dotnet_artifact(&fsharp, "obj", "project.assets.json");
+    let visual_basic = marker_project(&root, "visual-basic", "Legacy.vbproj");
+    let vb_bin = old_dotnet_artifact(&visual_basic, "bin", "Legacy.pdb");
+    let vb_obj = old_dotnet_artifact(&visual_basic, "obj", "Legacy.vbproj.nuget.g.targets");
+
+    let invalid = marker_project(&root, "invalid", "App.csproj");
+    let invalid_bin = old_dotnet_artifact(&invalid, "bin", "Other.dll");
+    let invalid_obj = old_dotnet_artifact(&invalid, "obj", "App.fsproj.nuget.g.props");
+    let solution = marker_project(&root, "solution", "App.sln");
+    let solution_bin = old_dotnet_artifact(&solution, "bin", "App.dll");
+    let solution_obj = old_dotnet_artifact(&solution, "obj", "project.assets.json");
+    let markerless = root.join("markerless");
+    let markerless_bin = old_dotnet_artifact(&markerless, "bin", "anything.dll");
+    let markerless_obj = old_dotnet_artifact(&markerless, "obj", "project.assets.json");
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["projects"]["status"], "ok");
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    for path in [
+        "csharp/bin",
+        "csharp/obj",
+        "fsharp/bin",
+        "fsharp/obj",
+        "visual-basic/bin",
+        "visual-basic/obj",
+    ] {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate["path"] == path)
+            .unwrap_or_else(|| panic!("missing candidate {path}"));
+        assert_eq!(candidate["status"], "would_remove");
+        assert!(candidate["reason"].is_null());
+    }
+    for path in [
+        "invalid/bin",
+        "invalid/obj",
+        "solution/bin",
+        "solution/obj",
+        "markerless/bin",
+        "markerless/obj",
+    ] {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate["path"] == path)
+            .unwrap_or_else(|| panic!("missing candidate {path}"));
+        assert_eq!(candidate["status"], "skipped");
+        assert_eq!(candidate["reason"], "artifact_guard_failed");
+    }
+    assert_eq!(candidates.len(), 12);
+    assert_eq!(
+        json["operations"]["projects"],
+        candidates
+            .iter()
+            .filter(|candidate| candidate["status"] == "would_remove")
+            .map(|candidate| candidate["bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    for artifact in [
+        &csharp_bin,
+        &csharp_obj,
+        &fsharp_bin,
+        &fsharp_obj,
+        &vb_bin,
+        &vb_obj,
+        &invalid_bin,
+        &invalid_obj,
+        &solution_bin,
+        &solution_obj,
+        &markerless_bin,
+        &markerless_obj,
+    ] {
+        assert!(
+            artifact.exists(),
+            "dry-run must preserve {}",
+            artifact.display()
+        );
+    }
+
+    let output = oxiclean()
+        .args(["--projects-root", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("csharp/bin"));
+    assert!(stdout.contains("removed"));
+    for artifact in [
+        &csharp_bin,
+        &csharp_obj,
+        &fsharp_bin,
+        &fsharp_obj,
+        &vb_bin,
+        &vb_obj,
+    ] {
+        assert!(!artifact.exists());
+    }
+    for artifact in [
+        &invalid_bin,
+        &invalid_obj,
+        &solution_bin,
+        &solution_obj,
+        &markerless_bin,
+        &markerless_obj,
+    ] {
+        assert!(artifact.exists());
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_dotnet_nested_ownership_and_tracked_descendant() {
+    let root = temp_root("dotnet_nested");
+    let outer = marker_project(&root, "outer", "App.csproj");
+    let outer_bin = old_dotnet_artifact(&outer, "bin", "App.dll");
+    let nested = marker_project(&outer, "nested", "Lib.fsproj");
+    let nested_obj = old_dotnet_artifact(&nested, "obj", "project.assets.json");
+    let tracked = marker_project(&root, "tracked", "Legacy.vbproj");
+    let tracked_bin = old_dotnet_artifact(&tracked, "bin", "Legacy.dll");
+    let tracked_file = tracked_bin.join("tracked.pdb");
+    fs::write(&tracked_file, b"tracked").unwrap();
+    assert!(Command::new("touch")
+        .args(["-d", "2000-01-01", "--"])
+        .arg(&tracked_file)
+        .arg(&tracked_bin)
+        .status()
+        .unwrap()
+        .success());
+    let markerless = root.join("markerless");
+    let markerless_bin = old_dotnet_artifact(&markerless, "bin", "anything.dll");
+
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["add", "-f", "--", "tracked/bin/tracked.pdb"])
+        .status()
+        .unwrap()
+        .success());
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        vec![
+            "markerless/bin",
+            "outer/bin",
+            "outer/nested/obj",
+            "tracked/bin",
+        ]
+    );
+    assert_eq!(candidates[0]["reason"], "artifact_guard_failed");
+    assert_eq!(candidates[1]["status"], "would_remove");
+    assert_eq!(candidates[2]["status"], "would_remove");
+    assert_eq!(candidates[3]["reason"], "tracked_by_git");
+    assert!(outer_bin.exists() && nested_obj.exists() && markerless_bin.exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_dotnet_git_uncertainty_is_reported_and_preserved() {
+    let root = temp_root("dotnet_git_uncertainty");
+    let project = marker_project(&root, "app", "App.csproj");
+    let bin = old_dotnet_artifact(&project, "bin", "App.dll");
+    let obj = old_dotnet_artifact(&project, "obj", "project.assets.json");
+
+    let output = oxiclean()
+        .env("PATH", "/definitely-no-project-tools")
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["projects"]["status"], "incomplete");
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), 2);
+    for candidate in candidates {
+        assert_eq!(candidate["status"], "skipped");
+        assert_eq!(candidate["reason"], "git_check_failed");
+    }
+    assert!(bin.exists() && obj.exists());
     let _ = fs::remove_dir_all(root);
 }
 
