@@ -57,6 +57,20 @@ fn old_target(project: &Path) -> PathBuf {
     old_artifact(project, "target")
 }
 
+fn new_family_artifacts(root: &Path) -> Vec<PathBuf> {
+    [
+        ("composer", "composer.json", "vendor"),
+        ("gradle", "build.gradle", ".gradle"),
+        ("terragrunt", "terragrunt.hcl", ".terragrunt-cache"),
+    ]
+    .into_iter()
+    .map(|(relative, marker, artifact)| {
+        let project = marker_project(root, relative, marker);
+        old_artifact(&project, artifact)
+    })
+    .collect()
+}
+
 fn assert_json_keys(value: &serde_json::Value, expected: &[&str]) {
     let object = value.as_object().expect("JSON value must be an object");
     let mut actual = object.keys().cloned().collect::<Vec<_>>();
@@ -538,6 +552,249 @@ fn test_projects_json_reports_all_node_and_python_artifacts() {
             .sum::<u64>()
     );
     assert!(node.join("dist").exists() && pyproject.join("dist").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_composer_gradle_terragrunt_json_order_and_deletion() {
+    let root = temp_root("composer_gradle_terragrunt");
+    let composer = marker_project(&root, "composer", "composer.json");
+    let composer_vendor = old_artifact(&composer, "vendor");
+
+    let mut gradle_caches = Vec::new();
+    for (relative, marker) in [
+        ("gradle-build", "build.gradle"),
+        ("gradle-build-kts", "build.gradle.kts"),
+        ("gradle-settings", "settings.gradle"),
+        ("gradle-settings-kts", "settings.gradle.kts"),
+    ] {
+        let project = marker_project(&root, relative, marker);
+        gradle_caches.push(old_artifact(&project, ".gradle"));
+    }
+
+    let mixed = marker_project(&root, "mixed", "composer.json");
+    let mixed_vendor = old_artifact(&mixed, "vendor");
+    let nested_gradle = marker_project(&mixed, "nested-gradle", "settings.gradle");
+    let nested_gradle_cache = old_artifact(&nested_gradle, ".gradle");
+    let nested_terragrunt = marker_project(&nested_gradle, "nested-terragrunt", "terragrunt.hcl");
+    let nested_terragrunt_cache = old_artifact(&nested_terragrunt, ".terragrunt-cache");
+
+    let terragrunt = marker_project(&root, "terragrunt", "terragrunt.hcl");
+    let terragrunt_cache = old_artifact(&terragrunt, ".terragrunt-cache");
+    let unowned = root.join("unowned");
+    let unowned_gradle = old_artifact(&unowned, ".gradle");
+    let unowned_terragrunt = old_artifact(&unowned, ".terragrunt-cache");
+    let unowned_vendor = old_artifact(&unowned, "vendor");
+
+    let expected_paths = [
+        "composer/vendor",
+        "gradle-build/.gradle",
+        "gradle-build-kts/.gradle",
+        "gradle-settings/.gradle",
+        "gradle-settings-kts/.gradle",
+        "mixed/nested-gradle/.gradle",
+        "mixed/nested-gradle/nested-terragrunt/.terragrunt-cache",
+        "mixed/vendor",
+        "terragrunt/.terragrunt-cache",
+        "unowned/.gradle",
+        "unowned/.terragrunt-cache",
+        "unowned/vendor",
+    ];
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--projects-min-age",
+            "7",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .lines()
+            .count(),
+        1
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_json_report_shape(&json);
+    assert_projects_shape(&json["projects"]);
+    assert_eq!(json["projects"]["status"], "ok");
+    assert!(json["projects"]["warnings"].as_array().unwrap().is_empty());
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected_paths.to_vec()
+    );
+    for candidate in candidates.iter() {
+        assert_candidate_shape(candidate);
+        if candidate["path"] == "unowned/.gradle"
+            || candidate["path"] == "unowned/.terragrunt-cache"
+            || candidate["path"] == "unowned/vendor"
+        {
+            assert_eq!(candidate["status"], "skipped");
+            assert_eq!(candidate["reason"], "artifact_guard_failed");
+        } else {
+            assert_eq!(candidate["status"], "would_remove");
+            assert!(candidate["reason"].is_null());
+        }
+    }
+    assert_eq!(
+        json["operations"]["projects"],
+        candidates
+            .iter()
+            .filter(|candidate| candidate["status"] == "would_remove")
+            .map(|candidate| candidate["bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    assert!(unowned_gradle.exists() && unowned_terragrunt.exists() && unowned_vendor.exists());
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--projects-min-age",
+            "7",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("composer/vendor"));
+    assert!(stdout.contains("removed"));
+    for artifact in [
+        composer_vendor,
+        nested_gradle_cache,
+        nested_terragrunt_cache,
+        mixed_vendor,
+        terragrunt_cache,
+    ] {
+        assert!(!artifact.exists());
+    }
+    for artifact in gradle_caches {
+        assert!(!artifact.exists());
+    }
+    assert!(unowned_gradle.exists() && unowned_terragrunt.exists() && unowned_vendor.exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_new_families_git_uncertainty_is_reported_and_exits_one() {
+    let root = temp_root("new_family_git_uncertainty");
+    let artifacts = new_family_artifacts(&root);
+
+    let output = oxiclean()
+        .env("PATH", "/definitely-no-project-tools")
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout)
+            .trim()
+            .lines()
+            .count(),
+        1
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_json_report_shape(&json);
+    assert_projects_shape(&json["projects"]);
+    assert_eq!(json["projects"]["status"], "incomplete");
+    assert_eq!(json["operations"]["projects"], 0);
+    assert_eq!(json["projects"]["candidates"].as_array().unwrap().len(), 3);
+    for artifact in &artifacts {
+        let relative = artifact
+            .strip_prefix(&root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        let candidate = json["projects"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|candidate| candidate["path"] == relative)
+            .unwrap_or_else(|| panic!("missing candidate {relative}"));
+        assert_candidate_shape(candidate);
+        assert_eq!(candidate["status"], "skipped");
+        assert_eq!(candidate["reason"], "git_check_failed");
+        assert!(artifact.exists(), "dry-run must preserve {relative}");
+    }
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_new_families_filesystem_uncertainty_is_quiet_and_preserved() {
+    use std::os::unix::fs::PermissionsExt;
+
+    if std::fs::read_to_string("/proc/self/status")
+        .ok()
+        .and_then(|status| {
+            status.lines().find_map(|line| {
+                line.strip_prefix("Uid:")
+                    .and_then(|value| value.split_whitespace().next())
+                    .and_then(|value| value.parse::<u32>().ok())
+            })
+        })
+        == Some(0)
+    {
+        return;
+    }
+
+    let root = temp_root("new_family_filesystem_uncertainty");
+    let artifacts = new_family_artifacts(&root);
+    let unreadable_descendants = artifacts
+        .iter()
+        .map(|artifact| {
+            let descendant = artifact.join("unreadable");
+            fs::create_dir(&descendant).unwrap();
+            fs::set_permissions(&descendant, fs::Permissions::from_mode(0o000)).unwrap();
+            descendant
+        })
+        .collect::<Vec<_>>();
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--quiet",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Projects"));
+    assert!(stdout.contains("unreadable"));
+    assert!(!stdout.contains("OxiClean"));
+    for artifact in &artifacts {
+        let relative = artifact
+            .strip_prefix(&root)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            stdout.contains(&format!("{relative} — preserved; reason=unreadable")),
+            "missing warning for {relative}. stdout was:\n{stdout}"
+        );
+        assert!(artifact.exists(), "dry-run must preserve {relative}");
+    }
+
+    for descendant in unreadable_descendants {
+        fs::set_permissions(descendant, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let _ = fs::remove_dir_all(root);
 }
 

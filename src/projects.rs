@@ -20,6 +20,9 @@ const CARGO_FAMILY: &str = "cargo";
 const NODE_FAMILY: &str = "node";
 const PYTHON_FAMILY: &str = "python";
 const NODE_OR_PYTHON_FAMILY: &str = "node_or_python";
+const COMPOSER_FAMILY: &str = "composer";
+const GRADLE_FAMILY: &str = "gradle";
+const TERRAGRUNT_FAMILY: &str = "terragrunt";
 
 /// Parse the CLI's positive, ASCII whole-day age value.
 pub fn parse_min_age(value: &str) -> Result<u64, String> {
@@ -322,6 +325,9 @@ pub fn artifact_family(name: &OsStr) -> Option<&'static str> {
             Some(PYTHON_FAMILY)
         }
         "dist" => Some(NODE_OR_PYTHON_FAMILY),
+        "vendor" => Some(COMPOSER_FAMILY),
+        ".gradle" => Some(GRADLE_FAMILY),
+        ".terragrunt-cache" => Some(TERRAGRUNT_FAMILY),
         _ => None,
     }
 }
@@ -1457,6 +1463,21 @@ fn marker_in_directory(directory: &Path, family: &str) -> Result<MarkerMatch, Ca
             }
             Ok(MarkerMatch::None)
         }
+        COMPOSER_FAMILY => marker_file(directory, "composer.json"),
+        GRADLE_FAMILY => {
+            for name in [
+                "settings.gradle",
+                "settings.gradle.kts",
+                "build.gradle",
+                "build.gradle.kts",
+            ] {
+                if let MarkerMatch::Found(marker) = marker_file(directory, name)? {
+                    return Ok(MarkerMatch::Found(marker));
+                }
+            }
+            Ok(MarkerMatch::None)
+        }
+        TERRAGRUNT_FAMILY => marker_file(directory, "terragrunt.hcl"),
         NODE_OR_PYTHON_FAMILY => {
             let node = marker_in_directory(directory, NODE_FAMILY)?;
             let python = marker_in_directory(directory, PYTHON_FAMILY)?;
@@ -1720,6 +1741,125 @@ mod tests {
         ] {
             assert_eq!(artifact_family(OsStr::new(name)), None);
         }
+    }
+
+    #[test]
+    fn artifact_family_has_exact_composer_gradle_and_terragrunt_names() {
+        for (name, family) in [
+            ("vendor", COMPOSER_FAMILY),
+            (".gradle", GRADLE_FAMILY),
+            (".terragrunt-cache", TERRAGRUNT_FAMILY),
+        ] {
+            assert_eq!(artifact_family(OsStr::new(name)), Some(family));
+        }
+        for name in ["Vendor", "vendor.bak", ".gradle.bak", "terragrunt-cache"] {
+            assert_eq!(artifact_family(OsStr::new(name)), None);
+        }
+    }
+
+    #[test]
+    fn discovery_supports_exact_composer_gradle_and_terragrunt_markers() {
+        let root = temp_root("composer_gradle_terragrunt_families");
+        let cases = [
+            ("composer", "composer.json", "vendor", COMPOSER_FAMILY),
+            (
+                "gradle-settings",
+                "settings.gradle",
+                ".gradle",
+                GRADLE_FAMILY,
+            ),
+            (
+                "gradle-settings-kts",
+                "settings.gradle.kts",
+                ".gradle",
+                GRADLE_FAMILY,
+            ),
+            ("gradle-build", "build.gradle", ".gradle", GRADLE_FAMILY),
+            (
+                "gradle-build-kts",
+                "build.gradle.kts",
+                ".gradle",
+                GRADLE_FAMILY,
+            ),
+            (
+                "terragrunt",
+                "terragrunt.hcl",
+                ".terragrunt-cache",
+                TERRAGRUNT_FAMILY,
+            ),
+        ];
+        for (relative, marker, artifact, family) in cases {
+            let project = marker_project(&root, relative, marker);
+            fs::create_dir(project.join(artifact)).unwrap();
+            let candidate = discover(&root)
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.path == project.join(artifact))
+                .unwrap_or_else(|| panic!("missing candidate {relative}/{artifact}"));
+            assert_eq!(candidate.family, family);
+            assert_eq!(candidate.project_marker, Some(project.join(marker)));
+        }
+
+        let unowned_vendor = root.join("unowned/vendor");
+        fs::create_dir_all(&unowned_vendor).unwrap();
+        let discovery = discover(&root);
+        let candidate = discovery
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == unowned_vendor)
+            .unwrap();
+        assert_eq!(candidate.family, COMPOSER_FAMILY);
+        assert_eq!(candidate.project_marker, None);
+
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+        let unowned = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == "unowned/vendor")
+            .unwrap();
+        assert_eq!(unowned.status, CandidateStatus::Skipped);
+        assert_eq!(unowned.reason, Some(CandidateReason::ArtifactGuardFailed));
+        assert!(unowned_vendor.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovery_uses_nearest_marker_for_nested_mixed_new_families() {
+        let root = temp_root("nested_mixed_new_families");
+        let composer = marker_project(&root, "workspace", "composer.json");
+        fs::create_dir(composer.join("vendor")).unwrap();
+        let gradle = marker_project(&composer, "gradle", "build.gradle.kts");
+        fs::create_dir(gradle.join(".gradle")).unwrap();
+        let terragrunt = marker_project(&gradle, "terragrunt", "terragrunt.hcl");
+        fs::create_dir(terragrunt.join(".terragrunt-cache")).unwrap();
+        let nested_composer = marker_project(&gradle, "composer", "composer.json");
+        fs::create_dir(nested_composer.join("vendor")).unwrap();
+
+        let discovery = discover(&root);
+        let marker = |path: &Path| {
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == path)
+                .and_then(|candidate| candidate.project_marker.as_deref())
+        };
+        assert_eq!(
+            marker(&composer.join("vendor")),
+            Some(composer.join("composer.json").as_path())
+        );
+        assert_eq!(
+            marker(&gradle.join(".gradle")),
+            Some(gradle.join("build.gradle.kts").as_path())
+        );
+        assert_eq!(
+            marker(&terragrunt.join(".terragrunt-cache")),
+            Some(terragrunt.join("terragrunt.hcl").as_path())
+        );
+        assert_eq!(
+            marker(&nested_composer.join("vendor")),
+            Some(nested_composer.join("composer.json").as_path())
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

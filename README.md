@@ -103,8 +103,15 @@ $ oxiclean -A -y
   `.nox`, `__pycache__`, and `dist` belonging to the nearest `pyproject.toml`,
   `setup.py`, or `setup.cfg`
 - Cargo `target` directories belonging to the nearest `Cargo.toml`
+- Composer `vendor` directories belonging to the nearest `composer.json`
+- Gradle `.gradle` directories belonging to the nearest `settings.gradle`,
+  `settings.gradle.kts`, `build.gradle`, or `build.gradle.kts`
+- Terragrunt `.terragrunt-cache` directories belonging to the nearest
+  `terragrunt.hcl`
 - Shared `dist` directories use the nearest Node or Python marker; a `dist`
   without one is preserved
+- Same-named `vendor`, `.gradle`, and `.terragrunt-cache` directories without
+  their exact supporting marker are preserved
 - Only artifacts older than `--projects-min-age` are eligible; the default is 7
   complete days
 
@@ -213,7 +220,8 @@ oxiclean --projects-root ~/src --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14 --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14
 
-# Node, Python, and Cargo artifacts are handled together in one tree
+# Node, Python, Cargo, Composer, Gradle, and Terragrunt artifacts are handled
+# together in one tree
 oxiclean --projects-root ~/src/workspaces --dry-run --json | jq .projects
 ```
 
@@ -378,8 +386,10 @@ the containment boundary, and the filesystem root, your home directory, and
 protected system subtrees are rejected as roots. Nested Node and Python projects
 own artifacts through their nearest exact supporting marker; a same-directory
 Node and Python marker pair uses `package.json` as the deterministic `dist`
-identity marker, while an unowned `dist` is preserved. Uncertain descendants
-are preserved and reported instead of being forcefully removed.
+identity marker. Composer, Gradle, and Terragrunt use only their exact markers
+for `vendor`, `.gradle`, and `.terragrunt-cache`; unowned names are preserved.
+Uncertain descendants are preserved and reported instead of being forcefully
+removed.
 
 **HDD warning.** If your root filesystem lives on a spinning disk, you'll see a heads-up at startup that cleanup may take a while. Reading directory sizes on an HDD with millions of small files (looking at you, `~/.cargo/registry`) is genuinely slow. Not a bug, just physics.
 
@@ -450,10 +460,11 @@ they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
 `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never
 selecting a HuggingFace/torch model cache for deletion, and never claiming a
 model can be cleaned with `--dev` (it can't); `--all` never enabling
-`--dev`/`--trim` or project cleanup; project roots, Cargo/Node/Python ownership,
-exact artifact allowlists, shared `dist` mapping, relative reports, dry-runs,
-recent artifacts, quiet output, JSON status, and no-privilege project runs
-staying within their contracts; trizen's clean staying scoped to the AUR cache
+`--dev`/`--trim` or project cleanup; project roots,
+Cargo/Node/Python/Composer/Gradle/Terragrunt ownership, exact artifact allowlists,
+shared `dist` mapping, relative reports, dry-runs, recent artifacts, quiet
+output, JSON status, and no-privilege project runs staying within their
+contracts; trizen's clean staying scoped to the AUR cache
 so a plain run can't wipe every cached pacman package; aura's prune lists never
 naming `snapshots/` (saved restore points) or `hashes/` (build bookkeeping), and
 its cache dir never being wiped wholesale in either mode; deferring an AUR
