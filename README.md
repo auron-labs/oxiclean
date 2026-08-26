@@ -95,6 +95,12 @@ $ oxiclean -A -y
 - Ruby gems (old versions), PHP composer, Gradle caches, Maven
 - C/C++: ccache, and .NET: NuGet global packages
 
+**Project artifacts** (opt-in with `--projects-root`, not part of `--all`):
+- Cargo `target` directories belonging to the nearest `Cargo.toml` below the
+  supplied root
+- Only artifacts older than `--projects-min-age` are eligible; the default is 7
+  complete days
+
 It handles **50+ distributions** across 10 package manager families. If you're on something obscure it doesn't know, it'll still clean the universal stuff (cache, trash, journal, Flatpak, Snap) without complaining.
 
 ## Installation
@@ -132,7 +138,8 @@ chmod +x oxiclean-x86_64-linux-gnu
 sudo install -Dm755 oxiclean-x86_64-linux-gnu /usr/local/bin/oxiclean
 ```
 
-Requires: Linux, and sudo or doas. Building from source needs Rust 1.70+.
+Requires: Linux. Sudo or doas is needed only for some system operations;
+project cleanup never escalates. Building from source needs Rust 1.70+.
 
 ---
 
@@ -191,6 +198,19 @@ oxiclean --flatpak --snap
 oxiclean --coredumps           # just clear saved crash dumps
 ```
 
+For Cargo build artifacts, pass a single projects root. The root must be an
+existing readable directory and is the entire traversal boundary:
+
+```bash
+oxiclean --projects-root ~/src --dry-run
+oxiclean --projects-root ~/src --projects-min-age 14 --dry-run
+oxiclean --projects-root ~/src --projects-min-age 14
+```
+
+Project cleanup never requests sudo or doas. It skips tracked, recent, mounted,
+unreadable, changed, and not-owned artifacts rather than deleting when safety
+cannot be established. Use `--dry-run` before a real project cleanup.
+
 Or run everything *except* a couple of things with `--skip` (only valid
 alongside `--all`):
 
@@ -204,7 +224,19 @@ the human report — no banner, no colors, no prompts:
 
 ```bash
 oxiclean --all --yes --json | jq .total_freed_bytes
+
+# Inspect project candidates and their status
+oxiclean --projects-root ~/src --dry-run --json | jq .projects
 ```
+
+Project JSON reports include root-relative candidates, their status, age,
+threshold, and observed bytes. A selected project run also reports its byte
+total as `operations.projects`; runs without `--projects-root` emit
+`"projects": null`.
+
+Exit status is 0 for successful cleanup, dry-runs, and clean no-ops; 1 for an
+incomplete project scan or failed deletion; and 2 for invalid arguments or an
+invalid projects root.
 
 ### Cleaning dev tool caches
 
@@ -264,8 +296,10 @@ Options:
   -C, --coredumps                    Clear crash dumps (systemd-coredump & Apport)
   -D, --dev                          Clean dev-tool caches (npm, cargo, pip, ...)
   -T, --trim                         TRIM SSD/NVMe filesystems (not in --all)
-  -A, --all                          Run all cleanup operations (not --dev/--trim)
-      --skip <OPS>                   Skip operations when using --all (comma-separated)
+   -A, --all                          Run all system cleanup operations (not projects/dev/trim)
+       --skip <OPS>                   Skip operations when using --all (comma-separated)
+       --projects-root <DIR>          Scan and clean stale project artifacts below DIR (opt-in; not included in --all)
+       --projects-min-age <DAYS>      Minimum age in whole days for project artifacts (requires --projects-root) [default: 7]
   -d, --deep                         Enable aggressive/deep cleaning mode
   -y, --yes                          Skip all confirmation prompts
   -n, --dry-run                      Preview actions without making changes
@@ -326,7 +360,13 @@ image swaps, not the package manager — while user-level cleanup still runs.
 
 **Privileged commands are resolved to absolute system paths**, never through `$PATH` — a binary you didn't install can't be run as root through this tool. See [DETAILS.md](DETAILS.md#security).
 
-**HDD warning.** On a spinning root disk you'll get a heads-up that cleanup may take a while. Reading directory sizes across millions of small files (looking at you, `~/.cargo/registry`) is genuinely slow. Not a bug, just physics.
+**Project cleanup is deliberately separate.** `--projects-root` is opt-in and
+is not enabled by `--all`. It never escalates privileges. The canonical root is
+the containment boundary, and the filesystem root, your home directory, and
+protected system subtrees are rejected as roots. Uncertain descendants are
+preserved and reported instead of being forcefully removed.
+
+**HDD warning.** If your root filesystem lives on a spinning disk, you'll see a heads-up at startup that cleanup may take a while. Reading directory sizes on an HDD with millions of small files (looking at you, `~/.cargo/registry`) is genuinely slow. Not a bug, just physics.
 
 **Cron-friendly:**
 ```
@@ -340,11 +380,94 @@ Avoid `--deep` in automated runs. Add `--dev` if you want dev caches included.
 
 **[DETAILS.md](DETAILS.md)** covers the longer story:
 
-- [Everything it deliberately spares, and why](DETAILS.md#what-it-spares-and-why) — model weights, pnpm's store, aura's restore points, immutable systems
-- [Security design](DETAILS.md#security) — trusted binary resolution (CWE-426), child environment hardening, self-update guards, the portage build-tmp guards
-- [How it works under the hood](DETAILS.md#how-it-works-under-the-hood) — detection, how freed space is measured, why captured output
-- [Testing](DETAILS.md#testing) — the 132 unit + 17 integration tests, and which ones matter
-- [Contributing](DETAILS.md#contributing) — adding a distro, and what I'd love help with
+```
+/etc/os-release
+  ID=arch          → pacman
+  ID=ubuntu        → apt
+  ID=fedora        → dnf
+  ID=opensuse-...  → zypper
+  ID_LIKE=arch     → pacman  (for derivatives)
+  (unknown)        → universal cleaning only
+```
+
+Freed space is measured by checking directory sizes before and after — not estimated. The one exception is orphan removal, since those files are scattered across the system.
+
+The binary is a single self-contained file (~2 MB). It uses `clap` for CLI
+parsing, `colored` for terminal colors, `clap_complete` for shell completions,
+and `ureq` + `rustls` for the built-in `--update` command — the TLS stack is
+what takes most of the size, but it means self-update needs no external `curl`
+or `wget`. The `musl` build has no runtime dependencies at all (fully static).
+
+---
+
+## Project structure
+
+```
+oxiclean/
+├── Cargo.toml
+├── PKGBUILD
+├── install.sh      # Prebuilt-binary installer (curl | sh)
+├── tests/
+│   └── cli_test.rs
+└── src/
+    ├── main.rs     # CLI parsing, orchestration, summary
+    ├── detect.rs   # Distro detection, privilege/disk detection
+    ├── clean.rs    # System cleaning operations
+    ├── dev.rs      # Dev-tool cache cleanup (npm, cargo, pip, ...)
+    ├── projects.rs # Opt-in project artifact cleanup (--projects-root)
+    ├── update.rs   # Self-update (--update): GitHub check, verify, swap
+    └── utils.rs    # Command execution, file ops, helpers
+```
+
+---
+
+## Testing
+
+```bash
+cargo test
+cargo test -- --nocapture  # with output
+cargo clippy -- -D warnings
+cargo fmt -- --check
+```
+
+There are 121 unit tests and 24 integration tests. The interesting ones aren't the trivial "does this format correctly" checks — they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`, `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never selecting a HuggingFace/torch model cache for deletion, and never claiming a model can be cleaned with `--dev` (it can't); `--all` never enabling `--dev`/`--trim` or project cleanup; project roots, Cargo ownership, relative reports, dry-runs, recent artifacts, quiet output, JSON status, and no-privilege project runs staying within their contracts; trizen's clean staying scoped to the AUR cache so a plain run can't wipe every cached pacman package; aura's prune lists never naming `snapshots/` (saved restore points) or `hashes/` (build bookkeeping), and its cache dir never being wiped wholesale in either mode; deferring an AUR helper's cache to the AUR section never stranding it when that section isn't running; each measured cache path matching what its clean command actually clears (a mismatch silently under-reports); hostile `PORTAGE_TMPDIR` values never resolving to a deletable path, and the Gentoo build-tmp cleanup clearing contents while leaving the directory itself; `--json` output parsing as valid JSON; read-only-rootfs detection matching only the exact `ro` mount flag; and self-update refusing to overwrite a package-manager-owned binary. Those are the ones that would actually ruin someone's day.
+
+The package-cache path for every family has been checked by running the tool in
+a container for that distro, not just read off documentation — that is how the
+Void, Alpine and openSUSE bugs in 1.7.1 were found.
+
+---
+
+## Contributing
+
+```bash
+git clone https://github.com/croaky-fx/oxiclean.git
+cd oxiclean
+cargo build && cargo test
+```
+
+**Adding a new distro** — the process is pretty mechanical:
+1. Add a variant to the `Distro` enum in `detect.rs`
+2. Add its ID to the detection arrays
+3. Add cache cleaning in `clean.rs → pkg_cache()`
+4. Add orphan removal in `clean.rs → orphans()` (skip if the distro is atomic/immutable — it has no orphans)
+5. Update the README table
+6. Test it (a VM or container works fine)
+
+**Things I'd love help with:**
+- Testing on immutable systems (Silverblue, Kinoite, Bazzite, SteamOS, MicroOS) — the atomic/read-only paths are the newest and least battle-tested
+- **Testing on a real `aura` install.** aura has no command that cleans its own
+  cache (`-Sc` passes through to pacman; `-Cc` is the downgrade namespace, takes a
+  mandatory version count, and also targets the pacman cache), so oxiclean clears
+  `~/.cache/aura/builds` directly, with built tarballs and AUR git clones behind
+  `--deep`, and `snapshots/` (restore points) plus `hashes/` (build bookkeeping)
+  never touched. That logic is covered by unit tests but has only been exercised
+  against a stubbed binary and a hand-made directory tree — a check against a
+  real aura install, especially that the directory names still match, would be
+  genuinely useful.
+- More dev tools in `--dev` (mix, rebar, sbt...)
+- Better distro-specific docs for Alpine / Void / Nix edge cases
+- A couple more real-world smoke tests on HDD systems
 
 ---
 

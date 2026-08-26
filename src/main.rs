@@ -1,13 +1,15 @@
 mod clean;
 mod detect;
 mod dev;
+pub mod projects;
 mod update;
 mod utils;
 
 use clap::{CommandFactory, Parser};
 use clap_complete::aot::{generate, Shell};
 use colored::Colorize;
-use std::time::Instant;
+use std::path::PathBuf;
+use std::time::{Instant, SystemTime};
 
 use crate::detect::{AurHelper, DiskType, Distro, Privilege};
 
@@ -58,11 +60,11 @@ impl SystemInfo {
         appropriate cleanup commands.\n\
         \n\
         EXAMPLES:\n  \
-        oxiclean --all                  Clean everything (with prompts)\n  \
-        oxiclean --all --yes            Clean everything (no prompts)\n  \
+        oxiclean --all                  Clean all system operations (with prompts)\n  \
+        oxiclean --all --yes            Clean all system operations (no prompts)\n  \
         oxiclean --all --yes --deep     Aggressive clean (no prompts)\n  \
         oxiclean --cache --trash        Only clean cache & trash\n  \
-        oxiclean --all --dry-run        Preview what would be cleaned\n  \
+        oxiclean --all --dry-run        Preview system cleanup\n  \
         oxiclean --packages --orphans   Clean pkg cache & orphans only\n  \
         oxiclean --dev                  Clean dev-tool caches (npm, cargo, ...)\n  \
         oxiclean --all --dev --dry-run  Preview everything including dev caches\n  \
@@ -118,7 +120,7 @@ struct Cli {
     #[arg(short = 'T', long)]
     trim: bool,
 
-    /// Run all cleanup operations
+    /// Run all system cleanup operations (not projects, dev, or trim)
     #[arg(short = 'A', long)]
     all: bool,
 
@@ -172,6 +174,21 @@ struct Cli {
     /// only; package-manager installs are told to use their package manager).
     #[arg(short = 'u', long)]
     update: bool,
+
+    /// Scan and clean stale project artifacts below DIR (opt-in; not included in --all)
+    #[arg(long, value_name = "DIR", conflicts_with = "update")]
+    projects_root: Option<PathBuf>,
+
+    /// Minimum age in whole days for project artifacts (requires --projects-root)
+    #[arg(
+        long,
+        value_name = "DAYS",
+        default_value = "7",
+        value_parser = projects::parse_min_age,
+        requires = "projects_root",
+        conflicts_with = "update"
+    )]
+    projects_min_age: u64,
 }
 
 /// The set of cleanup operations to run, resolved from the CLI flags.
@@ -196,6 +213,7 @@ struct Ops {
     coredumps: bool,
     dev: bool,
     trim: bool,
+    projects: bool,
 }
 
 /// The operations `--all` turns on — and therefore the only names `--skip`
@@ -251,6 +269,7 @@ impl Ops {
             // maintenance rather than cache cleanup.
             dev: cli.dev,
             trim: cli.trim,
+            projects: cli.projects_root.is_some(),
         })
     }
 
@@ -267,6 +286,7 @@ impl Ops {
             || self.coredumps
             || self.dev
             || self.trim
+            || self.projects
     }
 
     /// True if any selected operation needs elevated privileges.
@@ -316,13 +336,21 @@ fn main() {
     let ops = match Ops::resolve(&cli) {
         Ok(o) => o,
         Err(msg) => {
-            if cli.json {
-                println!("{{\"error\":{}}}", json_string(&msg));
-            } else {
-                utils::error(&msg);
-            }
-            std::process::exit(2);
+            exit_user_error(&msg, cli.json);
         }
+    };
+
+    let projects_root = if ops.projects {
+        match projects::resolve_projects_root(
+            cli.projects_root
+                .as_deref()
+                .expect("projects operation requires a projects root"),
+        ) {
+            Ok(root) => Some(root),
+            Err(error) => exit_user_error(&error.to_string(), cli.json),
+        }
+    } else {
+        None
     };
 
     // --json implies non-interactive: destructive prompts must never block on
@@ -350,6 +378,9 @@ fn main() {
 
     // ── Banner ──
     utils::banner(env!("CARGO_PKG_VERSION"));
+
+    // All project candidates in this invocation use the same command time.
+    let command_time = SystemTime::now();
 
     // ── Detect everything once ──
     let sys = SystemInfo::detect();
@@ -534,10 +565,38 @@ fn main() {
         record("trim", f, &mut total_freed, &mut results);
     }
 
+    let mut projects_report = None;
+    let mut projects_failed = false;
+    if ops.projects {
+        let root = projects_root
+            .as_deref()
+            .expect("projects operation requires a resolved root");
+        let config = projects::ProjectsConfig::new(root, cli.projects_min_age, cli.dry_run);
+        let report = match projects::run_at_resolved(&config, root, command_time) {
+            Ok(report) => report,
+            Err(error) => exit_user_error(&error.to_string(), cli.json),
+        };
+        let bytes = report.bytes();
+        projects_failed = report.status != projects::ProjectStatus::Ok;
+        if !cli.json {
+            print_projects_report(&report);
+        }
+        record("projects", bytes, &mut total_freed, &mut results);
+        projects_report = Some(report);
+    }
+
     // ── Summary ──
     let elapsed = timer.elapsed();
     if cli.json {
-        print_json_report(&sys, cli.dry_run, cli.deep, total_freed, elapsed, &results);
+        print_json_report(
+            &sys,
+            cli.dry_run,
+            cli.deep,
+            total_freed,
+            elapsed,
+            &results,
+            projects_report.as_ref(),
+        );
     } else {
         println!();
         println!(
@@ -572,12 +631,95 @@ fn main() {
         );
         println!();
     }
+
+    if projects_failed {
+        std::process::exit(1);
+    }
+}
+
+fn exit_user_error(message: &str, json: bool) -> ! {
+    if json {
+        println!("{{\"error\":{}}}", json_string(message));
+    } else {
+        utils::error(message);
+    }
+    std::process::exit(2);
+}
+
+fn print_projects_report(report: &projects::ProjectsReport) {
+    utils::section("Projects");
+    for candidate in &report.candidates {
+        let age = candidate
+            .age_days
+            .map(|days| days.to_string())
+            .unwrap_or_else(|| "n/a".to_string());
+        let reason = candidate
+            .reason
+            .map(|reason| reason.to_string())
+            .unwrap_or_else(|| "incomplete_scan".to_string());
+        match candidate.status {
+            projects::CandidateStatus::Removed => utils::success(&format!(
+                "{} — removed; age={}d; threshold={}d; bytes={}",
+                candidate.path, age, candidate.threshold_days, candidate.bytes
+            )),
+            projects::CandidateStatus::WouldRemove => utils::success(&format!(
+                "{} — would remove; age={}d; threshold={}d; bytes={}",
+                candidate.path, age, candidate.threshold_days, candidate.bytes
+            )),
+            projects::CandidateStatus::Recent => utils::skip(&format!(
+                "{} — retained; age={}d; threshold={}d",
+                candidate.path, age, candidate.threshold_days
+            )),
+            projects::CandidateStatus::Skipped
+                if matches!(
+                    candidate.reason,
+                    Some(
+                        projects::CandidateReason::TrackedByGit
+                            | projects::CandidateReason::ArtifactGuardFailed
+                    )
+                ) =>
+            {
+                utils::skip(&format!(
+                    "{} — skipped; reason={}; age={}; threshold={}d",
+                    candidate.path, reason, age, candidate.threshold_days
+                ))
+            }
+            projects::CandidateStatus::Skipped => utils::warning(&format!(
+                "{} — preserved; reason={}; age={}; threshold={}d",
+                candidate.path, reason, age, candidate.threshold_days
+            )),
+            projects::CandidateStatus::Failed => utils::error(&format!(
+                "{} — deletion failed; reason=deletion_failed; age={}; threshold={}d; bytes={}",
+                candidate.path, age, candidate.threshold_days, candidate.bytes
+            )),
+            // A race that removes the candidate is benign and has no action line.
+            projects::CandidateStatus::Disappeared => {}
+        }
+    }
+
+    for warning in &report.warnings {
+        if warning.reason != projects::CandidateReason::DeletionFailed {
+            utils::warning(&format!(
+                "Projects scan incomplete: {}; reason={}",
+                warning.path, warning.reason
+            ));
+        }
+    }
+
+    if report.status == projects::ProjectStatus::Ok
+        && !report.candidates.iter().any(|candidate| {
+            matches!(
+                candidate.status,
+                projects::CandidateStatus::Removed | projects::CandidateStatus::WouldRemove
+            )
+        })
+    {
+        utils::success("No stale project artifacts found");
+    }
 }
 
 /// Escape a string as a JSON string literal (including surrounding quotes).
-/// Small hand-rolled encoder — we emit only a handful of known-short strings
-/// (distro name, op names, error messages), so pulling in a serializer here
-/// would be overkill.
+/// Used only for pre-report error objects; completed reports use serde_json.
 fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
@@ -605,20 +747,25 @@ fn print_json_report(
     total_freed: u64,
     elapsed: std::time::Duration,
     results: &[(&str, u64)],
+    projects: Option<&projects::ProjectsReport>,
 ) {
-    let ops_json: Vec<String> = results
+    let operations = results
         .iter()
-        .map(|(name, bytes)| format!("{}:{}", json_string(name), bytes))
-        .collect();
+        .map(|(name, bytes)| ((*name).to_string(), *bytes))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let report = serde_json::json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        "distro": sys.distro.name(),
+        "dry_run": dry_run,
+        "deep": deep,
+        "operations": operations,
+        "total_freed_bytes": total_freed,
+        "elapsed_secs": elapsed.as_secs_f64(),
+        "projects": projects,
+    });
     println!(
-        "{{\"version\":{},\"distro\":{},\"dry_run\":{},\"deep\":{},\"operations\":{{{}}},\"total_freed_bytes\":{},\"elapsed_secs\":{:.2}}}",
-        json_string(env!("CARGO_PKG_VERSION")),
-        json_string(sys.distro.name()),
-        dry_run,
-        deep,
-        ops_json.join(","),
-        total_freed,
-        elapsed.as_secs_f64()
+        "{}",
+        serde_json::to_string(&report).expect("JSON report is serializable")
     );
 }
 
@@ -645,6 +792,7 @@ mod tests {
         // wiping dev caches (and re-download-heavy model caches) on --all.
         assert!(!ops.dev, "--all must NEVER enable --dev");
         assert!(!ops.trim, "--all must NEVER enable --trim");
+        assert!(!ops.projects, "--all must NEVER enable projects");
     }
 
     #[test]
@@ -706,6 +854,27 @@ mod tests {
         // ...but coredumps (root-owned dirs) does.
         let ops = Ops::resolve(&parse(&["oxiclean", "--coredumps"])).unwrap();
         assert!(ops.needs_sudo());
+
+        let ops = Ops::resolve(&parse(&["oxiclean", "--projects-root", "/tmp"])).unwrap();
+        assert!(ops.projects);
+        assert!(
+            !ops.needs_sudo(),
+            "projects cleanup must never acquire privileges"
+        );
+    }
+
+    #[test]
+    fn test_projects_min_age_is_native_clap_dependency() {
+        let error = Cli::try_parse_from(["oxiclean", "--projects-min-age", "3"])
+            .err()
+            .expect("minimum age without a root must be rejected");
+        assert!(error.to_string().contains("--projects-root"));
+    }
+
+    #[test]
+    fn test_projects_flags_conflict_with_update() {
+        assert!(Cli::try_parse_from(["oxiclean", "--update", "--projects-root", "/tmp"]).is_err());
+        assert!(Cli::try_parse_from(["oxiclean", "--update", "--projects-min-age", "3"]).is_err());
     }
 
     // ── JSON string encoder ──
