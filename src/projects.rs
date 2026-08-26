@@ -1,4 +1,4 @@
-//! Safe, opt-in cleanup of stale Cargo project artifacts.
+//! Safe, opt-in cleanup of stale project artifacts.
 //!
 //! This module deliberately owns the strict filesystem rules for project
 //! cleanup. The existing system and developer cache cleaners are intentionally
@@ -16,6 +16,10 @@ use std::time::{Duration, SystemTime};
 
 const SECONDS_PER_DAY: u64 = 86_400;
 const VCS_ADMIN_DIRS: &[&str] = &[".git", ".hg", ".svn", ".jj", ".bzr", "_darcs"];
+const CARGO_FAMILY: &str = "cargo";
+const NODE_FAMILY: &str = "node";
+const PYTHON_FAMILY: &str = "python";
+const NODE_OR_PYTHON_FAMILY: &str = "node_or_python";
 
 /// Parse the CLI's positive, ASCII whole-day age value.
 pub fn parse_min_age(value: &str) -> Result<u64, String> {
@@ -145,6 +149,10 @@ pub struct ProjectCandidate {
     parent_abs: PathBuf,
     #[serde(skip)]
     project_marker: Option<PathBuf>,
+    #[serde(skip)]
+    family: &'static str,
+    #[serde(skip)]
+    marker_error: Option<CandidateReason>,
     #[serde(skip)]
     identity: Option<FileIdentity>,
     #[serde(skip)]
@@ -276,7 +284,7 @@ pub fn resolve_projects_root(input: impl AsRef<Path>) -> Result<PathBuf, Project
     Ok(canonical)
 }
 
-/// Discover Cargo artifact paths under an already canonical root.
+/// Discover allowlisted project artifact paths under an already canonical root.
 pub fn discover(root: &Path) -> Discovery {
     let mounts = MountTable::load();
     discover_with(root, &mounts)
@@ -293,23 +301,29 @@ pub struct Discovery {
 pub struct DiscoveredCandidate {
     pub path: PathBuf,
     pub project_marker: Option<PathBuf>,
+    family: &'static str,
+    marker_error: Option<CandidateReason>,
 }
 
 /// Find the nearest Cargo marker at or above a directory.
 pub fn nearest_marker(path: &Path) -> Option<PathBuf> {
-    let mut current = Some(path);
-    while let Some(directory) = current {
-        if cargo_marker(directory) {
-            return Some(directory.join("Cargo.toml"));
-        }
-        current = directory.parent();
-    }
-    None
+    nearest_marker_for_family(Some(path), None, CARGO_FAMILY)
+        .ok()
+        .flatten()
 }
 
-/// Return the artifact family supported by this packet.
+/// Return the exact artifact family supported by this packet.
 pub fn artifact_family(name: &OsStr) -> Option<&'static str> {
-    (name == OsStr::new("target")).then_some("cargo")
+    match name.to_str()? {
+        "target" => Some(CARGO_FAMILY),
+        "node_modules" | ".next" | ".nuxt" | ".output" | ".turbo" | ".parcel-cache"
+        | ".angular" | ".svelte-kit" | ".astro" | "coverage" | ".expo" => Some(NODE_FAMILY),
+        "venv" | ".venv" | ".pytest_cache" | ".mypy_cache" | ".tox" | ".nox" | "__pycache__" => {
+            Some(PYTHON_FAMILY)
+        }
+        "dist" => Some(NODE_OR_PYTHON_FAMILY),
+        _ => None,
+    }
 }
 
 /// Read metadata without following a symlink and preserve filesystem state.
@@ -523,6 +537,8 @@ fn evaluate_candidate(
         path_abs: discovered.path.clone(),
         parent_abs,
         project_marker: discovered.project_marker,
+        family: discovered.family,
+        marker_error: discovered.marker_error,
         identity: None,
         parent_identity: None,
         mount: None,
@@ -549,6 +565,9 @@ fn evaluate_candidate(
             root,
             warnings,
         );
+    }
+    if let Some(reason) = candidate.marker_error {
+        return skip_candidate(candidate, reason, true, root, warnings);
     }
     if candidate.project_marker.is_none() {
         return skip_candidate(
@@ -756,7 +775,11 @@ fn revalidate_candidate(
         return Revalidation::Skipped(CandidateReason::NotOwned, true);
     }
 
-    let marker = match nearest_marker_within(candidate.path_abs.parent(), root) {
+    let marker = match nearest_marker_for_family(
+        candidate.path_abs.parent(),
+        Some(root),
+        candidate.family,
+    ) {
         Ok(marker) => marker,
         Err(reason) => return Revalidation::Skipped(reason, true),
     };
@@ -838,14 +861,13 @@ fn discover_with(root: &Path, mounts: &FsState<MountTable>) -> Discovery {
         );
         return discovery;
     }
-    walk_directory(root, root, None, mounts, &mut discovery);
+    walk_directory(root, root, mounts, &mut discovery);
     discovery
 }
 
 fn walk_directory(
     directory: &Path,
     root: &Path,
-    inherited_marker: Option<PathBuf>,
     mounts: &FsState<MountTable>,
     discovery: &mut Discovery,
 ) {
@@ -866,21 +888,7 @@ fn walk_directory(
         return;
     }
 
-    let marker = match cargo_marker_state(directory) {
-        FsState::Present(true) => Some(directory.join("Cargo.toml")),
-        FsState::Present(false) | FsState::Missing => inherited_marker,
-        FsState::Uncertain => {
-            add_warning(
-                &mut discovery.warnings,
-                root,
-                directory,
-                CandidateReason::Unreadable,
-            );
-            return;
-        }
-    };
-
-    let entries = match fs::read_dir(directory) {
+    let read_dir = match fs::read_dir(directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return,
         Err(_) => {
@@ -894,7 +902,8 @@ fn walk_directory(
         }
     };
 
-    for entry in entries {
+    let mut entries = Vec::new();
+    for entry in read_dir {
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
@@ -908,7 +917,11 @@ fn walk_directory(
                 continue;
             }
         };
-        inspect_entry(&entry, root, &marker, mounts, discovery);
+        entries.push(entry);
+    }
+    entries.sort_by_key(|entry| entry.file_name());
+    for entry in entries {
+        inspect_entry(&entry, root, mounts, discovery);
     }
 
     match fs::symlink_metadata(directory) {
@@ -934,7 +947,6 @@ fn walk_directory(
 fn inspect_entry(
     entry: &DirEntry,
     root: &Path,
-    marker: &Option<PathBuf>,
     mounts: &FsState<MountTable>,
     discovery: &mut Discovery,
 ) {
@@ -961,7 +973,7 @@ fn inspect_entry(
         return;
     }
 
-    if artifact_family(name.as_os_str()).is_some() {
+    if let Some(family) = artifact_family(name.as_os_str()) {
         if is_nested_mountpoint(root, &path, mounts) {
             add_warning(
                 &mut discovery.warnings,
@@ -971,9 +983,16 @@ fn inspect_entry(
             );
             return;
         }
+        let (project_marker, marker_error) =
+            match nearest_marker_for_family(path.parent(), Some(root), family) {
+                Ok(marker) => (marker, None),
+                Err(reason) => (None, Some(reason)),
+            };
         discovery.candidates.push(DiscoveredCandidate {
             path,
-            project_marker: marker.clone(),
+            project_marker,
+            family,
+            marker_error,
         });
         return;
     }
@@ -991,7 +1010,7 @@ fn inspect_entry(
         return;
     }
 
-    walk_directory(&path, root, marker.clone(), mounts, discovery);
+    walk_directory(&path, root, mounts, discovery);
 }
 
 fn assess_activity_with(
@@ -1191,7 +1210,7 @@ fn git_eligibility_inner(
 
 fn vcs_admin_present(path: &Path, project_marker: Option<&Path>) -> Option<bool> {
     // Do not let unrelated VCS markers in an ancestor of the temp root affect
-    // this project. A discovered candidate supplies its Cargo project boundary;
+    // this project. A discovered candidate supplies its project boundary;
     // standalone checks only need to inspect the path itself.
     let boundary = project_marker
         .and_then(Path::parent)
@@ -1397,38 +1416,73 @@ fn unescape_mountinfo(value: &str) -> Option<String> {
     String::from_utf8(output).ok()
 }
 
-fn cargo_marker(directory: &Path) -> bool {
-    cargo_marker_state(directory) == FsState::Present(true)
-}
-
-fn cargo_marker_state(directory: &Path) -> FsState<bool> {
-    match fs::symlink_metadata(directory.join("Cargo.toml")) {
-        Ok(metadata) => FsState::Present(metadata.file_type().is_file()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => FsState::Present(false),
-        Err(_) => FsState::Uncertain,
-    }
-}
-
-fn nearest_marker_within(
+fn nearest_marker_for_family(
     path: Option<&Path>,
-    root: &Path,
+    root: Option<&Path>,
+    family: &str,
 ) -> Result<Option<PathBuf>, CandidateReason> {
     let mut current = path;
     while let Some(directory) = current {
-        if !directory.starts_with(root) {
-            return Ok(None);
+        if let Some(root) = root {
+            if !directory.starts_with(root) {
+                return Ok(None);
+            }
         }
-        match cargo_marker_state(directory) {
-            FsState::Present(true) => return Ok(Some(directory.join("Cargo.toml"))),
-            FsState::Present(false) | FsState::Missing => {}
-            FsState::Uncertain => return Err(CandidateReason::Unreadable),
+        match marker_in_directory(directory, family)? {
+            MarkerMatch::Found(marker) => return Ok(Some(marker)),
+            MarkerMatch::None => {}
         }
-        if directory == root {
+        if root == Some(directory) {
             break;
         }
         current = directory.parent();
     }
     Ok(None)
+}
+
+enum MarkerMatch {
+    Found(PathBuf),
+    None,
+}
+
+fn marker_in_directory(directory: &Path, family: &str) -> Result<MarkerMatch, CandidateReason> {
+    match family {
+        CARGO_FAMILY => marker_file(directory, "Cargo.toml"),
+        NODE_FAMILY => marker_file(directory, "package.json"),
+        PYTHON_FAMILY => {
+            for name in ["pyproject.toml", "setup.py", "setup.cfg"] {
+                if let MarkerMatch::Found(marker) = marker_file(directory, name)? {
+                    return Ok(MarkerMatch::Found(marker));
+                }
+            }
+            Ok(MarkerMatch::None)
+        }
+        NODE_OR_PYTHON_FAMILY => {
+            let node = marker_in_directory(directory, NODE_FAMILY)?;
+            let python = marker_in_directory(directory, PYTHON_FAMILY)?;
+            match (node, python) {
+                // A same-directory Node marker is the stable identity choice.
+                (MarkerMatch::Found(marker), MarkerMatch::Found(_)) => {
+                    Ok(MarkerMatch::Found(marker))
+                }
+                (MarkerMatch::Found(marker), MarkerMatch::None)
+                | (MarkerMatch::None, MarkerMatch::Found(marker)) => Ok(MarkerMatch::Found(marker)),
+                (MarkerMatch::None, MarkerMatch::None) => Ok(MarkerMatch::None),
+            }
+        }
+        _ => Ok(MarkerMatch::None),
+    }
+}
+
+fn marker_file(directory: &Path, name: &str) -> Result<MarkerMatch, CandidateReason> {
+    match fs::symlink_metadata(directory.join(name)) {
+        Ok(metadata) if metadata.file_type().is_file() => {
+            Ok(MarkerMatch::Found(directory.join(name)))
+        }
+        Ok(_) => Ok(MarkerMatch::None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(MarkerMatch::None),
+        Err(_) => Err(CandidateReason::Unreadable),
+    }
 }
 
 fn strictly_below(path: &Path, root: &Path) -> bool {
@@ -1560,6 +1614,13 @@ mod tests {
         project
     }
 
+    fn marker_project(root: &Path, relative: &str, marker: &str) -> PathBuf {
+        let project = root.join(relative);
+        fs::create_dir_all(&project).unwrap();
+        fs::write(project.join(marker), "fixture").unwrap();
+        project
+    }
+
     fn stale_now() -> SystemTime {
         SystemTime::now() + Duration::from_secs(8 * SECONDS_PER_DAY)
     }
@@ -1616,6 +1677,248 @@ mod tests {
                 .and_then(|candidate| candidate.project_marker.as_ref()),
             None
         );
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn artifact_family_has_only_the_exact_node_and_python_names() {
+        for name in [
+            "node_modules",
+            ".next",
+            ".nuxt",
+            ".output",
+            ".turbo",
+            ".parcel-cache",
+            ".angular",
+            ".svelte-kit",
+            ".astro",
+            "coverage",
+            ".expo",
+        ] {
+            assert_eq!(artifact_family(OsStr::new(name)), Some(NODE_FAMILY));
+        }
+        for name in [
+            "venv",
+            ".venv",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".tox",
+            ".nox",
+            "__pycache__",
+        ] {
+            assert_eq!(artifact_family(OsStr::new(name)), Some(PYTHON_FAMILY));
+        }
+        assert_eq!(
+            artifact_family(OsStr::new("dist")),
+            Some(NODE_OR_PYTHON_FAMILY)
+        );
+        for name in [
+            "node-modules",
+            "node_modules.bak",
+            "pytest_cache",
+            "__pycache__.bak",
+        ] {
+            assert_eq!(artifact_family(OsStr::new(name)), None);
+        }
+    }
+
+    #[test]
+    fn discovery_supports_exact_node_python_markers_and_artifacts() {
+        let root = temp_root("node_python_families");
+        let node = marker_project(&root, "node", "package.json");
+        let node_artifacts = [
+            "node_modules",
+            "dist",
+            ".next",
+            ".nuxt",
+            ".output",
+            ".turbo",
+            ".parcel-cache",
+            ".angular",
+            ".svelte-kit",
+            ".astro",
+            "coverage",
+            ".expo",
+        ];
+        for artifact in node_artifacts.iter().copied() {
+            fs::create_dir(node.join(artifact)).unwrap();
+        }
+
+        let python_artifacts = [
+            "venv",
+            ".venv",
+            ".pytest_cache",
+            ".mypy_cache",
+            ".tox",
+            ".nox",
+            "__pycache__",
+            "dist",
+        ];
+        let python_projects: Vec<_> = ["pyproject.toml", "setup.py", "setup.cfg"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, marker)| {
+                (
+                    marker_project(&root, &format!("python-{index}"), marker),
+                    marker,
+                )
+            })
+            .collect();
+        for (project, _) in &python_projects {
+            for artifact in python_artifacts.iter().copied() {
+                fs::create_dir(project.join(artifact)).unwrap();
+            }
+        }
+
+        let discovery = discover(&root);
+        for artifact in node_artifacts.iter().copied() {
+            let candidate = discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == node.join(artifact))
+                .unwrap_or_else(|| panic!("missing Node candidate {artifact}"));
+            assert_eq!(
+                candidate.project_marker.as_deref(),
+                Some(node.join("package.json").as_path())
+            );
+        }
+        for (project, marker) in &python_projects {
+            for artifact in python_artifacts.iter().copied() {
+                let candidate = discovery
+                    .candidates
+                    .iter()
+                    .find(|candidate| candidate.path == project.join(artifact))
+                    .unwrap_or_else(|| panic!("missing Python candidate {artifact}"));
+                assert_eq!(
+                    candidate.project_marker.as_deref(),
+                    Some(project.join(marker).as_path())
+                );
+            }
+        }
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn report_preserves_sorted_discovery_order() {
+        let root = temp_root("discovery_order");
+        let python = marker_project(&root, "a-python", "setup.cfg");
+        for artifact in [".pytest_cache", "venv"] {
+            fs::create_dir(python.join(artifact)).unwrap();
+        }
+        let node = marker_project(&root, "z-node", "package.json");
+        for artifact in ["node_modules", "dist", ".next"] {
+            fs::create_dir(node.join(artifact)).unwrap();
+        }
+
+        let expected = vec![
+            "a-python/.pytest_cache".to_string(),
+            "a-python/venv".to_string(),
+            "z-node/.next".to_string(),
+            "z-node/dist".to_string(),
+            "z-node/node_modules".to_string(),
+        ];
+        let discovery = discover(&root);
+        let discovery_paths = discovery
+            .candidates
+            .iter()
+            .map(|candidate| relative_path(&root, &candidate.path))
+            .collect::<Vec<_>>();
+        assert_eq!(discovery_paths, expected);
+
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+        let report_paths = report
+            .candidates
+            .iter()
+            .map(|candidate| candidate.path.clone())
+            .collect::<Vec<_>>();
+        assert_eq!(report_paths, expected);
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn discovery_uses_nearest_family_marker_for_nested_mixed_projects_and_dist() {
+        let root = temp_root("mixed_node_python");
+        let outer_node = marker_project(&root, "outer", "package.json");
+        fs::create_dir(outer_node.join("dist")).unwrap();
+        fs::create_dir(outer_node.join("node_modules")).unwrap();
+
+        let nested_python = marker_project(&outer_node, "python", "setup.py");
+        fs::create_dir(nested_python.join("dist")).unwrap();
+        fs::create_dir(nested_python.join(".venv")).unwrap();
+
+        let nested_node = marker_project(&nested_python, "node", "package.json");
+        fs::create_dir(nested_node.join("dist")).unwrap();
+        fs::create_dir(nested_node.join(".next")).unwrap();
+
+        let unowned_dist = root.join("dist");
+        fs::create_dir(&unowned_dist).unwrap();
+
+        let discovery = discover(&root);
+        let marker = |path: &Path| {
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == path)
+                .and_then(|candidate| candidate.project_marker.as_deref())
+        };
+        assert_eq!(
+            marker(&outer_node.join("dist")),
+            Some(outer_node.join("package.json").as_path())
+        );
+        assert_eq!(
+            marker(&nested_python.join("dist")),
+            Some(nested_python.join("setup.py").as_path())
+        );
+        assert_eq!(
+            marker(&nested_node.join("dist")),
+            Some(nested_node.join("package.json").as_path())
+        );
+        assert_eq!(marker(&unowned_dist), None);
+        assert_eq!(
+            discovery
+                .candidates
+                .iter()
+                .filter(|candidate| candidate.path == unowned_dist)
+                .count(),
+            1
+        );
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+        let unowned = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == "dist")
+            .unwrap();
+        assert_eq!(unowned.status, CandidateStatus::Skipped);
+        assert_eq!(unowned.reason, Some(CandidateReason::ArtifactGuardFailed));
+        assert!(unowned_dist.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn dist_with_both_markers_uses_node_marker_for_identity_and_revalidation() {
+        let root = temp_root("shared_dist");
+        let _outer = marker_project(&root, "outer", "package.json");
+        let project = marker_project(&root, "outer/project", "package.json");
+        let node_marker = project.join("package.json");
+        fs::write(project.join("setup.cfg"), "fixture").unwrap();
+        let dist = project.join("dist");
+        fs::create_dir(&dist).unwrap();
+
+        let discovery = discover(&root);
+        assert_eq!(
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == dist)
+                .and_then(|candidate| candidate.project_marker.as_deref()),
+            Some(node_marker.as_path())
+        );
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].path, "outer/project/dist");
+        assert_eq!(report.candidates[0].status, CandidateStatus::WouldRemove);
+        assert_eq!(report.candidates[0].reason, None);
+        assert!(dist.exists());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2065,6 +2368,69 @@ mod tests {
             Revalidation::Skipped(CandidateReason::ChangedDuringScan, true)
         ));
         let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn family_marker_changes_are_rejected_during_final_revalidation() {
+        for (label, marker, artifact, replacement_marker) in [
+            ("node", "package.json", "node_modules", None),
+            ("python", "pyproject.toml", ".venv", Some("setup.cfg")),
+        ] {
+            let root = temp_root(&format!("marker_revalidation_{label}"));
+            let project = marker_project(&root, "project", marker);
+            let artifact_path = project.join(artifact);
+            fs::create_dir(&artifact_path).unwrap();
+            let now = stale_now();
+            let mounts = MountTable::load();
+            let discovered = discover_with(&root, &mounts)
+                .candidates
+                .into_iter()
+                .find(|candidate| candidate.path == artifact_path)
+                .unwrap();
+            let mut warnings = Vec::new();
+            let mut candidate = evaluate_candidate(
+                discovered,
+                &root,
+                7,
+                Duration::from_secs(7 * SECONDS_PER_DAY),
+                now,
+                current_uid(),
+                &mounts,
+                &mut warnings,
+            );
+            assert!(candidate.eligible, "{label} candidate should be eligible");
+
+            fs::remove_file(project.join(marker)).unwrap();
+            if let Some(replacement_marker) = replacement_marker {
+                fs::write(project.join(replacement_marker), "fixture").unwrap();
+            }
+
+            assert!(matches!(
+                revalidate_candidate(
+                    &candidate,
+                    &root,
+                    now,
+                    Duration::from_secs(7 * SECONDS_PER_DAY),
+                    current_uid(),
+                ),
+                Revalidation::Skipped(CandidateReason::ChangedDuringScan, true)
+            ));
+
+            candidate.parent_identity = Some(FileIdentity::from(
+                &fs::symlink_metadata(&candidate.parent_abs).unwrap(),
+            ));
+            assert!(matches!(
+                revalidate_candidate(
+                    &candidate,
+                    &root,
+                    now,
+                    Duration::from_secs(7 * SECONDS_PER_DAY),
+                    current_uid(),
+                ),
+                Revalidation::Skipped(CandidateReason::ArtifactGuardFailed, false)
+            ));
+            let _ = fs::remove_dir_all(root);
+        }
     }
 
     #[test]

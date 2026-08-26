@@ -32,18 +32,29 @@ fn cargo_project(root: &Path, relative: &str) -> PathBuf {
     project
 }
 
-fn old_target(project: &Path) -> PathBuf {
-    let target = project.join("target");
-    fs::create_dir_all(&target).unwrap();
-    fs::write(target.join("artifact"), b"fixture artifact").unwrap();
+fn marker_project(root: &Path, relative: &str, marker: &str) -> PathBuf {
+    let project = root.join(relative);
+    fs::create_dir_all(&project).unwrap();
+    fs::write(project.join(marker), "fixture").unwrap();
+    project
+}
+
+fn old_artifact(project: &Path, name: &str) -> PathBuf {
+    let artifact = project.join(name);
+    fs::create_dir_all(&artifact).unwrap();
+    fs::write(artifact.join("artifact"), b"fixture artifact").unwrap();
     assert!(Command::new("touch")
         .args(["-d", "2000-01-01", "--"])
-        .arg(target.join("artifact"))
-        .arg(&target)
+        .arg(artifact.join("artifact"))
+        .arg(&artifact)
         .status()
         .unwrap()
         .success());
-    target
+    artifact
+}
+
+fn old_target(project: &Path) -> PathBuf {
+    old_artifact(project, "target")
 }
 
 fn assert_json_keys(value: &serde_json::Value, expected: &[&str]) {
@@ -433,6 +444,169 @@ fn test_projects_json_report_contains_relative_candidates_and_status() {
         .as_str()
         .unwrap()
         .contains("app/target"));
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_json_reports_all_node_and_python_artifacts() {
+    let root = temp_root("node_python_families");
+    let node = marker_project(&root, "node", "package.json");
+    for artifact in [
+        "node_modules",
+        "dist",
+        ".next",
+        ".nuxt",
+        ".output",
+        ".turbo",
+        ".parcel-cache",
+        ".angular",
+        ".svelte-kit",
+        ".astro",
+        "coverage",
+        ".expo",
+    ] {
+        old_artifact(&node, artifact);
+    }
+
+    let pyproject = marker_project(&root, "pyproject", "pyproject.toml");
+    for artifact in [
+        "venv",
+        ".venv",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".tox",
+        ".nox",
+        "__pycache__",
+        "dist",
+    ] {
+        old_artifact(&pyproject, artifact);
+    }
+    let setup_py = marker_project(&root, "setup-py", "setup.py");
+    old_artifact(&setup_py, ".venv");
+    let setup_cfg = marker_project(&root, "setup-cfg", "setup.cfg");
+    old_artifact(&setup_cfg, "__pycache__");
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["projects"]["status"], "ok");
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    for path in [
+        "node/node_modules",
+        "node/dist",
+        "node/.next",
+        "node/.nuxt",
+        "node/.output",
+        "node/.turbo",
+        "node/.parcel-cache",
+        "node/.angular",
+        "node/.svelte-kit",
+        "node/.astro",
+        "node/coverage",
+        "node/.expo",
+        "pyproject/venv",
+        "pyproject/.venv",
+        "pyproject/.pytest_cache",
+        "pyproject/.mypy_cache",
+        "pyproject/.tox",
+        "pyproject/.nox",
+        "pyproject/__pycache__",
+        "pyproject/dist",
+        "setup-py/.venv",
+        "setup-cfg/__pycache__",
+    ] {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate["path"] == path)
+            .unwrap_or_else(|| panic!("missing candidate {path}"));
+        assert_eq!(candidate["status"], "would_remove");
+    }
+    assert_eq!(candidates.len(), 22);
+    assert_eq!(
+        json["operations"]["projects"].as_u64().unwrap(),
+        candidates
+            .iter()
+            .map(|candidate| candidate["bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    assert!(node.join("dist").exists() && pyproject.join("dist").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_node_tracked_descendant_is_preserved() {
+    let root = temp_root("node_tracked");
+    let project = marker_project(&root, "app", "package.json");
+    let node_modules = old_artifact(&project, "node_modules");
+    fs::write(node_modules.join("tracked.js"), "tracked").unwrap();
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["add", "app/node_modules/tracked.js"])
+        .status()
+        .unwrap()
+        .success());
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["projects"]["status"], "ok");
+    assert_eq!(json["projects"]["candidates"][0]["status"], "skipped");
+    assert_eq!(
+        json["projects"]["candidates"][0]["reason"],
+        "tracked_by_git"
+    );
+    assert!(node_modules.exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_python_git_uncertainty_is_reported_and_exits_one() {
+    let root = temp_root("python_uncertain");
+    let project = marker_project(&root, "app", "setup.cfg");
+    old_artifact(&project, ".pytest_cache");
+
+    let output = oxiclean()
+        .env("PATH", "/definitely-no-project-tools")
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(1));
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["projects"]["status"], "incomplete");
+    assert_eq!(
+        json["projects"]["candidates"][0]["reason"],
+        "git_check_failed"
+    );
+    assert!(project.join(".pytest_cache").exists());
     let _ = fs::remove_dir_all(root);
 }
 

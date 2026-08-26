@@ -96,8 +96,15 @@ $ oxiclean -A -y
 - C/C++: ccache, and .NET: NuGet global packages
 
 **Project artifacts** (opt-in with `--projects-root`, not part of `--all`):
-- Cargo `target` directories belonging to the nearest `Cargo.toml` below the
-  supplied root
+- Node artifacts `node_modules`, `dist`, `.next`, `.nuxt`, `.output`, `.turbo`,
+  `.parcel-cache`, `.angular`, `.svelte-kit`, `.astro`, `coverage`, and `.expo`
+  belonging to the nearest `package.json`
+- Python artifacts `venv`, `.venv`, `.pytest_cache`, `.mypy_cache`, `.tox`,
+  `.nox`, `__pycache__`, and `dist` belonging to the nearest `pyproject.toml`,
+  `setup.py`, or `setup.cfg`
+- Cargo `target` directories belonging to the nearest `Cargo.toml`
+- Shared `dist` directories use the nearest Node or Python marker; a `dist`
+  without one is preserved
 - Only artifacts older than `--projects-min-age` are eligible; the default is 7
   complete days
 
@@ -198,18 +205,23 @@ oxiclean --flatpak --snap
 oxiclean --coredumps           # just clear saved crash dumps
 ```
 
-For Cargo build artifacts, pass a single projects root. The root must be an
-existing readable directory and is the entire traversal boundary:
+For project artifacts, pass a single projects root. The root must be an existing
+readable directory and is the entire traversal boundary:
 
 ```bash
 oxiclean --projects-root ~/src --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14 --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14
+
+# Node, Python, and Cargo artifacts are handled together in one tree
+oxiclean --projects-root ~/src/workspaces --dry-run --json | jq .projects
 ```
 
 Project cleanup never requests sudo or doas. It skips tracked, recent, mounted,
-unreadable, changed, and not-owned artifacts rather than deleting when safety
-cannot be established. Use `--dry-run` before a real project cleanup.
+unreadable, changed, and not-owned artifacts rather than deleting when
+safety cannot be established. Only the exact markers and artifact names listed
+above establish ownership; same-named directories without a supporting marker
+are preserved. Use `--dry-run` before a real project cleanup.
 
 Or run everything *except* a couple of things with `--skip` (only valid
 alongside `--all`):
@@ -363,8 +375,11 @@ image swaps, not the package manager — while user-level cleanup still runs.
 **Project cleanup is deliberately separate.** `--projects-root` is opt-in and
 is not enabled by `--all`. It never escalates privileges. The canonical root is
 the containment boundary, and the filesystem root, your home directory, and
-protected system subtrees are rejected as roots. Uncertain descendants are
-preserved and reported instead of being forcefully removed.
+protected system subtrees are rejected as roots. Nested Node and Python projects
+own artifacts through their nearest exact supporting marker; a same-directory
+Node and Python marker pair uses `package.json` as the deterministic `dist`
+identity marker, while an unowned `dist` is preserved. Uncertain descendants
+are preserved and reported instead of being forcefully removed.
 
 **HDD warning.** If your root filesystem lives on a spinning disk, you'll see a heads-up at startup that cleanup may take a while. Reading directory sizes on an HDD with millions of small files (looking at you, `~/.cargo/registry`) is genuinely slow. Not a bug, just physics.
 
@@ -430,7 +445,26 @@ cargo clippy -- -D warnings
 cargo fmt -- --check
 ```
 
-There are 121 unit tests and 24 integration tests. The interesting ones aren't the trivial "does this format correctly" checks — they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`, `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never selecting a HuggingFace/torch model cache for deletion, and never claiming a model can be cleaned with `--dev` (it can't); `--all` never enabling `--dev`/`--trim` or project cleanup; project roots, Cargo ownership, relative reports, dry-runs, recent artifacts, quiet output, JSON status, and no-privilege project runs staying within their contracts; trizen's clean staying scoped to the AUR cache so a plain run can't wipe every cached pacman package; aura's prune lists never naming `snapshots/` (saved restore points) or `hashes/` (build bookkeeping), and its cache dir never being wiped wholesale in either mode; deferring an AUR helper's cache to the AUR section never stranding it when that section isn't running; each measured cache path matching what its clean command actually clears (a mismatch silently under-reports); hostile `PORTAGE_TMPDIR` values never resolving to a deletable path, and the Gentoo build-tmp cleanup clearing contents while leaving the directory itself; `--json` output parsing as valid JSON; read-only-rootfs detection matching only the exact `ro` mount flag; and self-update refusing to overwrite a package-manager-owned binary. Those are the ones that would actually ruin someone's day.
+The interesting tests aren't the trivial "does this format correctly" checks —
+they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
+`~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never
+selecting a HuggingFace/torch model cache for deletion, and never claiming a
+model can be cleaned with `--dev` (it can't); `--all` never enabling
+`--dev`/`--trim` or project cleanup; project roots, Cargo/Node/Python ownership,
+exact artifact allowlists, shared `dist` mapping, relative reports, dry-runs,
+recent artifacts, quiet output, JSON status, and no-privilege project runs
+staying within their contracts; trizen's clean staying scoped to the AUR cache
+so a plain run can't wipe every cached pacman package; aura's prune lists never
+naming `snapshots/` (saved restore points) or `hashes/` (build bookkeeping), and
+its cache dir never being wiped wholesale in either mode; deferring an AUR
+helper's cache to the AUR section never stranding it when that section isn't
+running; each measured cache path matching what its clean command actually
+clears (a mismatch silently under-reports); hostile `PORTAGE_TMPDIR` values
+never resolving to a deletable path, and the Gentoo build-tmp cleanup clearing
+contents while leaving the directory itself; `--json` output parsing as valid
+JSON; read-only-rootfs detection matching only the exact `ro` mount flag; and
+self-update refusing to overwrite a package-manager-owned binary. Those are the
+ones that would actually ruin someone's day.
 
 The package-cache path for every family has been checked by running the tool in
 a container for that distro, not just read off documentation — that is how the
