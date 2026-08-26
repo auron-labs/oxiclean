@@ -22,3 +22,9 @@ The minimum age required before a candidate artifact may be considered stale.
 
 **Uncertain candidate**:
 A candidate whose eligibility cannot be established completely and is preserved.
+
+**Artifact family**:
+A marker-supported set of rebuildable artifact names.
+
+**Generated-shape guard**:
+Conservative evidence required before an ambiguous artifact name is eligible.
