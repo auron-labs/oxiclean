@@ -53,6 +53,20 @@ fn old_artifact(project: &Path, name: &str) -> PathBuf {
     artifact
 }
 
+fn old_guarded_build(project: &Path, evidence: &str) -> PathBuf {
+    let build = project.join("build");
+    fs::create_dir_all(&build).unwrap();
+    fs::write(build.join(evidence), b"generated build").unwrap();
+    assert!(Command::new("touch")
+        .args(["-d", "2000-01-01", "--"])
+        .arg(build.join(evidence))
+        .arg(&build)
+        .status()
+        .unwrap()
+        .success());
+    build
+}
+
 fn old_target(project: &Path) -> PathBuf {
     old_artifact(project, "target")
 }
@@ -1448,5 +1462,78 @@ fn test_projects_only_does_not_request_privileges() {
     assert!(output.status.success());
     assert!(!String::from_utf8_lossy(&output.stdout).contains("Requesting privileges"));
     assert!(!project.join("target").exists());
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
+fn test_projects_cmake_meson_guarded_build_and_cxx_smoke() {
+    let root = temp_root("cmake_meson_smoke");
+    let cmake = marker_project(&root, "cmake", "CMakeLists.txt");
+    let cmake_build = old_guarded_build(&cmake, "CMakeCache.txt");
+    let cmake_cxx = old_artifact(&cmake, ".cxx");
+    let unguarded_build = old_artifact(&cmake.join("ordinary"), "build");
+
+    let meson = marker_project(&root, "meson", "meson.build");
+    let meson_build = old_guarded_build(&meson, "build.ninja");
+    let meson_cxx = old_artifact(&meson, ".cxx");
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--projects-min-age",
+            "7",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    for (path, status) in [
+        ("cmake/.cxx", "would_remove"),
+        ("cmake/build", "would_remove"),
+        ("cmake/ordinary/build", "skipped"),
+        ("meson/.cxx", "skipped"),
+        ("meson/build", "would_remove"),
+    ] {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate["path"] == path)
+            .unwrap_or_else(|| panic!("missing candidate {path}"));
+        assert_eq!(candidate["status"], status, "{path}");
+        if status == "skipped" {
+            assert_eq!(candidate["reason"], "artifact_guard_failed", "{path}");
+        } else {
+            assert!(candidate["reason"].is_null(), "{path}");
+        }
+    }
+    assert_eq!(candidates.len(), 5);
+    assert_eq!(
+        json["operations"]["projects"],
+        candidates
+            .iter()
+            .filter(|candidate| candidate["status"] == "would_remove")
+            .map(|candidate| candidate["bytes"].as_u64().unwrap())
+            .sum::<u64>()
+    );
+    assert!(cmake_build.exists() && cmake_cxx.exists() && meson_build.exists());
+    assert!(meson_cxx.exists() && unguarded_build.exists());
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--projects-min-age",
+            "7",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("cmake/build") && stdout.contains("meson/build"));
+    assert!(!cmake_build.exists() && !cmake_cxx.exists() && !meson_build.exists());
+    assert!(meson_cxx.exists() && unguarded_build.exists());
     let _ = fs::remove_dir_all(root);
 }

@@ -113,8 +113,18 @@ $ oxiclean -A -y
 - Dart `.dart_tool` directories belonging to the nearest `pubspec.yaml`
 - Zig `.zig-cache` and `zig-out` directories belonging to the nearest `build.zig`
 - Swift `.build` directories belonging to the nearest `Package.swift`
+- CMake `build` and `.cxx` directories belonging to the nearest exact
+  `CMakeLists.txt`; `build` additionally requires an immediate `CMakeCache.txt`
+  or `build.ninja`
+- Meson `build` directories belonging to the nearest exact `meson.build`;
+  `build` additionally requires an immediate `CMakeCache.txt` or `build.ninja`
 - Shared `dist` directories use the nearest Node or Python marker; a `dist`
   without one is preserved
+- `build` and `.cxx` are exact names. An ordinary `build` without its nearest
+  CMake or Meson marker, or without the immediate generated-build guard, is
+  preserved. `.cxx` is CMake-only; Meson and unrelated markers never authorize
+  it. Missing guard evidence is reported as `artifact_guard_failed`; filesystem
+  uncertainty is preserved and reported as an incomplete scan.
 - .NET `obj` is eligible only with recursive `project.assets.json` or an exact
   `<project-filename>.nuget.g.props`/`.targets` file matching the marker
   extension. .NET `bin` is eligible only with a recursive output named exactly
@@ -232,11 +242,17 @@ oxiclean --projects-root ~/src --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14 --dry-run
 oxiclean --projects-root ~/src --projects-min-age 14
 
-# Node, Python, Cargo, .NET, Composer, Gradle, Terragrunt, Dart, Zig, and Swift
-# artifacts are handled together in one tree
+# Node, Python, Cargo, .NET, Composer, Gradle, Terragrunt, Dart, Zig, Swift,
+# CMake, and Meson artifacts are handled together in one tree
 oxiclean --projects-root ~/src/workspaces --dry-run --json | jq .projects
 
-# .NET bin/obj are considered only when their generated shape matches the marker
+# For example, these paths are guarded candidates:
+# ~/src/workspaces/cmake-app/{CMakeLists.txt,build/CMakeCache.txt,.cxx/}
+# ~/src/workspaces/meson-app/{meson.build,build/build.ninja}
+oxiclean --projects-root ~/src/workspaces --dry-run --json \
+  | jq '.projects.candidates[] | select(.path == "cmake-app/build" or .path == "cmake-app/.cxx" or .path == "meson-app/build")'
+
+# .NET bin/obj and CMake/Meson build directories need their exact generated shape
 oxiclean --projects-root ~/src/dotnet-workspace --dry-run
 ```
 
@@ -244,9 +260,13 @@ Project cleanup never requests sudo or doas. It skips tracked, recent, mounted,
 unreadable, changed, and not-owned artifacts rather than deleting when
 safety cannot be established. Only the exact markers and artifact names listed
 above establish ownership; same-named directories without a supporting marker
-are preserved. .NET `bin` and `obj` additionally need the exact generated-shape
-evidence described above; solution files alone do not qualify. Use `--dry-run`
-before a real project cleanup.
+are preserved. CMake uses the exact `CMakeLists.txt` marker and may clean
+`.cxx`; Meson uses the exact `meson.build` marker but never authorizes `.cxx`.
+Both may clean an exact `build` only when its immediate children include a
+regular `CMakeCache.txt` or `build.ninja`; nested evidence does not qualify.
+.NET `bin` and `obj` additionally need the exact generated-shape evidence
+described above; solution files alone do not qualify. Use `--dry-run` before a
+real project cleanup.
 
 Or run everything *except* a couple of things with `--skip` (only valid
 alongside `--all`):
@@ -478,8 +498,9 @@ they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
 selecting a HuggingFace/torch model cache for deletion, and never claiming a
 model can be cleaned with `--dev` (it can't); `--all` never enabling
 `--dev`/`--trim` or project cleanup; project roots,
-Cargo/Node/Python/.NET/Composer/Gradle/Terragrunt/Dart/Zig/Swift ownership,
-exact artifact allowlists, shared `dist` mapping, guarded .NET `bin`/`obj`,
+CMake/Meson/Cargo/Node/Python/.NET/Composer/Gradle/Terragrunt/Dart/Zig/Swift
+ownership, exact artifact allowlists, shared `dist` mapping, guarded
+.NET `bin`/`obj` and CMake/Meson `build`, CMake-only `.cxx`,
 solution-file exclusion, Swift-only `.build`, relative
 reports, dry-runs, recent artifacts, quiet output, JSON status, and no-privilege
 project runs staying within their contracts; trizen's clean staying scoped to

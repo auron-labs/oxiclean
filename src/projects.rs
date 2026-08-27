@@ -17,6 +17,8 @@ use std::time::{Duration, SystemTime};
 const SECONDS_PER_DAY: u64 = 86_400;
 const VCS_ADMIN_DIRS: &[&str] = &[".git", ".hg", ".svn", ".jj", ".bzr", "_darcs"];
 const CARGO_FAMILY: &str = "cargo";
+const CMAKE_FAMILY: &str = "cmake";
+const CMAKE_OR_MESON_FAMILY: &str = "cmake_or_meson";
 const NODE_FAMILY: &str = "node";
 const PYTHON_FAMILY: &str = "python";
 const NODE_OR_PYTHON_FAMILY: &str = "node_or_python";
@@ -323,6 +325,8 @@ pub fn nearest_marker(path: &Path) -> Option<PathBuf> {
 pub fn artifact_family(name: &OsStr) -> Option<&'static str> {
     match name.to_str()? {
         "target" => Some(CARGO_FAMILY),
+        "build" => Some(CMAKE_OR_MESON_FAMILY),
+        ".cxx" => Some(CMAKE_FAMILY),
         "node_modules" | ".next" | ".nuxt" | ".output" | ".turbo" | ".parcel-cache"
         | ".angular" | ".svelte-kit" | ".astro" | "coverage" | ".expo" => Some(NODE_FAMILY),
         "venv" | ".venv" | ".pytest_cache" | ".mypy_cache" | ".tox" | ".nox" | "__pycache__" => {
@@ -696,8 +700,8 @@ fn evaluate_candidate(
             )
         }
     };
-    if candidate.family == DOTNET_FAMILY {
-        match generated_shape_guard(
+    match candidate.family {
+        DOTNET_FAMILY => match generated_shape_guard(
             &candidate.path_abs,
             candidate.project_marker.as_deref(),
             root,
@@ -714,7 +718,21 @@ fn evaluate_candidate(
                 )
             }
             Err(reason) => return skip_candidate(candidate, reason, true, root, warnings),
-        }
+        },
+        CMAKE_OR_MESON_FAMILY => match immediate_generated_shape_guard(&candidate.path_abs) {
+            Ok(true) => {}
+            Ok(false) => {
+                return skip_candidate(
+                    candidate,
+                    CandidateReason::ArtifactGuardFailed,
+                    false,
+                    root,
+                    warnings,
+                )
+            }
+            Err(reason) => return skip_candidate(candidate, reason, true, root, warnings),
+        },
+        _ => {}
     }
     match git_eligibility_inner(&candidate.path_abs, candidate.project_marker.as_deref()) {
         FsState::Present(GitEligibility::Tracked) => {
@@ -854,12 +872,22 @@ fn revalidate_candidate(
         Err(ActivityFailure::Missing) => return Revalidation::Disappeared,
         Err(ActivityFailure::Uncertain(reason)) => return Revalidation::Skipped(reason, true),
     };
-    if candidate.family == DOTNET_FAMILY {
-        match generated_shape_guard(&candidate.path_abs, marker.as_deref(), root, &mounts) {
+    match candidate.family {
+        DOTNET_FAMILY => {
+            match generated_shape_guard(&candidate.path_abs, marker.as_deref(), root, &mounts) {
+                Ok(true) => {}
+                Ok(false) => {
+                    return Revalidation::Skipped(CandidateReason::ArtifactGuardFailed, false)
+                }
+                Err(reason) => return Revalidation::Skipped(reason, true),
+            }
+        }
+        CMAKE_OR_MESON_FAMILY => match immediate_generated_shape_guard(&candidate.path_abs) {
             Ok(true) => {}
             Ok(false) => return Revalidation::Skipped(CandidateReason::ArtifactGuardFailed, false),
             Err(reason) => return Revalidation::Skipped(reason, true),
-        }
+        },
+        _ => {}
     }
     if is_stale(now, activity.latest, threshold) {
         Revalidation::Ready(activity)
@@ -1504,6 +1532,19 @@ fn marker_in_directory(directory: &Path, family: &str) -> Result<MarkerMatch, Ca
             Ok(MarkerMatch::None)
         }
         DOTNET_FAMILY => dotnet_marker(directory),
+        CMAKE_FAMILY => marker_file(directory, "CMakeLists.txt"),
+        CMAKE_OR_MESON_FAMILY => {
+            let cmake = marker_file(directory, "CMakeLists.txt")?;
+            let meson = marker_file(directory, "meson.build")?;
+            match (cmake, meson) {
+                (MarkerMatch::Found(marker), _) => Ok(MarkerMatch::Found(marker)),
+                (MarkerMatch::None, MarkerMatch::Found(marker)) => Ok(MarkerMatch::Found(marker)),
+                (MarkerMatch::None, MarkerMatch::None) => Ok(MarkerMatch::None),
+                (MarkerMatch::Ambiguous, _) | (_, MarkerMatch::Ambiguous) => {
+                    Ok(MarkerMatch::Ambiguous)
+                }
+            }
+        }
         COMPOSER_FAMILY => marker_file(directory, "composer.json"),
         GRADLE_FAMILY => {
             for name in [
@@ -1630,6 +1671,19 @@ fn generated_shape_guard(
     };
     let mut found = false;
     scan_generated_shape(path, boundary, mounts, &expected, &mut found)?;
+    Ok(found)
+}
+
+fn immediate_generated_shape_guard(path: &Path) -> Result<bool, CandidateReason> {
+    let mut found = false;
+    for name in ["CMakeCache.txt", "build.ninja"] {
+        match fs::symlink_metadata(path.join(name)) {
+            Ok(metadata) if metadata.file_type().is_file() => found = true,
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => return Err(CandidateReason::Unreadable),
+        }
+    }
     Ok(found)
 }
 
@@ -2012,11 +2066,243 @@ mod tests {
             ".dart_tool.bak",
             "zig-cache",
             "zig-out.bak",
-            "build",
             ".Build",
         ] {
             assert_eq!(artifact_family(OsStr::new(name)), None);
         }
+    }
+
+    #[test]
+    fn artifact_family_has_exact_cmake_and_meson_names() {
+        assert_eq!(
+            artifact_family(OsStr::new("build")),
+            Some(CMAKE_OR_MESON_FAMILY)
+        );
+        assert_eq!(artifact_family(OsStr::new(".cxx")), Some(CMAKE_FAMILY));
+        for name in [
+            "Build",
+            "build.bak",
+            ".cxx.bak",
+            "CMakeLists.txt",
+            "meson.build",
+        ] {
+            assert_eq!(artifact_family(OsStr::new(name)), None);
+        }
+    }
+
+    #[test]
+    fn discovery_uses_nearest_cmake_or_meson_marker_and_cmake_only_cxx() {
+        let root = temp_root("cmake_meson_ownership");
+        let cmake = marker_project(&root, "cmake", "CMakeLists.txt");
+        let cmake_build = cmake.join("build");
+        let cmake_cxx = cmake.join(".cxx");
+        fs::create_dir(&cmake_build).unwrap();
+        fs::create_dir(&cmake_cxx).unwrap();
+
+        let nested_meson = marker_project(&cmake, "meson", "meson.build");
+        let nested_build = nested_meson.join("build");
+        let nested_cxx = nested_meson.join(".cxx");
+        fs::create_dir(&nested_build).unwrap();
+        fs::create_dir(&nested_cxx).unwrap();
+
+        let meson = marker_project(&root, "meson", "meson.build");
+        let meson_build = meson.join("build");
+        let meson_cxx = meson.join(".cxx");
+        fs::create_dir(&meson_build).unwrap();
+        fs::create_dir(&meson_cxx).unwrap();
+
+        let markerless = root.join("markerless");
+        let markerless_build = markerless.join("build");
+        fs::create_dir_all(&markerless_build).unwrap();
+        let near_miss_cmake = marker_project(&root, "near-miss-cmake", "CMakeLists.txt.bak");
+        let near_miss_cmake_build = near_miss_cmake.join("build");
+        fs::create_dir(&near_miss_cmake_build).unwrap();
+        let near_miss_meson = marker_project(&root, "near-miss-meson", "meson.build.bak");
+        let near_miss_meson_build = near_miss_meson.join("build");
+        fs::create_dir(&near_miss_meson_build).unwrap();
+
+        let discovery = discover(&root);
+        let marker = |path: &Path| {
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == path)
+                .and_then(|candidate| candidate.project_marker.as_deref())
+        };
+        assert_eq!(
+            marker(&cmake_build),
+            Some(cmake.join("CMakeLists.txt").as_path())
+        );
+        assert_eq!(
+            marker(&cmake_cxx),
+            Some(cmake.join("CMakeLists.txt").as_path())
+        );
+        assert_eq!(
+            marker(&nested_build),
+            Some(nested_meson.join("meson.build").as_path())
+        );
+        assert_eq!(
+            marker(&nested_cxx),
+            Some(cmake.join("CMakeLists.txt").as_path())
+        );
+        assert_eq!(
+            marker(&meson_build),
+            Some(meson.join("meson.build").as_path())
+        );
+        assert_eq!(marker(&meson_cxx), None);
+        assert_eq!(marker(&markerless_build), None);
+        assert_eq!(marker(&near_miss_cmake_build), None);
+        assert_eq!(marker(&near_miss_meson_build), None);
+        assert_eq!(
+            discovery
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == meson_cxx)
+                .map(|candidate| candidate.family),
+            Some(CMAKE_FAMILY)
+        );
+
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn build_guard_requires_exact_immediate_generated_evidence() {
+        for (label, marker_name, evidence, nested) in [
+            (
+                "cmake-cache",
+                "CMakeLists.txt",
+                Some("CMakeCache.txt"),
+                false,
+            ),
+            ("meson-ninja", "meson.build", Some("build.ninja"), false),
+            ("meson-missing", "meson.build", None, false),
+            (
+                "nested-cmake-cache",
+                "CMakeLists.txt",
+                Some("CMakeCache.txt"),
+                true,
+            ),
+            ("missing", "CMakeLists.txt", None, false),
+        ] {
+            let root = temp_root(&format!("build_guard_{label}"));
+            let project = marker_project(&root, "project", marker_name);
+            let build = project.join("build");
+            fs::create_dir(&build).unwrap();
+            if let Some(evidence) = evidence {
+                let evidence_path = if nested {
+                    let nested_dir = build.join("nested");
+                    fs::create_dir(&nested_dir).unwrap();
+                    nested_dir.join(evidence)
+                } else {
+                    build.join(evidence)
+                };
+                fs::write(evidence_path, "generated").unwrap();
+            }
+
+            let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
+            let candidate = report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == "project/build")
+                .unwrap();
+            if nested {
+                assert_eq!(candidate.status, CandidateStatus::Skipped, "{label}");
+                assert_eq!(
+                    candidate.reason,
+                    Some(CandidateReason::ArtifactGuardFailed),
+                    "{label}"
+                );
+            } else if evidence.is_some() {
+                assert_eq!(candidate.status, CandidateStatus::WouldRemove, "{label}");
+                assert_eq!(candidate.reason, None, "{label}");
+            } else {
+                assert_eq!(candidate.status, CandidateStatus::Skipped, "{label}");
+                assert_eq!(
+                    candidate.reason,
+                    Some(CandidateReason::ArtifactGuardFailed),
+                    "{label}"
+                );
+            }
+            assert!(build.exists());
+            let _ = fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn build_guard_uncertainty_is_reported_and_preserved() {
+        use std::os::unix::fs::PermissionsExt;
+
+        if current_uid() == Some(0) {
+            return;
+        }
+        let root = temp_root("build_guard_uncertainty");
+        let project = marker_project(&root, "project", "CMakeLists.txt");
+        let build = project.join("build");
+        fs::create_dir(&build).unwrap();
+        fs::set_permissions(&build, fs::Permissions::from_mode(0o000)).unwrap();
+
+        let result = run_at(&ProjectsConfig::new(&root, 7, true), stale_now());
+        fs::set_permissions(&build, fs::Permissions::from_mode(0o755)).unwrap();
+        let report = result.unwrap();
+        let candidate = report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == "project/build")
+            .unwrap();
+        assert_eq!(candidate.status, CandidateStatus::Skipped);
+        assert_eq!(candidate.reason, Some(CandidateReason::Unreadable));
+        assert_eq!(report.status, ProjectStatus::Incomplete);
+        assert!(report.warnings.iter().any(|warning| {
+            warning.path == "project/build" && warning.reason == CandidateReason::Unreadable
+        }));
+        assert!(build.exists());
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn build_generated_shape_is_revalidated_before_action() {
+        let root = temp_root("build_guard_revalidation");
+        let project = marker_project(&root, "project", "CMakeLists.txt");
+        let build = project.join("build");
+        let evidence = build.join("CMakeCache.txt");
+        fs::create_dir(&build).unwrap();
+        fs::write(&evidence, "generated").unwrap();
+        let now = stale_now();
+        let mounts = MountTable::load();
+        let discovered = discover_with(&root, &mounts).candidates.pop().unwrap();
+        let mut warnings = Vec::new();
+        let mut candidate = evaluate_candidate(
+            discovered,
+            &root,
+            7,
+            Duration::from_secs(7 * SECONDS_PER_DAY),
+            now,
+            current_uid(),
+            &mounts,
+            &mut warnings,
+        );
+        assert!(candidate.eligible);
+
+        fs::remove_file(evidence).unwrap();
+        assert!(Command::new("touch")
+            .args(["-d", "2000-01-01", "--"])
+            .arg(&build)
+            .status()
+            .unwrap()
+            .success());
+        candidate.identity = Some(FileIdentity::from(&fs::symlink_metadata(&build).unwrap()));
+
+        assert!(matches!(
+            revalidate_candidate(
+                &candidate,
+                &root,
+                now,
+                Duration::from_secs(7 * SECONDS_PER_DAY),
+                current_uid(),
+            ),
+            Revalidation::Skipped(CandidateReason::ArtifactGuardFailed, false)
+        ));
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]
