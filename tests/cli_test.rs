@@ -1537,3 +1537,281 @@ fn test_projects_cmake_meson_guarded_build_and_cxx_smoke() {
     assert!(meson_cxx.exists() && unguarded_build.exists());
     let _ = fs::remove_dir_all(root);
 }
+
+#[test]
+fn test_projects_mixed_monorepo_ownership_order_and_aggregate_contract() {
+    let root = temp_root("mixed_monorepo");
+    let mut removable = Vec::new();
+    let mut record = |path: PathBuf| removable.push(path);
+
+    let cargo = marker_project(&root, "a-cargo", "Cargo.toml");
+    record(old_target(&cargo));
+    let node = marker_project(&cargo, "node", "package.json");
+    record(old_artifact(&node, "node_modules"));
+    record(old_artifact(&node, "dist"));
+    let python = marker_project(&node, "python", "pyproject.toml");
+    record(old_artifact(&python, ".pytest_cache"));
+    record(old_artifact(&python, "dist"));
+    record(old_artifact(&python, "node_modules"));
+    let hybrid = marker_project(&node, "hybrid", "package.json");
+    fs::write(hybrid.join("pyproject.toml"), "fixture").unwrap();
+    record(old_artifact(&hybrid, "dist"));
+
+    let composer = marker_project(&root, "b-composer", "composer.json");
+    record(old_artifact(&composer, "vendor"));
+    let gradle = marker_project(&composer, "gradle", "settings.gradle");
+    record(old_artifact(&gradle, ".gradle"));
+    record(old_artifact(&gradle, "vendor"));
+    let terragrunt = marker_project(&gradle, "terragrunt", "terragrunt.hcl");
+    record(old_artifact(&terragrunt, ".terragrunt-cache"));
+
+    let dart = marker_project(&root, "c-dart", "pubspec.yaml");
+    record(old_artifact(&dart, ".dart_tool"));
+    let zig = marker_project(&dart, "zig", "build.zig");
+    record(old_artifact(&zig, ".zig-cache"));
+    record(old_artifact(&zig, "zig-out"));
+    let swift = marker_project(&zig, "swift", "Package.swift");
+    record(old_artifact(&swift, ".build"));
+
+    let dotnet = marker_project(&root, "d-dotnet", "App.csproj");
+    record(old_dotnet_artifact(&dotnet, "bin", "App.dll"));
+    record(old_dotnet_artifact(
+        &dotnet,
+        "obj",
+        "App.csproj.nuget.g.props",
+    ));
+    let nested_dotnet = marker_project(&dotnet, "nested", "Lib.fsproj");
+    record(old_dotnet_artifact(
+        &nested_dotnet,
+        "bin",
+        "Lib.runtimeconfig.json",
+    ));
+    record(old_dotnet_artifact(
+        &nested_dotnet,
+        "obj",
+        "project.assets.json",
+    ));
+
+    let cmake = marker_project(&root, "e-cmake", "CMakeLists.txt");
+    record(old_guarded_build(&cmake, "CMakeCache.txt"));
+    record(old_artifact(&cmake, ".cxx"));
+    let meson_in_cmake = marker_project(&cmake, "meson", "meson.build");
+    record(old_guarded_build(&meson_in_cmake, "build.ninja"));
+    record(old_artifact(&meson_in_cmake, ".cxx"));
+
+    let meson = marker_project(&root, "f-meson", "meson.build");
+    record(old_guarded_build(&meson, "build.ninja"));
+    let meson_cxx = old_artifact(&meson, ".cxx");
+    let unguarded_build = old_artifact(&meson.join("unowned"), "build");
+
+    let preserved = root.join("g-preserved");
+    for name in ["DerivedData", "Pods"] {
+        fs::create_dir_all(preserved.join(name)).unwrap();
+        fs::write(preserved.join(name).join("source"), b"preserve").unwrap();
+    }
+    let solution = marker_project(&preserved, "solution-only", "App.sln");
+    let solution_bin = old_dotnet_artifact(&solution, "bin", "App.dll");
+    let solution_obj = old_dotnet_artifact(&solution, "obj", "project.assets.json");
+    let unowned = preserved.join("unowned");
+    let unowned_artifacts = [
+        ".build",
+        ".dart_tool",
+        ".gradle",
+        ".terragrunt-cache",
+        ".zig-cache",
+        "bin",
+        "build",
+        "dist",
+        "node_modules",
+        "obj",
+        "target",
+        "vendor",
+        "zig-out",
+    ]
+    .into_iter()
+    .map(|name| old_artifact(&unowned, name))
+    .collect::<Vec<_>>();
+    let whole_project = marker_project(&preserved, "whole-project", "package.json");
+    fs::write(whole_project.join("source"), b"preserve").unwrap();
+    let worktree = preserved.join("worktree");
+    fs::create_dir_all(worktree.join(".git")).unwrap();
+    fs::write(worktree.join(".git").join("HEAD"), b"preserve").unwrap();
+
+    let after = marker_project(&root, "h-after", "Cargo.toml");
+    record(old_target(&after));
+    drop(record);
+
+    let expected_paths = vec![
+        "a-cargo/node/dist",
+        "a-cargo/node/hybrid/dist",
+        "a-cargo/node/node_modules",
+        "a-cargo/node/python/.pytest_cache",
+        "a-cargo/node/python/dist",
+        "a-cargo/node/python/node_modules",
+        "a-cargo/target",
+        "b-composer/gradle/.gradle",
+        "b-composer/gradle/terragrunt/.terragrunt-cache",
+        "b-composer/gradle/vendor",
+        "b-composer/vendor",
+        "c-dart/.dart_tool",
+        "c-dart/zig/.zig-cache",
+        "c-dart/zig/swift/.build",
+        "c-dart/zig/zig-out",
+        "d-dotnet/bin",
+        "d-dotnet/nested/bin",
+        "d-dotnet/nested/obj",
+        "d-dotnet/obj",
+        "e-cmake/.cxx",
+        "e-cmake/build",
+        "e-cmake/meson/.cxx",
+        "e-cmake/meson/build",
+        "f-meson/.cxx",
+        "f-meson/build",
+        "f-meson/unowned/build",
+        "g-preserved/solution-only/bin",
+        "g-preserved/solution-only/obj",
+        "g-preserved/unowned/.build",
+        "g-preserved/unowned/.dart_tool",
+        "g-preserved/unowned/.gradle",
+        "g-preserved/unowned/.terragrunt-cache",
+        "g-preserved/unowned/.zig-cache",
+        "g-preserved/unowned/bin",
+        "g-preserved/unowned/build",
+        "g-preserved/unowned/dist",
+        "g-preserved/unowned/node_modules",
+        "g-preserved/unowned/obj",
+        "g-preserved/unowned/target",
+        "g-preserved/unowned/vendor",
+        "g-preserved/unowned/zig-out",
+        "h-after/target",
+    ];
+    let output = oxiclean()
+        .args([
+            "--all",
+            "--skip",
+            "cache,packages,orphans,aur,flatpak,snap,journal,trash,coredumps",
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--projects-min-age",
+            "7",
+            "--dry-run",
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).is_empty());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim().lines().count(), 1);
+    let json: serde_json::Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_json_report_shape(&json);
+    assert_projects_shape(&json["projects"]);
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["projects"]["status"], "ok");
+    assert!(json["projects"]["warnings"].as_array().unwrap().is_empty());
+    assert_eq!(
+        json["operations"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .collect::<Vec<_>>(),
+        vec!["projects"]
+    );
+
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    assert_eq!(
+        candidates
+            .iter()
+            .map(|candidate| candidate["path"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        expected_paths
+    );
+    for candidate in candidates {
+        assert_candidate_shape(candidate);
+        if candidate["path"] == "f-meson/.cxx"
+            || candidate["path"] == "f-meson/unowned/build"
+            || candidate["path"]
+                .as_str()
+                .unwrap()
+                .starts_with("g-preserved/")
+        {
+            assert_eq!(candidate["status"], "skipped", "{}", candidate["path"]);
+            assert_eq!(candidate["reason"], "artifact_guard_failed");
+        } else {
+            assert_eq!(candidate["status"], "would_remove", "{}", candidate["path"]);
+            assert!(candidate["reason"].is_null());
+            assert!(candidate["bytes"].as_u64().unwrap() > 0);
+        }
+        assert!(!candidate["path"]
+            .as_str()
+            .unwrap()
+            .contains(root.to_str().unwrap()));
+    }
+    // Only Lib.runtimeconfig.json exists below the nested bin. If the parent
+    // App.csproj owned this candidate, its App.* generated-shape guard would
+    // skip it instead of allowing the nested Lib.fsproj artifact.
+    let nested_bin = candidates
+        .iter()
+        .find(|candidate| candidate["path"] == "d-dotnet/nested/bin")
+        .expect("nested .NET bin candidate");
+    assert_eq!(nested_bin["status"], "would_remove");
+    assert!(nested_bin["reason"].is_null());
+    let expected_bytes = candidates
+        .iter()
+        .filter(|candidate| candidate["status"] == "would_remove")
+        .map(|candidate| candidate["bytes"].as_u64().unwrap())
+        .sum::<u64>();
+    assert!(expected_bytes > 0);
+    assert_eq!(
+        json["operations"]["projects"].as_u64(),
+        Some(expected_bytes)
+    );
+    assert_eq!(json["total_freed_bytes"].as_u64(), Some(expected_bytes));
+
+    for artifact in &removable {
+        assert!(
+            artifact.exists(),
+            "dry-run must preserve {}",
+            artifact.display()
+        );
+    }
+    assert!(solution_bin.exists() && solution_obj.exists() && unguarded_build.exists());
+    assert!(meson_cxx.exists());
+    assert!(preserved.join("DerivedData").exists() && preserved.join("Pods").exists());
+    assert!(whole_project.exists() && worktree.exists());
+    for artifact in &unowned_artifacts {
+        assert!(
+            artifact.exists(),
+            "dry-run must preserve {}",
+            artifact.display()
+        );
+    }
+
+    let output = oxiclean()
+        .args(["--projects-root", root.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("a-cargo/node/dist") && stdout.contains("h-after/target"));
+    assert!(!stdout.contains("Requesting privileges"));
+    for artifact in &removable {
+        assert!(
+            !artifact.exists(),
+            "normal run must remove {}",
+            artifact.display()
+        );
+    }
+    assert!(solution_bin.exists() && solution_obj.exists() && unguarded_build.exists());
+    assert!(meson_cxx.exists());
+    assert!(preserved.join("DerivedData").exists() && preserved.join("Pods").exists());
+    assert!(whole_project.exists() && worktree.exists());
+    for artifact in &unowned_artifacts {
+        assert!(
+            artifact.exists(),
+            "normal run must preserve {}",
+            artifact.display()
+        );
+    }
+    let _ = fs::remove_dir_all(root);
+}

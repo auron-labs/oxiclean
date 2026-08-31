@@ -314,13 +314,6 @@ pub struct DiscoveredCandidate {
     marker_error: Option<CandidateReason>,
 }
 
-/// Find the nearest Cargo marker at or above a directory.
-pub fn nearest_marker(path: &Path) -> Option<PathBuf> {
-    nearest_marker_for_family(Some(path), None, CARGO_FAMILY)
-        .ok()
-        .flatten()
-}
-
 /// Return the exact artifact family supported by this packet.
 pub fn artifact_family(name: &OsStr) -> Option<&'static str> {
     match name.to_str()? {
@@ -380,37 +373,16 @@ pub fn mount_state(path: &Path) -> FsState<MountState> {
     mounts.state_for(path)
 }
 
-/// Run discovery, safety checks, immediate revalidation, and optional removal.
-pub fn run(config: &ProjectsConfig) -> Result<ProjectsReport, ProjectsError> {
-    let _ = config.threshold()?;
-    let root = resolve_projects_root(&config.root)?;
-    run_at_resolved_inner(config, &root, SystemTime::now())
-}
-
 /// Deterministic form used by the domain tests and by callers that already
 /// captured the command time.
 pub fn run_at(config: &ProjectsConfig, now: SystemTime) -> Result<ProjectsReport, ProjectsError> {
     let _ = config.threshold()?;
     let root = resolve_projects_root(&config.root)?;
-    run_at_resolved_inner(config, &root, now)
+    run_at_resolved(config, &root, now)
 }
 
 /// Run with a root that was already resolved and validated by the caller.
 pub(crate) fn run_at_resolved(
-    config: &ProjectsConfig,
-    root: &Path,
-    now: SystemTime,
-) -> Result<ProjectsReport, ProjectsError> {
-    let _ = config.threshold()?;
-    run_at_resolved_inner(config, root, now)
-}
-
-/// The sole deletion primitive for project artifacts.
-fn delete_candidate(path: &Path) -> io::Result<()> {
-    fs::remove_dir_all(path)
-}
-
-fn run_at_resolved_inner(
     config: &ProjectsConfig,
     root: &Path,
     now: SystemTime,
@@ -449,7 +421,7 @@ fn run_at_resolved_inner(
                         candidate.status = CandidateStatus::WouldRemove;
                         candidate.reason = None;
                     } else {
-                        match delete_candidate(&candidate.path_abs) {
+                        match fs::remove_dir_all(&candidate.path_abs) {
                             Ok(()) => {
                                 candidate.status = CandidateStatus::Removed;
                                 candidate.reason = None;
@@ -3640,7 +3612,7 @@ mod tests {
     fn invalid_age_is_rejected_before_a_run() {
         let root = temp_root("age");
         assert!(matches!(
-            run(&ProjectsConfig::new(&root, 0, true)),
+            run_at(&ProjectsConfig::new(&root, 0, true), SystemTime::now()),
             Err(ProjectsError::InvalidAge(0))
         ));
         let _ = fs::remove_dir_all(root);

@@ -246,6 +246,11 @@ oxiclean --projects-root ~/src --projects-min-age 14
 # CMake, and Meson artifacts are handled together in one tree
 oxiclean --projects-root ~/src/workspaces --dry-run --json | jq .projects
 
+# A mixed monorepo is fine: nested markers own only the families they support
+# ~/src/workspaces/web/{package.json,node_modules}
+# ~/src/workspaces/web/python/{pyproject.toml,.venv}
+# ~/src/workspaces/native/{CMakeLists.txt,build/CMakeCache.txt}
+
 # For example, these paths are guarded candidates:
 # ~/src/workspaces/cmake-app/{CMakeLists.txt,build/CMakeCache.txt,.cxx/}
 # ~/src/workspaces/meson-app/{meson.build,build/build.ninja}
@@ -266,7 +271,12 @@ Both may clean an exact `build` only when its immediate children include a
 regular `CMakeCache.txt` or `build.ninja`; nested evidence does not qualify.
 .NET `bin` and `obj` additionally need the exact generated-shape evidence
 described above; solution files alone do not qualify. Use `--dry-run` before a
-real project cleanup.
+real project cleanup. `DerivedData`, `Pods`, whole project directories, and
+whole worktree directories are outside the candidate allowlist and are never
+deletion targets. Traversal stays below the canonical root, follows no
+symlinks, prunes VCS administrative directories, and has no arbitrary depth or
+entry cap. These checks fail closed when the filesystem changes, but they are
+not a hostile-race-proof guarantee.
 
 Or run everything *except* a couple of things with `--skip` (only valid
 alongside `--all`):
@@ -293,7 +303,10 @@ total as `operations.projects`; runs without `--projects-root` emit
 
 Exit status is 0 for successful cleanup, dry-runs, and clean no-ops; 1 for an
 incomplete project scan or failed deletion; and 2 for invalid arguments or an
-invalid projects root.
+invalid projects root. A project failure still produces the complete project
+object in `--json` before exit 1. Native Clap parse, dependency, value, and
+conflict errors happen before the JSON contract begins, use Clap's normal
+stderr output, and exit 2.
 
 ### Cleaning dev tool caches
 
