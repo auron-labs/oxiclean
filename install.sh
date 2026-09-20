@@ -10,6 +10,7 @@ GRN=''
 YLW=''
 BLD=''
 RST=''
+TRUSTED_PATH='/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/nix/var/nix/profiles/default/bin'
 if [ -t 1 ]; then
 	RED="$(printf '\033[31m')"
 	GRN="$(printf '\033[32m')"
@@ -24,6 +25,21 @@ warn() { printf '  %s!%s %s\n' "$YLW" "$RST" "$1" >&2; }
 die() {
 	printf '  %serror:%s %s\n' "$RED" "$RST" "$1" >&2
 	exit 1
+}
+
+resolve_trusted_command() {
+	case "$1" in
+	'' | */*) return 1 ;;
+	esac
+
+	for dir in /usr/local/sbin /usr/local/bin /usr/sbin /usr/bin /sbin /bin /nix/var/nix/profiles/default/bin; do
+		path="$dir/$1"
+		if [ -f "$path" ] && [ -x "$path" ]; then
+			printf '%s\n' "$path"
+			return 0
+		fi
+	done
+	return 1
 }
 
 need() {
@@ -81,9 +97,34 @@ is_elf() {
 	head -c 4 "$1" 2>/dev/null | grep -q "$(printf '\177ELF')"
 }
 
+install_binary() {
+	if [ -w "$DEST" ]; then
+		"$install_cmd" -Dm755 "$bin" "$DEST/$BIN"
+		return
+	fi
+
+	warn "$DEST needs root — you'll be prompted for your password"
+	env_cmd="$(resolve_trusted_command env)" || die "'env' command not found (coreutils)"
+	if [ -n "$sudo_cmd" ]; then
+		"$sudo_cmd" "$env_cmd" "PATH=$TRUSTED_PATH" "$install_cmd" -Dm755 "$bin" "$DEST/$BIN"
+	elif [ -n "$doas_cmd" ]; then
+		"$doas_cmd" "$env_cmd" "PATH=$TRUSTED_PATH" "$install_cmd" -Dm755 "$bin" "$DEST/$BIN"
+	else
+		die "no sudo or doas found, and $DEST is not writable"
+	fi
+}
+
 main() {
 	[ "$(uname -s)" = "Linux" ] || die "OxiClean only runs on Linux"
-	need install || die "'install' command not found (coreutils)"
+	install_cmd="$(resolve_trusted_command install)" || die "'install' command not found (coreutils)"
+	sudo_cmd=''
+	doas_cmd=''
+	if command_path="$(resolve_trusted_command sudo)"; then
+		sudo_cmd="$command_path"
+	fi
+	if command_path="$(resolve_trusted_command doas)"; then
+		doas_cmd="$command_path"
+	fi
 	need uname || die "'uname' not found"
 
 	arch="$(detect_arch)"
@@ -108,18 +149,7 @@ main() {
 	[ -n "$got_ver" ] || die "downloaded binary did not run — libc mismatch? try: OXICLEAN_LIBC=musl sh install.sh"
 
 	info "Installing to ${BLD}${DEST}/${BIN}${RST}..."
-	if [ -w "$DEST" ]; then
-		install -Dm755 "$bin" "$DEST/$BIN"
-	else
-		warn "$DEST needs root — you'll be prompted for your password"
-		if need sudo; then
-			sudo install -Dm755 "$bin" "$DEST/$BIN"
-		elif need doas; then
-			doas install -Dm755 "$bin" "$DEST/$BIN"
-		else
-			die "no sudo or doas found, and $DEST is not writable"
-		fi
-	fi
+	install_binary
 
 	if [ -x "$DEST/$BIN" ]; then
 		ok "Installed ${BLD}${got_ver}${RST}"
@@ -133,4 +163,6 @@ main() {
 	fi
 }
 
-main "$@"
+if [ "${OXICLEAN_INSTALLER_TEST:-}" != "1" ]; then
+	main "$@"
+fi
