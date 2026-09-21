@@ -18,7 +18,7 @@
 //   `--version` reporting the expected release, which also proves the libc
 //   flavour matched.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use colored::Colorize;
@@ -29,7 +29,7 @@ use crate::utils;
 const REPO: &str = "croaky-fx/oxiclean";
 const API_LATEST: &str = "https://api.github.com/repos/croaky-fx/oxiclean/releases/latest";
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 struct Release {
     tag_name: String,
     body: Option<String>,
@@ -269,11 +269,113 @@ fn shell_quote(s: &str) -> String {
 
 // ── entry point ─────────────────────────────────────
 
+#[derive(Clone)]
+enum VerificationError {
+    NotElf,
+    Version(String),
+}
+
+/// The operations needed to perform an update transaction. Staging stays an
+/// implementation detail so tests can exercise the transaction without
+/// creating or replacing files.
+trait UpdateBackend {
+    type StagedArtifact;
+
+    fn discover_executable(&mut self) -> Result<PathBuf, String>;
+    fn managed_by(&mut self, executable: &Path) -> Option<String>;
+    fn fetch_latest(&mut self) -> Result<Release, String>;
+    fn select_asset(&mut self) -> Option<String>;
+    fn download(&mut self, url: &str) -> Result<Self::StagedArtifact, String>;
+    fn verify(
+        &mut self,
+        artifact: &Self::StagedArtifact,
+        expected_version: &str,
+    ) -> Result<(), VerificationError>;
+    fn replace(&mut self, artifact: &Self::StagedArtifact, executable: &Path)
+        -> Result<(), String>;
+}
+
+struct StagedBinary(PathBuf);
+
+impl Drop for StagedBinary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+struct SystemUpdateBackend;
+
+impl UpdateBackend for SystemUpdateBackend {
+    type StagedArtifact = StagedBinary;
+
+    fn discover_executable(&mut self) -> Result<PathBuf, String> {
+        std::env::current_exe()
+            .and_then(|path| path.canonicalize())
+            .map_err(|error| error.to_string())
+    }
+
+    fn managed_by(&mut self, executable: &Path) -> Option<String> {
+        managed_by(executable)
+    }
+
+    fn fetch_latest(&mut self) -> Result<Release, String> {
+        fetch_latest()
+    }
+
+    fn select_asset(&mut self) -> Option<String> {
+        let arch = asset_arch()?;
+        Some(format!("oxiclean-{arch}-linux-{}", detect_libc()))
+    }
+
+    fn download(&mut self, url: &str) -> Result<Self::StagedArtifact, String> {
+        let artifact = StagedBinary(
+            std::env::temp_dir().join(format!("oxiclean-update.{}", std::process::id())),
+        );
+        download(url, &artifact.0)?;
+        Ok(artifact)
+    }
+
+    fn verify(
+        &mut self,
+        artifact: &Self::StagedArtifact,
+        expected_version: &str,
+    ) -> Result<(), VerificationError> {
+        if !is_elf(&artifact.0) {
+            return Err(VerificationError::NotElf);
+        }
+        let _ = set_exec(&artifact.0);
+
+        let got = Command::new(&artifact.0)
+            .arg("--version")
+            .output()
+            .ok()
+            .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+            .unwrap_or_default();
+        if got.contains(expected_version) {
+            Ok(())
+        } else {
+            Err(VerificationError::Version(got))
+        }
+    }
+
+    fn replace(
+        &mut self,
+        artifact: &Self::StagedArtifact,
+        executable: &Path,
+    ) -> Result<(), String> {
+        replace_binary(&artifact.0, executable)
+    }
+}
+
 /// Run the `--update` flow. Returns a process exit code.
 pub fn run(yes: bool) -> i32 {
+    run_with_backend(&mut SystemUpdateBackend, yes)
+}
+
+fn run_with_backend<B: UpdateBackend>(backend: &mut B, yes: bool) -> i32 {
     let current = env!("CARGO_PKG_VERSION");
 
-    let exe = match std::env::current_exe().and_then(|p| p.canonicalize()) {
+    let exe = match backend.discover_executable() {
         Ok(p) => p,
         Err(e) => {
             utils::error(&format!("cannot locate own binary: {e}"));
@@ -281,7 +383,7 @@ pub fn run(yes: bool) -> i32 {
         }
     };
 
-    if let Some(cmd) = managed_by(&exe) {
+    if let Some(cmd) = backend.managed_by(&exe) {
         utils::section("Update");
         utils::info(&format!(
             "Installed by a package manager ({})",
@@ -292,7 +394,7 @@ pub fn run(yes: bool) -> i32 {
     }
 
     utils::section("Update");
-    let release = match fetch_latest() {
+    let release = match backend.fetch_latest() {
         Ok(r) => r,
         Err(e) => {
             utils::error(&format!("couldn't check for updates ({e})"));
@@ -327,8 +429,8 @@ pub fn run(yes: bool) -> i32 {
         return 0;
     }
 
-    let arch = match asset_arch() {
-        Some(a) => a,
+    let asset = match backend.select_asset() {
+        Some(asset) => asset,
         None => {
             utils::error(&format!(
                 "no prebuilt binary for {} — build from source: cargo install --git https://github.com/{REPO}",
@@ -337,49 +439,36 @@ pub fn run(yes: bool) -> i32 {
             return 1;
         }
     };
-    let libc = detect_libc();
-    let asset = format!("oxiclean-{arch}-linux-{libc}");
     let url = format!(
         "https://github.com/{REPO}/releases/download/{}/{asset}",
         release.tag_name
     );
 
-    let tmp = std::env::temp_dir().join(format!("oxiclean-update.{}", std::process::id()));
-    struct Cleanup<'a>(&'a Path);
-    impl Drop for Cleanup<'_> {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_file(self.0);
-        }
-    }
-    let _cleanup = Cleanup(&tmp);
-
     utils::info(&format!("Downloading {asset}..."));
-    if let Err(e) = download(&url, &tmp) {
-        utils::error(&format!("download failed ({e})"));
-        return 1;
-    }
-    if !is_elf(&tmp) {
-        utils::error("downloaded file is not a valid Linux binary");
-        return 1;
-    }
-    let _ = set_exec(&tmp);
-
-    let got = Command::new(&tmp)
-        .arg("--version")
-        .output()
-        .ok()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-    if !got.contains(&latest) {
-        utils::error(&format!(
-            "downloaded binary failed its self-check (expected {latest}, got '{got}') — libc mismatch?"
-        ));
+    let artifact = match backend.download(&url) {
+        Ok(artifact) => artifact,
+        Err(e) => {
+            utils::error(&format!("download failed ({e})"));
+            return 1;
+        }
+    };
+    if let Err(error) = backend.verify(&artifact, &latest) {
+        match error {
+            VerificationError::NotElf => {
+                utils::error("downloaded file is not a valid Linux binary");
+            }
+            VerificationError::Version(got) => {
+                utils::error(&format!(
+                    "downloaded binary failed its self-check (expected {latest}, got '{got}') — libc mismatch?"
+                ));
+            }
+        }
         return 1;
     }
     utils::success(&format!("Verified {latest}"));
 
     utils::info(&format!("Installing to {}...", exe.display()));
-    if let Err(e) = replace_binary(&tmp, &exe) {
+    if let Err(e) = backend.replace(&artifact, &exe) {
         utils::error(&format!("install failed ({e})"));
         return 1;
     }
@@ -391,6 +480,224 @@ pub fn run(yes: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[derive(Clone, Copy, Debug, Eq, PartialEq)]
+    enum TransactionCall {
+        Ownership,
+        Fetch,
+        Asset,
+        Download,
+        Verify,
+        Replace,
+    }
+
+    struct RecordingBackend {
+        executable: Result<PathBuf, String>,
+        ownership: Option<String>,
+        release: Result<Release, String>,
+        asset: Option<String>,
+        download: Result<(), String>,
+        verification: Result<(), VerificationError>,
+        replacement: Result<(), String>,
+        calls: Vec<TransactionCall>,
+    }
+
+    impl RecordingBackend {
+        fn new() -> Self {
+            Self {
+                executable: Ok(PathBuf::from("/inert/oxiclean")),
+                ownership: None,
+                release: Ok(Release {
+                    tag_name: "v999.0.0".to_string(),
+                    body: None,
+                }),
+                asset: Some("oxiclean-test-linux-gnu".to_string()),
+                download: Ok(()),
+                verification: Ok(()),
+                replacement: Ok(()),
+                calls: Vec::new(),
+            }
+        }
+    }
+
+    impl UpdateBackend for RecordingBackend {
+        type StagedArtifact = ();
+
+        fn discover_executable(&mut self) -> Result<PathBuf, String> {
+            self.executable.clone()
+        }
+
+        fn managed_by(&mut self, _executable: &Path) -> Option<String> {
+            self.calls.push(TransactionCall::Ownership);
+            self.ownership.clone()
+        }
+
+        fn fetch_latest(&mut self) -> Result<Release, String> {
+            self.calls.push(TransactionCall::Fetch);
+            self.release.clone()
+        }
+
+        fn select_asset(&mut self) -> Option<String> {
+            self.calls.push(TransactionCall::Asset);
+            self.asset.clone()
+        }
+
+        fn download(&mut self, _url: &str) -> Result<Self::StagedArtifact, String> {
+            self.calls.push(TransactionCall::Download);
+            self.download.clone()
+        }
+
+        fn verify(
+            &mut self,
+            _artifact: &Self::StagedArtifact,
+            _expected_version: &str,
+        ) -> Result<(), VerificationError> {
+            self.calls.push(TransactionCall::Verify);
+            self.verification.clone()
+        }
+
+        fn replace(
+            &mut self,
+            _artifact: &Self::StagedArtifact,
+            _executable: &Path,
+        ) -> Result<(), String> {
+            self.calls.push(TransactionCall::Replace);
+            self.replacement.clone()
+        }
+    }
+
+    #[test]
+    fn test_transaction_executable_discovery_failure() {
+        let mut backend = RecordingBackend::new();
+        backend.executable = Err("not found".to_string());
+
+        assert_eq!(run_with_backend(&mut backend, true), 1);
+        assert!(backend.calls.is_empty());
+    }
+
+    #[test]
+    fn test_transaction_managed_install() {
+        let mut backend = RecordingBackend::new();
+        backend.ownership = Some("sudo package-manager update oxiclean".to_string());
+
+        assert_eq!(run_with_backend(&mut backend, true), 0);
+        assert_eq!(backend.calls, vec![TransactionCall::Ownership]);
+    }
+
+    #[test]
+    fn test_transaction_latest_version() {
+        let mut backend = RecordingBackend::new();
+        backend.release = Ok(Release {
+            tag_name: env!("CARGO_PKG_VERSION").to_string(),
+            body: None,
+        });
+
+        assert_eq!(run_with_backend(&mut backend, true), 0);
+        assert_eq!(
+            backend.calls,
+            vec![TransactionCall::Ownership, TransactionCall::Fetch]
+        );
+    }
+
+    #[test]
+    fn test_transaction_fetch_failure() {
+        let mut backend = RecordingBackend::new();
+        backend.release = Err("unavailable".to_string());
+
+        assert_eq!(run_with_backend(&mut backend, true), 1);
+        assert_eq!(
+            backend.calls,
+            vec![TransactionCall::Ownership, TransactionCall::Fetch]
+        );
+    }
+
+    #[test]
+    fn test_transaction_unsupported_host() {
+        let mut backend = RecordingBackend::new();
+        backend.asset = None;
+
+        assert_eq!(run_with_backend(&mut backend, true), 1);
+        assert_eq!(
+            backend.calls,
+            vec![
+                TransactionCall::Ownership,
+                TransactionCall::Fetch,
+                TransactionCall::Asset,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_transaction_download_failure() {
+        let mut backend = RecordingBackend::new();
+        backend.download = Err("unavailable".to_string());
+
+        assert_eq!(run_with_backend(&mut backend, true), 1);
+        assert_eq!(
+            backend.calls,
+            vec![
+                TransactionCall::Ownership,
+                TransactionCall::Fetch,
+                TransactionCall::Asset,
+                TransactionCall::Download,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_transaction_verification_failure() {
+        let mut backend = RecordingBackend::new();
+        backend.verification = Err(VerificationError::Version("wrong".to_string()));
+
+        assert_eq!(run_with_backend(&mut backend, true), 1);
+        assert_eq!(
+            backend.calls,
+            vec![
+                TransactionCall::Ownership,
+                TransactionCall::Fetch,
+                TransactionCall::Asset,
+                TransactionCall::Download,
+                TransactionCall::Verify,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_transaction_replacement_failure() {
+        let mut backend = RecordingBackend::new();
+        backend.replacement = Err("permission denied".to_string());
+
+        assert_eq!(run_with_backend(&mut backend, true), 1);
+        assert_eq!(
+            backend.calls,
+            vec![
+                TransactionCall::Ownership,
+                TransactionCall::Fetch,
+                TransactionCall::Asset,
+                TransactionCall::Download,
+                TransactionCall::Verify,
+                TransactionCall::Replace,
+            ]
+        );
+    }
+
+    #[test]
+    fn test_transaction_success() {
+        let mut backend = RecordingBackend::new();
+
+        assert_eq!(run_with_backend(&mut backend, true), 0);
+        assert_eq!(
+            backend.calls,
+            vec![
+                TransactionCall::Ownership,
+                TransactionCall::Fetch,
+                TransactionCall::Asset,
+                TransactionCall::Download,
+                TransactionCall::Verify,
+                TransactionCall::Replace,
+            ]
+        );
+    }
 
     #[test]
     fn test_parse_version() {
