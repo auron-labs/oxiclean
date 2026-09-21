@@ -1,0 +1,10 @@
+[tools]
+betterleaks = "1.8.1"
+"cargo:cargo-deny" = "0.20.2"
+"npm:ls-lint" = "0.1.2"
+pkl = "0.32.1"
+rust = "1.98.1"
+shellcheck = "0.11.0"
+shfmt = "3.14.1"
+tombi = "1.5.5"
+zizmor = "1.30.1"
