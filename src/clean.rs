@@ -327,13 +327,27 @@ fn all_protected_dirs() -> Vec<&'static str> {
 
 /// Resolve the user cache directory, honouring `XDG_CACHE_HOME` (the spec-
 /// correct override) and falling back to `~/.cache`.
-fn user_cache_base() -> Option<PathBuf> {
-    if let Ok(x) = std::env::var("XDG_CACHE_HOME") {
-        if !x.is_empty() {
-            return Some(PathBuf::from(x));
-        }
-    }
-    utils::home_dir().map(|h| PathBuf::from(h).join(".cache"))
+///
+/// The returned safe path is always the canonical root accepted by the central
+/// validator. Callers must not scan or remove through an environment-derived
+/// path before it passes this gate.
+fn user_cache_base(home: Option<&Path>, xdg_cache_home: Option<&Path>) -> utils::UserCacheRoot {
+    let Some(home) = home else {
+        return utils::UserCacheRoot::Unsafe(utils::UserCacheRootReason::InvalidHomePath);
+    };
+    let cache = xdg_cache_home
+        .filter(|path| !path.as_os_str().is_empty())
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| home.join(".cache"));
+    utils::validate_user_cache_root(&cache, home)
+}
+
+/// Read the environment only at the boundary, then delegate to
+/// [`user_cache_base`] so every user-cache caller shares its validation.
+fn user_cache_base_from_environment() -> utils::UserCacheRoot {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from);
+    user_cache_base(home.as_deref(), xdg_cache_home.as_deref())
 }
 
 /// The set of top-level entry names to protect inside `cache_base`: the static
@@ -447,18 +461,17 @@ fn skipped_has_hand_pruned_helper(skipped: &[String], helpers: &[AurHelper]) -> 
 pub fn user_cache(dry_run: bool, helpers: &[AurHelper], aur_running: bool) -> u64 {
     utils::section("User Cache");
 
-    let cache = match user_cache_base() {
-        Some(c) => c,
-        None => {
+    let cache = match user_cache_base_from_environment() {
+        utils::UserCacheRoot::Safe(cache) => cache,
+        utils::UserCacheRoot::Missing => {
+            utils::info("No cache directory found");
+            return 0;
+        }
+        utils::UserCacheRoot::Unsafe(_) => {
             utils::error("Cannot determine cache directory");
             return 0;
         }
     };
-
-    if !cache.exists() {
-        utils::info("No cache directory found");
-        return 0;
-    }
 
     // Instead of wiping ~/.cache wholesale, spare the expensive/irreplaceable
     // caches: model weights that cost gigabytes to re-download (HuggingFace,
@@ -1051,11 +1064,9 @@ pub fn aur_cache(helpers: &[AurHelper], deep: bool, dry_run: bool, yes: bool) ->
     helpers.iter().map(|h| clean_one_helper(h, deep, yes)).sum()
 }
 
-/// The helper's own cache directory. Goes through [`user_cache_base`] so
-/// `XDG_CACHE_HOME` is honoured — building `~/.cache` by hand here would miss a
-/// relocated cache and report 0 B freed on every run.
-fn helper_cache_dir(h: &AurHelper) -> Option<PathBuf> {
-    user_cache_base().map(|base| base.join(h.bin))
+/// The helper's own cache directory under a validated canonical cache root.
+fn helper_cache_dir(cache_base: &Path, h: &AurHelper) -> PathBuf {
+    cache_base.join(h.bin)
 }
 
 /// Subdirectories to clear for a helper we prune by hand. The re-download-
@@ -1072,14 +1083,30 @@ fn prune_targets(h: &AurHelper, deep: bool) -> Vec<&'static str> {
 /// Clean a single helper and report its result. Split out so the per-helper
 /// loop above stays readable.
 fn clean_one_helper(h: &AurHelper, deep: bool, yes: bool) -> u64 {
-    let cache_dir = helper_cache_dir(h);
-    let size_before = cache_dir.as_ref().map(|p| utils::dir_size(p)).unwrap_or(0);
+    clean_one_helper_at_cache_root(h, user_cache_base_from_environment(), deep, yes)
+}
+
+/// Run one helper only when its environment-derived cache root passed the
+/// central validator. Keeping this branch above command dispatch ensures an
+/// unsafe `XDG_CACHE_HOME` cannot reach either a helper process or manual prune.
+fn clean_one_helper_at_cache_root(
+    h: &AurHelper,
+    cache_root: utils::UserCacheRoot,
+    deep: bool,
+    yes: bool,
+) -> u64 {
+    let utils::UserCacheRoot::Safe(cache_base) = cache_root else {
+        utils::error(&format!("{}: cannot determine cache directory", h.bin));
+        return 0;
+    };
+    let cache_dir = helper_cache_dir(&cache_base, h);
+    let size_before = utils::dir_size(&cache_dir);
 
     match h.clean {
         // Helpers with a real clean command: let the helper do it, so its own
         // bookkeeping stays consistent.
         Some(args) => {
-            if !utils::run_quiet(h.bin, args) {
+            if !utils::run_quiet_with_xdg_cache_home(h.bin, args, &cache_base) {
                 utils::error(&format!("{} {} failed", h.bin, args.join(" ")));
                 return 0;
             }
@@ -1092,7 +1119,7 @@ fn clean_one_helper(h: &AurHelper, deep: bool, yes: bool) -> u64 {
                         h.bin,
                         deep_args.join(" ")
                     ),
-                ) && !utils::run_quiet(h.bin, deep_args)
+                ) && !utils::run_quiet_with_xdg_cache_home(h.bin, deep_args, &cache_base)
                 {
                     utils::error(&format!("{} {} failed", h.bin, deep_args.join(" ")));
                 }
@@ -1102,20 +1129,15 @@ fn clean_one_helper(h: &AurHelper, deep: bool, yes: bool) -> u64 {
         // build/tarball subdirectories ourselves. Never the whole cache dir —
         // that would take `snapshots/` with it.
         None => {
-            let Some(base) = cache_dir.as_ref() else {
-                utils::error(&format!("{}: cannot determine cache directory", h.bin));
-                return 0;
-            };
             for dir in prune_targets(h, deep) {
-                let target = base.join(dir);
-                if target.is_dir() {
+                if let Some(target) = validated_helper_prune_target(&cache_base, &cache_dir, dir) {
                     utils::rm_contents(&target);
                 }
             }
         }
     }
 
-    let size_after = cache_dir.as_ref().map(|p| utils::dir_size(p)).unwrap_or(0);
+    let size_after = utils::dir_size(&cache_dir);
     let freed = size_before.saturating_sub(size_after);
     if freed > 0 {
         utils::success(&format!(
@@ -1127,6 +1149,23 @@ fn clean_one_helper(h: &AurHelper, deep: bool, yes: bool) -> u64 {
         utils::success(&format!("{} — already clean", h.bin));
     }
     freed
+}
+
+/// Return a manual-prune target only when it remains an owned, canonical
+/// directory below the already validated cache root. The central validator's
+/// component walk rejects final and ancestor symlinks before `rm_contents` can
+/// recursively traverse them.
+fn validated_helper_prune_target(
+    cache_base: &Path,
+    cache_dir: &Path,
+    dir: &str,
+) -> Option<PathBuf> {
+    let target = cache_dir.join(dir);
+    match utils::validate_user_cache_root(&target, cache_base) {
+        utils::UserCacheRoot::Safe(target) if target.starts_with(cache_base) => Some(target),
+        utils::UserCacheRoot::Missing | utils::UserCacheRoot::Unsafe(_) => None,
+        utils::UserCacheRoot::Safe(_) => None,
+    }
 }
 
 /// Number of installed Flatpak refs across both the user and system
@@ -1717,6 +1756,23 @@ pub fn nix_gc(deep: bool, dry_run: bool, yes: bool, disk_type: crate::detect::Di
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_USER_CACHE_BASE: AtomicU64 = AtomicU64::new(0);
+
+    fn user_cache_base_fixture() -> (PathBuf, PathBuf) {
+        let id = NEXT_USER_CACHE_BASE.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "oxiclean_user_cache_base_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        fs::create_dir_all(&home).unwrap();
+        (base, home)
+    }
 
     #[test]
     fn test_parse_nix_freed_real_output() {
@@ -1813,8 +1869,190 @@ mod tests {
     }
 
     #[test]
+    fn test_user_cache_base_returns_validator_canonical_default_and_xdg_roots() {
+        let (base, home) = user_cache_base_fixture();
+        let default_cache = home.join(".cache");
+        let relocated_cache = base.join("relocated-cache");
+        fs::create_dir_all(&default_cache).unwrap();
+        fs::create_dir_all(&relocated_cache).unwrap();
+
+        assert_eq!(
+            user_cache_base(Some(&home), None),
+            utils::UserCacheRoot::Safe(fs::canonicalize(&default_cache).unwrap())
+        );
+        assert_eq!(
+            user_cache_base(Some(&home), Some(Path::new(""))),
+            utils::UserCacheRoot::Safe(fs::canonicalize(&default_cache).unwrap())
+        );
+        assert_eq!(
+            user_cache_base(Some(&home), Some(&relocated_cache)),
+            utils::UserCacheRoot::Safe(fs::canonicalize(&relocated_cache).unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_user_cache_base_noops_for_missing_or_unsafe_roots() {
+        let (base, home) = user_cache_base_fixture();
+        let missing = base.join("missing-cache");
+
+        assert_eq!(
+            user_cache_base(Some(&home), Some(&missing)),
+            utils::UserCacheRoot::Missing
+        );
+        assert_eq!(
+            user_cache_base(Some(&home), Some(Path::new("relative-cache"))),
+            utils::UserCacheRoot::Unsafe(utils::UserCacheRootReason::InvalidPath)
+        );
+        assert_eq!(
+            user_cache_base(None, Some(&missing)),
+            utils::UserCacheRoot::Unsafe(utils::UserCacheRootReason::InvalidHomePath)
+        );
+        assert!(
+            !missing.exists(),
+            "resolving a missing root must not create it"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_unsafe_cache_root_suppresses_helper_dispatch() {
+        let (base, _home) = user_cache_base_fixture();
+        let marker = Box::leak(
+            base.join("helper-ran")
+                .to_string_lossy()
+                .into_owned()
+                .into_boxed_str(),
+        );
+        let args = Box::leak(Box::new([
+            "-c",
+            "printf ran > \"$1\"",
+            "oxiclean-helper",
+            &*marker,
+        ]));
+        let helper = AurHelper {
+            bin: "sh",
+            clean: Some(args),
+            deep_clean: None,
+            prune_dirs: &[],
+            prune_dirs_deep: &[],
+        };
+
+        assert_eq!(
+            clean_one_helper_at_cache_root(
+                &helper,
+                utils::UserCacheRoot::Unsafe(utils::UserCacheRootReason::InvalidPath),
+                false,
+                true,
+            ),
+            0
+        );
+        assert!(
+            !Path::new(&*marker).exists(),
+            "an unsafe cache root must suppress helper process dispatch"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_helper_process_receives_validated_canonical_cache_root() {
+        let (base, home) = user_cache_base_fixture();
+        let cache = home.join(".cache");
+        let marker = base.join("helper-cache-root");
+        fs::create_dir_all(&cache).unwrap();
+        let cache = match user_cache_base(Some(&home), Some(&cache)) {
+            utils::UserCacheRoot::Safe(cache) => cache,
+            result => panic!("fixture cache root was not safe: {result:?}"),
+        };
+        let marker = Box::leak(marker.to_string_lossy().into_owned().into_boxed_str());
+        let args = Box::leak(Box::new([
+            "-c",
+            "printf %s \"$XDG_CACHE_HOME\" > \"$1\"",
+            "oxiclean-helper",
+            &*marker,
+        ]));
+        let helper = AurHelper {
+            bin: "sh",
+            clean: Some(args),
+            deep_clean: None,
+            prune_dirs: &[],
+            prune_dirs_deep: &[],
+        };
+
+        assert_eq!(
+            clean_one_helper_at_cache_root(
+                &helper,
+                utils::UserCacheRoot::Safe(cache.clone()),
+                false,
+                true,
+            ),
+            0
+        );
+        assert_eq!(
+            fs::read_to_string(&*marker).unwrap(),
+            cache.to_string_lossy(),
+            "helper must receive the validator's canonical cache root"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_aura_prune_rejects_final_and_ancestor_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let (base, home) = user_cache_base_fixture();
+        let cache = home.join(".cache");
+        fs::create_dir_all(&cache).unwrap();
+        let cache = match user_cache_base(Some(&home), Some(&cache)) {
+            utils::UserCacheRoot::Safe(cache) => cache,
+            result => panic!("fixture cache root was not safe: {result:?}"),
+        };
+        let aura = AurHelper {
+            bin: "aura",
+            clean: None,
+            deep_clean: None,
+            prune_dirs: &["builds"],
+            prune_dirs_deep: &[],
+        };
+
+        let final_target = base.join("outside-final");
+        let final_sentinel = final_target.join("sentinel");
+        fs::create_dir_all(&final_target).unwrap();
+        fs::write(&final_sentinel, b"keep").unwrap();
+        fs::create_dir_all(cache.join("aura")).unwrap();
+        symlink(&final_target, cache.join("aura/builds")).unwrap();
+        clean_one_helper_at_cache_root(
+            &aura,
+            utils::UserCacheRoot::Safe(cache.clone()),
+            false,
+            true,
+        );
+        assert!(
+            final_sentinel.is_file(),
+            "a final symlink target must not be traversed or deleted"
+        );
+
+        fs::remove_dir_all(cache.join("aura")).unwrap();
+        let ancestor_target = base.join("outside-ancestor");
+        let ancestor_sentinel = ancestor_target.join("builds/sentinel");
+        fs::create_dir_all(ancestor_sentinel.parent().unwrap()).unwrap();
+        fs::write(&ancestor_sentinel, b"keep").unwrap();
+        symlink(&ancestor_target, cache.join("aura")).unwrap();
+        clean_one_helper_at_cache_root(&aura, utils::UserCacheRoot::Safe(cache), false, true);
+        assert!(
+            ancestor_sentinel.is_file(),
+            "an ancestor symlink target must not be traversed or deleted"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn test_aur_deferral_never_strands_a_cache() {
-        use std::fs;
         let base = std::env::temp_dir().join(format!("oxiclean_defer_{}", std::process::id()));
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(base.join("paru")).unwrap();

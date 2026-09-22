@@ -373,6 +373,45 @@ fn test_json_output_has_no_banner_or_color() {
 }
 
 #[test]
+fn test_unsafe_cache_json_is_single_document() {
+    let root = temp_root("unsafe_cache_json");
+    let home = root.join("home");
+    let external_cache = root.join("external-cache");
+    let sentinel = external_cache.join("sentinel");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&external_cache).unwrap();
+    fs::write(&sentinel, b"must not be scanned").unwrap();
+
+    let output = oxiclean()
+        .current_dir(&root)
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", "external-cache")
+        .args(["--cache", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "unsafe cache root should be a no-op. stderr was:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(
+        stdout.trim().lines().count(),
+        1,
+        "JSON mode must emit one document. stdout was:\n{stdout}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap_or_else(|error| {
+        panic!("stdout must be one JSON document ({error}). stdout was:\n{stdout}")
+    });
+    assert_json_report_shape(&json);
+    assert_eq!(json["operations"]["cache"], 0);
+    assert!(sentinel.exists(), "unsafe cache root must not be traversed");
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn test_skip_without_all_errors() {
     // --skip only makes sense with --all; on its own it must fail loudly.
     let output = oxiclean()

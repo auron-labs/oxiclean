@@ -2,7 +2,9 @@ use colored::Colorize;
 use std::env;
 use std::fs;
 use std::io::{self, Write};
-use std::path::Path;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
 
@@ -112,6 +114,29 @@ pub fn run_quiet(cmd: &str, args: &[&str]) -> bool {
         return run(cmd, args);
     }
     match harden_env(Command::new(cmd).args(args)).output() {
+        Ok(out) => {
+            if !out.status.success() {
+                replay_stderr(&out.stderr);
+            }
+            out.status.success()
+        }
+        Err(_) => false,
+    }
+}
+
+/// [`run_quiet`] with a validated cache root supplied to the child. This keeps
+/// a helper from resolving an untrusted inherited `XDG_CACHE_HOME`; verbose
+/// mode still inherits stdio, but receives the same explicit environment.
+pub fn run_quiet_with_xdg_cache_home(cmd: &str, args: &[&str], cache_home: &Path) -> bool {
+    let mut command = Command::new(cmd);
+    command.args(args).env("XDG_CACHE_HOME", cache_home);
+    if is_verbose() {
+        return harden_env(&mut command)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+    }
+    match harden_env(&mut command).output() {
         Ok(out) => {
             if !out.status.success() {
                 replay_stderr(&out.stderr);
@@ -486,6 +511,231 @@ pub fn format_size(bytes: u64) -> String {
     }
 }
 
+/// Outcome of checking an environment-derived user-cache root before traversal
+/// or recursive deletion.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UserCacheRoot {
+    /// An existing, owned directory represented by its canonical path.
+    Safe(PathBuf),
+    /// The requested cache path does not exist, so there is nothing to clean.
+    Missing,
+    /// The path must not be traversed or deleted.
+    Unsafe(UserCacheRootReason),
+}
+
+/// Why a user-cache root is unsafe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UserCacheRootReason {
+    EffectiveUidUnavailable,
+    InvalidHomePath,
+    HomeMissing,
+    HomeNotDirectory,
+    HomeSymlink,
+    HomeNotOwned,
+    BroadHome,
+    RootHomeRequiresRoot,
+    InvalidPath,
+    NotDirectory,
+    Symlink,
+    NotOwned,
+    ProtectedPath,
+    BroadPath,
+    HomeOrAncestor,
+    CanonicalMismatch,
+    CannotInspect,
+}
+
+/// Validate a user-cache root derived from `XDG_CACHE_HOME` or `HOME`.
+///
+/// The caller receives either an existing canonical directory, a harmless
+/// missing result, or a reason to skip it. No command fallback is used to find
+/// the effective UID: failing to read it means failing closed.
+pub fn validate_user_cache_root(cache: &Path, home: &Path) -> UserCacheRoot {
+    let Some(uid) = effective_uid() else {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::EffectiveUidUnavailable);
+    };
+    validate_user_cache_root_for_uid(cache, home, uid)
+}
+
+fn validate_user_cache_root_for_uid(cache: &Path, home: &Path, uid: u32) -> UserCacheRoot {
+    let home = match validate_home_boundary(home, uid) {
+        Ok(home) => home,
+        Err(reason) => return UserCacheRoot::Unsafe(reason),
+    };
+
+    if !is_absolute_lexical_path(cache) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::InvalidPath);
+    }
+    if is_protected_system_path(cache) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::ProtectedPath);
+    }
+    if is_broad_root(cache) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::BroadPath);
+    }
+    if same_path_components(cache, &home) || home.starts_with(cache) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::HomeOrAncestor);
+    }
+
+    match inspect_path_without_symlinks(cache) {
+        Ok(false) => return UserCacheRoot::Missing,
+        Err(reason) => return UserCacheRoot::Unsafe(reason),
+        Ok(true) => {}
+    }
+
+    let canonical = match fs::canonicalize(cache) {
+        Ok(path) => path,
+        Err(_) => return UserCacheRoot::Unsafe(UserCacheRootReason::CannotInspect),
+    };
+    if !same_path_components(cache, &canonical) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::CanonicalMismatch);
+    }
+    if is_protected_system_path(&canonical) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::ProtectedPath);
+    }
+    if is_broad_root(&canonical) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::BroadPath);
+    }
+    if same_path_components(&canonical, &home) || home.starts_with(&canonical) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::HomeOrAncestor);
+    }
+
+    let metadata = match fs::symlink_metadata(&canonical) {
+        Ok(metadata) => metadata,
+        Err(_) => return UserCacheRoot::Unsafe(UserCacheRootReason::CannotInspect),
+    };
+    if !metadata.is_dir() {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::NotDirectory);
+    }
+    if !is_owned_by(&metadata, uid) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::NotOwned);
+    }
+
+    UserCacheRoot::Safe(canonical)
+}
+
+fn validate_home_boundary(home: &Path, uid: u32) -> Result<PathBuf, UserCacheRootReason> {
+    validate_home_location(home, uid)?;
+    match inspect_path_without_symlinks(home) {
+        Ok(true) => {}
+        Ok(false) => return Err(UserCacheRootReason::HomeMissing),
+        Err(UserCacheRootReason::Symlink) => return Err(UserCacheRootReason::HomeSymlink),
+        Err(_) => return Err(UserCacheRootReason::CannotInspect),
+    }
+
+    let canonical = fs::canonicalize(home).map_err(|_| UserCacheRootReason::CannotInspect)?;
+    if !same_path_components(home, &canonical) {
+        return Err(UserCacheRootReason::CanonicalMismatch);
+    }
+    let metadata =
+        fs::symlink_metadata(&canonical).map_err(|_| UserCacheRootReason::CannotInspect)?;
+    if !metadata.is_dir() {
+        return Err(UserCacheRootReason::HomeNotDirectory);
+    }
+    if !is_owned_by(&metadata, uid) {
+        return Err(UserCacheRootReason::HomeNotOwned);
+    }
+    Ok(canonical)
+}
+
+fn validate_home_location(home: &Path, uid: u32) -> Result<(), UserCacheRootReason> {
+    if !is_absolute_lexical_path(home) {
+        return Err(UserCacheRootReason::InvalidHomePath);
+    }
+    if is_protected_system_path(home) || is_broad_root(home) {
+        return Err(UserCacheRootReason::BroadHome);
+    }
+    if same_path_components(home, Path::new("/root")) && uid != 0 {
+        return Err(UserCacheRootReason::RootHomeRequiresRoot);
+    }
+    Ok(())
+}
+
+/// Reject anything whose spelling can change the directory being checked.
+fn is_absolute_lexical_path(path: &Path) -> bool {
+    let bytes = path.as_os_str().as_bytes();
+    !bytes.is_empty()
+        && bytes[0] == b'/'
+        && bytes
+            .split(|byte| *byte == b'/')
+            .all(|component| component != b"." && component != b"..")
+}
+
+/// Check every existing component with lstat semantics. This catches a link in
+/// an ancestor even when its eventual target does not exist.
+fn inspect_path_without_symlinks(path: &Path) -> Result<bool, UserCacheRootReason> {
+    let mut current = PathBuf::from("/");
+    for component in path.components() {
+        match component {
+            Component::RootDir => continue,
+            Component::Normal(name) => current.push(name),
+            _ => return Err(UserCacheRootReason::InvalidPath),
+        }
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(UserCacheRootReason::Symlink)
+            }
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+            Err(_) => return Err(UserCacheRootReason::CannotInspect),
+        }
+    }
+    Ok(true)
+}
+
+fn effective_uid() -> Option<u32> {
+    let status = fs::read_to_string("/proc/self/status").ok()?;
+    status.lines().find_map(|line| {
+        line.strip_prefix("Uid:")?
+            .split_whitespace()
+            .nth(1)?
+            .parse()
+            .ok()
+    })
+}
+
+fn is_owned_by(metadata: &fs::Metadata, uid: u32) -> bool {
+    metadata.uid() == uid
+}
+
+fn is_protected_system_path(path: &Path) -> bool {
+    const PROTECTED: &[&str] = &[
+        "/etc",
+        "/usr",
+        "/bin",
+        "/sbin",
+        "/boot",
+        "/dev",
+        "/proc",
+        "/sys",
+        "/run",
+        "/var/lib",
+        "/var/log",
+        "/var/cache",
+        "/var/spool",
+    ];
+    PROTECTED.iter().any(|root| path.starts_with(root))
+        || path
+            .components()
+            .nth(1)
+            .and_then(|component| match component {
+                Component::Normal(name) => Some(name.as_bytes().starts_with(b"lib")),
+                _ => None,
+            })
+            .unwrap_or(false)
+}
+
+fn is_broad_root(path: &Path) -> bool {
+    [
+        "/", "/tmp", "/var/tmp", "/mnt", "/media", "/srv", "/opt", "/home", "/var",
+    ]
+    .iter()
+    .any(|root| same_path_components(path, Path::new(root)))
+}
+
+fn same_path_components(left: &Path, right: &Path) -> bool {
+    left.components().eq(right.components())
+}
+
 /// Get user home directory from $HOME
 pub fn home_dir() -> Option<String> {
     env::var("HOME").ok()
@@ -588,6 +838,20 @@ mod tests {
     use super::*;
     use std::fs;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_CACHE_ROOT: AtomicU64 = AtomicU64::new(0);
+
+    fn cache_root_fixture() -> (PathBuf, PathBuf, PathBuf) {
+        let id = NEXT_CACHE_ROOT.fetch_add(1, Ordering::Relaxed);
+        let base =
+            std::env::temp_dir().join(format!("oxiclean_cache_root_{}_{}", std::process::id(), id));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let cache = home.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        (base, home, cache)
+    }
 
     // ── CWE-426: untrusted search path ──
 
@@ -762,6 +1026,163 @@ mod tests {
         let home = home_dir();
         assert!(home.is_some());
         assert!(!home.unwrap().is_empty());
+    }
+
+    // ── User-cache root validation: never recurse from environment input ──
+
+    #[test]
+    fn test_destructive_cache_root_accepts_owned_home_and_relocated_descendants() {
+        let (base, home, cache) = cache_root_fixture();
+        let relocated = base.join("home-relocated/cache");
+        fs::create_dir_all(&relocated).unwrap();
+
+        assert_eq!(
+            validate_user_cache_root(&cache, &home),
+            UserCacheRoot::Safe(fs::canonicalize(&cache).unwrap())
+        );
+        // `home-relocated` merely shares a string prefix with HOME. A component
+        // comparison must treat it as a legitimate relocated cache instead.
+        assert_eq!(
+            validate_user_cache_root(&relocated, &home),
+            UserCacheRoot::Safe(fs::canonicalize(&relocated).unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_destructive_cache_root_rejects_unsafe_paths_and_noops_when_missing() {
+        use std::os::unix::fs::symlink;
+
+        let (base, home, cache) = cache_root_fixture();
+        let parent_component = PathBuf::from(format!("{}/../cache", home.display()));
+        let current_component = PathBuf::from(format!("{}/./cache", home.display()));
+        let file = home.join("not-a-directory");
+        fs::write(&file, b"not a cache directory").unwrap();
+        let final_link = home.join("cache-link");
+        symlink(&cache, &final_link).unwrap();
+        let ancestor_link = base.join("linked-home");
+        symlink(&home, &ancestor_link).unwrap();
+
+        for path in [PathBuf::from("cache"), parent_component, current_component] {
+            assert_eq!(
+                validate_user_cache_root(&path, &home),
+                UserCacheRoot::Unsafe(UserCacheRootReason::InvalidPath),
+                "{} must be rejected before filesystem traversal",
+                path.display()
+            );
+        }
+        assert_eq!(
+            validate_user_cache_root(Path::new("/"), &home),
+            UserCacheRoot::Unsafe(UserCacheRootReason::BroadPath)
+        );
+        assert_eq!(
+            validate_user_cache_root(Path::new("/tmp"), &home),
+            UserCacheRoot::Unsafe(UserCacheRootReason::BroadPath)
+        );
+        assert_eq!(
+            validate_user_cache_root(Path::new("/etc/oxiclean-cache"), &home),
+            UserCacheRoot::Unsafe(UserCacheRootReason::ProtectedPath)
+        );
+        assert_eq!(
+            validate_user_cache_root(&home, &home),
+            UserCacheRoot::Unsafe(UserCacheRootReason::HomeOrAncestor)
+        );
+        assert_eq!(
+            validate_user_cache_root(&base, &home),
+            UserCacheRoot::Unsafe(UserCacheRootReason::HomeOrAncestor)
+        );
+        assert_eq!(
+            validate_user_cache_root(&final_link, &home),
+            UserCacheRoot::Unsafe(UserCacheRootReason::Symlink)
+        );
+        assert_eq!(
+            validate_user_cache_root(&ancestor_link.join("cache"), &home),
+            UserCacheRoot::Unsafe(UserCacheRootReason::Symlink)
+        );
+        assert_eq!(
+            validate_user_cache_root(&file, &home),
+            UserCacheRoot::Unsafe(UserCacheRootReason::NotDirectory)
+        );
+        assert_eq!(
+            validate_user_cache_root(&home.join("missing"), &home),
+            UserCacheRoot::Missing
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_destructive_cache_root_validates_home_before_using_it_as_a_boundary() {
+        let (base, _home, cache) = cache_root_fixture();
+        let non_root_uid = effective_uid().unwrap() + u32::from(effective_uid() == Some(0));
+
+        assert_eq!(
+            validate_user_cache_root(&cache, Path::new("/")),
+            UserCacheRoot::Unsafe(UserCacheRootReason::BroadHome)
+        );
+        assert_eq!(
+            validate_user_cache_root(&cache, Path::new("/var")),
+            UserCacheRoot::Unsafe(UserCacheRootReason::BroadHome)
+        );
+        assert_eq!(
+            validate_home_boundary(Path::new("/root"), non_root_uid),
+            Err(UserCacheRootReason::RootHomeRequiresRoot)
+        );
+        assert_eq!(validate_home_location(Path::new("/root"), 0), Ok(()));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_destructive_cache_root_ownership_check_is_pure() {
+        let (base, home, cache) = cache_root_fixture();
+        let metadata = fs::metadata(&cache).unwrap();
+        let uid = effective_uid().unwrap();
+
+        assert!(is_owned_by(&metadata, uid));
+        assert!(!is_owned_by(&metadata, if uid == 0 { 1 } else { 0 }));
+        assert_eq!(
+            validate_user_cache_root_for_uid(&cache, &home, uid),
+            UserCacheRoot::Safe(fs::canonicalize(&cache).unwrap())
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_destructive_cache_root_system_boundaries_are_component_aware() {
+        for protected in [
+            "/etc",
+            "/usr",
+            "/bin",
+            "/sbin",
+            "/lib64",
+            "/boot",
+            "/dev",
+            "/proc",
+            "/sys",
+            "/run",
+            "/var/lib",
+            "/var/log",
+            "/var/cache",
+            "/var/spool",
+        ] {
+            assert!(
+                is_protected_system_path(Path::new(protected)),
+                "{protected} must remain protected"
+            );
+        }
+        assert!(!is_protected_system_path(Path::new("/etcetera/cache")));
+        assert!(!is_protected_system_path(Path::new("/var/cacheish/cache")));
+
+        for broad in [
+            "/", "/tmp", "/var/tmp", "/mnt", "/media", "/srv", "/opt", "/home", "/var",
+        ] {
+            assert!(is_broad_root(Path::new(broad)), "{broad} is too broad");
+        }
+        assert!(!is_broad_root(Path::new("/tmp/owned-cache")));
+        assert!(!is_broad_root(Path::new("/var/tmp/owned-cache")));
     }
 
     #[test]
