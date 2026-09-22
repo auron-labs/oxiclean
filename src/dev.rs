@@ -39,6 +39,39 @@ pub struct DevCache {
     pub needs_redownload: bool,
     /// Short note shown in the summary (e.g. "store prune", "re-extract only").
     pub note: &'static str,
+    /// Canonical cache roots measured during the scan. Command cleaners retain
+    /// the complete set so their destructive scope can be checked before use.
+    pub roots: Vec<PathBuf>,
+    /// Roots directly affected by this entry's cleanup. Usually this is every
+    /// scanned root; NuGet keeps its restorable package store deep-gated.
+    action_roots: Vec<PathBuf>,
+}
+
+/// A dev-cache run reports the first unsafe or unresolvable scope only. More
+/// warnings would add noise without making a skipped destructive action safer.
+struct ScopeWarnings {
+    deep: bool,
+    emitted: bool,
+}
+
+impl ScopeWarnings {
+    fn new(deep: bool) -> Self {
+        Self {
+            deep,
+            emitted: false,
+        }
+    }
+
+    fn report(&mut self, name: &str) {
+        if self.emitted {
+            return;
+        }
+        self.emitted = true;
+        let mode = if self.deep { "deep" } else { "shallow" };
+        utils::warning(&format!(
+            "Skipped {name} dev-cache scope in {mode} mode: affected roots could not be validated"
+        ));
+    }
 }
 
 // ─── Path helpers ────────────────────────────────────
@@ -47,223 +80,520 @@ fn home_join(suffix: &str) -> Option<PathBuf> {
     utils::home_dir().map(|h| PathBuf::from(h).join(suffix))
 }
 
-/// Resolve `pnpm store path` at runtime. Falls back to `~/.local/share/pnpm/store`
-/// only if pnpm isn't on PATH.
-///
-/// The default location is checked first because asking pnpm costs ~280 ms — it
-/// is a Node program, so the answer arrives after a full interpreter startup.
-/// When the store is where pnpm puts it by default, that subprocess tells us
-/// nothing we did not already know. A relocated store (`store-dir` in
-/// `.npmrc`, or a pnpm-managed Node install) still falls through to asking.
-fn pnpm_store_path() -> Option<PathBuf> {
-    if let Some(default) = home_join(".local/share/pnpm/store") {
-        if default.is_dir() {
-            return Some(default);
-        }
-    }
-    if utils::which("pnpm") {
-        if let Some(out) = utils::capture("pnpm", &["store", "path"]) {
-            if !out.is_empty() {
-                return Some(PathBuf::from(out));
-            }
-        }
-    }
-    home_join(".local/share/pnpm/store")
+fn xdg_cache_join(suffix: &str) -> Option<PathBuf> {
+    std::env::var_os("XDG_CACHE_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .map(|path| path.join(suffix))
+        .or_else(|| home_join(&format!(".cache/{suffix}")))
 }
 
-/// Resolve `go env GOMODCACHE`. Falls back to `$GOPATH/pkg/mod` then `~/go/pkg/mod`.
-///
-/// `GOMODCACHE` and `GOPATH` are read from the environment first: when either is
-/// set we already have the answer, and `go env` would only echo it back. Same
-/// default-first shortcut as pnpm, though `go env` is cheap by comparison.
-fn go_modcache_path() -> Option<PathBuf> {
-    for var in ["GOMODCACHE", "GOPATH"] {
-        if let Ok(val) = std::env::var(var) {
-            if !val.is_empty() {
-                return Some(if var == "GOMODCACHE" {
-                    PathBuf::from(val)
-                } else {
-                    PathBuf::from(val).join("pkg/mod")
-                });
-            }
-        }
+fn xdg_data_join(suffix: &str) -> Option<PathBuf> {
+    std::env::var_os("XDG_DATA_HOME")
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+        .map(|path| path.join(suffix))
+        .or_else(|| home_join(&format!(".local/share/{suffix}")))
+}
+
+fn configured_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
+        .filter(|path| !path.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Parse a command which reports exactly one cache directory on stdout.
+fn parse_single_path(output: &str) -> Option<PathBuf> {
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let path = lines.next()?;
+    if lines.next().is_some() {
+        return None;
     }
-    if let Some(default) = home_join("go/pkg/mod") {
-        if default.is_dir() {
-            return Some(default);
+    Some(PathBuf::from(path))
+}
+
+/// Parse an OS path list, rejecting empty entries which would otherwise imply
+/// the current working directory.
+fn parse_path_list(output: &str) -> Option<Vec<PathBuf>> {
+    if output.lines().count() != 1 || output.trim().is_empty() {
+        return None;
+    }
+    let paths: Vec<PathBuf> = std::env::split_paths(output.trim()).collect();
+    (!paths.is_empty() && paths.iter().all(|path| !path.as_os_str().is_empty())).then_some(paths)
+}
+
+/// Parse all Conda package directories; `conda clean` can affect each one.
+fn parse_conda_pkgs_dirs(json: &str) -> Option<Vec<PathBuf>> {
+    let info = serde_json::from_str::<serde_json::Value>(json).ok()?;
+    let dirs = info.get("pkgs_dirs")?.as_array()?;
+    let paths: Option<Vec<PathBuf>> = dirs
+        .iter()
+        .map(|value| {
+            value
+                .as_str()
+                .filter(|path| !path.is_empty())
+                .map(PathBuf::from)
+        })
+        .collect();
+    paths.filter(|paths| !paths.is_empty())
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct NugetLocals {
+    roots: Vec<PathBuf>,
+    transient_roots: Vec<PathBuf>,
+    global_packages: PathBuf,
+}
+
+/// Parse the complete output of `dotnet nuget locals all --list`.
+fn parse_nuget_locals(output: &str) -> Option<NugetLocals> {
+    let mut roots = Vec::new();
+    let mut http_cache = None;
+    let mut temp = None;
+    let mut plugins_cache = None;
+    let mut global_packages = None;
+    for line in output.lines().filter(|line| !line.trim().is_empty()) {
+        let (kind, path) = line.split_once(':')?;
+        let kind = kind.trim();
+        let path = PathBuf::from(path.trim());
+        if path.as_os_str().is_empty() || roots.contains(&path) {
+            return None;
         }
+        match kind {
+            "http-cache" => {
+                if http_cache.replace(path.clone()).is_some() {
+                    return None;
+                }
+            }
+            "temp" => {
+                if temp.replace(path.clone()).is_some() {
+                    return None;
+                }
+            }
+            "plugins-cache" => {
+                if plugins_cache.replace(path.clone()).is_some() {
+                    return None;
+                }
+            }
+            "global-packages" => {
+                if global_packages.replace(path.clone()).is_some() {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+        roots.push(path);
+    }
+    let global_packages = global_packages?;
+    let transient_roots = vec![http_cache?, temp?, plugins_cache?];
+    roots.contains(&global_packages).then_some(NugetLocals {
+        roots,
+        transient_roots,
+        global_packages,
+    })
+}
+
+fn pnpm_store_paths() -> Option<Vec<PathBuf>> {
+    if utils::which("pnpm") {
+        return utils::capture("pnpm", &["store", "path"])
+            .and_then(|output| parse_single_path(&output))
+            .map(|path| vec![path]);
+    }
+    xdg_data_join("pnpm/store").map(|path| vec![path])
+}
+
+fn go_modcache_paths() -> Option<Vec<PathBuf>> {
+    if let Some(path) = configured_path("GOMODCACHE") {
+        return Some(vec![path]);
+    }
+    if let Some(paths) = std::env::var("GOPATH")
+        .ok()
+        .and_then(|value| parse_path_list(&value))
+    {
+        return Some(paths.into_iter().map(|path| path.join("pkg/mod")).collect());
     }
     if utils::which("go") {
-        if let Some(out) = utils::capture("go", &["env", "GOMODCACHE"]) {
-            if !out.is_empty() {
-                return Some(PathBuf::from(out));
-            }
-        }
+        return utils::capture("go", &["env", "GOMODCACHE"])
+            .and_then(|output| parse_single_path(&output))
+            .map(|path| vec![path]);
     }
-    home_join("go/pkg/mod")
+    home_join("go/pkg/mod").map(|path| vec![path])
 }
 
-/// Resolve `uv cache dir`. Falls back to `~/.cache/uv`, honouring
-/// `UV_CACHE_DIR` and `XDG_CACHE_HOME` before spawning uv.
-fn uv_cache_path() -> Option<PathBuf> {
-    if let Ok(val) = std::env::var("UV_CACHE_DIR") {
-        if !val.is_empty() {
-            return Some(PathBuf::from(val));
-        }
-    }
-    let default = match std::env::var("XDG_CACHE_HOME") {
-        Ok(x) if !x.is_empty() => Some(PathBuf::from(x).join("uv")),
-        _ => home_join(".cache/uv"),
-    };
-    if let Some(d) = &default {
-        if d.is_dir() {
-            return Some(d.clone());
-        }
+fn uv_cache_paths() -> Option<Vec<PathBuf>> {
+    if let Some(path) = configured_path("UV_CACHE_DIR") {
+        return Some(vec![path]);
     }
     if utils::which("uv") {
-        if let Some(out) = utils::capture("uv", &["cache", "dir"]) {
-            if !out.is_empty() {
-                return Some(PathBuf::from(out));
-            }
-        }
+        return utils::capture("uv", &["cache", "dir"])
+            .and_then(|output| parse_single_path(&output))
+            .map(|path| vec![path]);
     }
-    default
+    xdg_cache_join("uv").map(|path| vec![path])
 }
 
-/// Resolve `deno info` cache root. Falls back to `~/.cache/deno`.
-fn deno_dir_path() -> Option<PathBuf> {
-    if let Ok(env) = std::env::var("DENO_DIR") {
-        if !env.is_empty() {
-            return Some(PathBuf::from(env));
-        }
+fn deno_dir_paths() -> Option<Vec<PathBuf>> {
+    if let Some(path) = configured_path("DENO_DIR") {
+        return Some(vec![path]);
     }
-    home_join(".cache/deno")
+    if utils::which("deno") {
+        return utils::capture("deno", &["info", "--json"])
+            .and_then(|output| {
+                serde_json::from_str::<serde_json::Value>(&output)
+                    .ok()?
+                    .get("denoDir")?
+                    .as_str()
+                    .filter(|path| !path.is_empty())
+                    .map(PathBuf::from)
+            })
+            .map(|path| vec![path]);
+    }
+    xdg_cache_join("deno").map(|path| vec![path])
 }
 
-/// Resolve conda's package cache. Tries `conda info --json` and reads the
-/// first entry of `pkgs_dirs`; falls back to `~/.conda/pkgs`.
-fn conda_cache_path() -> Option<PathBuf> {
+fn conda_cache_paths() -> Option<Vec<PathBuf>> {
     if utils::which("conda") {
-        if let Some(out) = utils::capture("conda", &["info", "--json"]) {
-            if let Some(p) = parse_conda_pkgs_dir(&out) {
-                return Some(PathBuf::from(p));
+        return utils::capture("conda", &["info", "--json"])
+            .and_then(|output| parse_conda_pkgs_dirs(&output));
+    }
+    home_join(".conda/pkgs").map(|path| vec![path])
+}
+
+/// Parse ccache's complete `--show-config` report and retain its effective
+/// cache directory. The source prefix identifies each setting as ccache output
+/// rather than a bare path emitted by an error message.
+fn parse_ccache_cache_dir(output: &str) -> Option<PathBuf> {
+    let mut cache_dir = None;
+    for line in output.lines() {
+        let (source, setting) = line.split_once(") ")?;
+        if source.len() == 1 || !source.starts_with('(') {
+            return None;
+        }
+        let (key, value) = setting.split_once(" = ")?;
+        if key.is_empty() {
+            return None;
+        }
+        if key == "cache_dir" {
+            let path = (!value.is_empty()).then(|| PathBuf::from(value))?;
+            if cache_dir.replace(path).is_some() {
+                return None;
             }
         }
     }
-    home_join(".conda/pkgs")
+    cache_dir
 }
 
-/// Extract the first string in the JSON `"pkgs_dirs": [ ... ]` array, without
-/// pulling in a JSON dependency for this single field. Returns `None` if the
-/// key is missing or the array is empty — the caller then falls back. The
-/// search for the opening quote is bounded by the array's closing `]` so an
-/// empty `[]` can't accidentally match the next key's quote.
-fn parse_conda_pkgs_dir(json: &str) -> Option<String> {
-    let start = json.find("\"pkgs_dirs\"")?;
-    let open = start + json[start..].find('[')?;
-    let close = open + json[open..].find(']')?;
-    let array = &json[open + 1..close]; // contents between [ and ]
-    let q1 = array.find('"')?;
-    let q2 = q1 + 1 + array[q1 + 1..].find('"')?;
-    let path = &array[q1 + 1..q2];
-    if path.is_empty() {
-        None
-    } else {
-        Some(path.to_string())
+fn ccache_dir_paths() -> Option<Vec<PathBuf>> {
+    if utils::which("ccache") {
+        return utils::capture("ccache", &["--show-config"])
+            .and_then(|output| parse_ccache_cache_dir(&output))
+            .map(|path| vec![path]);
     }
+    configured_path("CCACHE_DIR")
+        .map(|path| vec![path])
+        .or_else(|| xdg_cache_join("ccache").map(|path| vec![path]))
 }
 
-/// ccache cache directory. Reads `CCACHE_DIR` env var, falls back to `~/.cache/ccache`.
-fn ccache_dir_path() -> Option<PathBuf> {
-    if let Ok(env) = std::env::var("CCACHE_DIR") {
-        if !env.is_empty() {
-            return Some(PathBuf::from(env));
+fn pip_cache_paths() -> Option<Vec<PathBuf>> {
+    if let Some(path) = configured_path("PIP_CACHE_DIR") {
+        return Some(vec![path]);
+    }
+    if utils::which("pip") {
+        return utils::capture("pip", &["cache", "dir"])
+            .and_then(|output| parse_single_path(&output))
+            .map(|path| vec![path]);
+    }
+    xdg_cache_join("pip").map(|path| vec![path])
+}
+
+const COMPOSER_CACHE_SETTINGS: [&str; 4] = [
+    "cache-dir",
+    "cache-files-dir",
+    "cache-repo-dir",
+    "cache-vcs-dir",
+];
+
+/// Composer's `--absolute` output retains the configured expression followed
+/// by its resolved path for values derived from `cache-dir`.
+fn parse_composer_cache_value(value: &str) -> Option<PathBuf> {
+    let path = if value.starts_with('{') {
+        value.rsplit_once(" (")?.1.strip_suffix(')')?
+    } else {
+        value
+    };
+    (!path.is_empty()).then(|| PathBuf::from(path))
+}
+
+/// Parse all paths affected by `composer clear-cache`. A partial report could
+/// hide a separately configured cache subdirectory, so require every setting.
+fn parse_composer_cache_paths(output: &str) -> Option<Vec<PathBuf>> {
+    let mut paths: [Option<PathBuf>; 4] = [None, None, None, None];
+    for line in output.lines() {
+        let (key, value) = line.strip_prefix('[')?.split_once("] ")?;
+        let Some(index) = COMPOSER_CACHE_SETTINGS
+            .iter()
+            .position(|expected| key == *expected)
+        else {
+            continue;
+        };
+        if paths[index]
+            .replace(parse_composer_cache_value(value)?)
+            .is_some()
+        {
+            return None;
         }
     }
-    home_join(".cache/ccache")
+    paths.into_iter().collect()
 }
 
-/// NuGet's global package cache (`~/.nuget/packages`). `dotnet nuget locals`
-/// honours `NUGET_PACKAGES`, but that is rarely set and the default location
-/// is overwhelmingly the one in use, so we report the default.
-fn nuget_cache_path() -> Option<PathBuf> {
-    home_join(".nuget/packages")
+fn complete_composer_cache_paths(output: Option<&str>) -> Option<Vec<PathBuf>> {
+    output.and_then(parse_composer_cache_paths)
+}
+
+fn composer_has_project_config() -> bool {
+    configured_path("COMPOSER").is_some_and(|path| path.is_file())
+        || Path::new("composer.json").is_file()
+}
+
+fn composer_cache_paths() -> Option<Vec<PathBuf>> {
+    if !utils::which("composer") {
+        return None;
+    }
+    let args = if composer_has_project_config() {
+        vec!["config", "--list", "--absolute", "--no-interaction"]
+    } else {
+        vec![
+            "config",
+            "--global",
+            "--list",
+            "--absolute",
+            "--no-interaction",
+        ]
+    };
+    let output = utils::capture("composer", &args);
+    complete_composer_cache_paths(output.as_deref())
+}
+
+fn nuget_locals() -> Option<NugetLocals> {
+    utils::which("dotnet")
+        .then(|| utils::capture("dotnet", &["nuget", "locals", "all", "--list"]))
+        .flatten()
+        .and_then(|output| parse_nuget_locals(&output))
+}
+
+fn nuget_cache_paths() -> Option<Vec<PathBuf>> {
+    nuget_locals().map(|locals| locals.roots)
+}
+
+fn gem_cache_paths() -> Option<Vec<PathBuf>> {
+    if let Some(paths) = std::env::var("GEM_PATH")
+        .ok()
+        .and_then(|value| parse_path_list(&value))
+    {
+        return Some(paths);
+    }
+    utils::capture("gem", &["env", "path"]).and_then(|output| parse_path_list(&output))
 }
 
 // ─── Scanners (read-only) ────────────────────────────
 
-fn scan_simple(name: &'static str, path: Option<PathBuf>, note: &'static str) -> Option<DevCache> {
-    let p = path?;
-    if !p.exists() {
-        return None;
+/// Validate every root before inspecting it. One unsafe configured root makes
+/// a command's scope unknowable, so reject the complete cache rather than
+/// quietly using only the roots that happened to be safe.
+fn validate_cache_roots(paths: Vec<PathBuf>, home: Option<&Path>) -> Option<Vec<PathBuf>> {
+    let home = home?;
+    let mut roots = Vec::new();
+    for path in paths {
+        match utils::validate_user_cache_root(&path, home) {
+            utils::UserCacheRoot::Safe(path) => {
+                if roots.contains(&path) {
+                    return None;
+                }
+                roots.push(path);
+            }
+            utils::UserCacheRoot::Missing => {}
+            utils::UserCacheRoot::Unsafe(_) => return None,
+        }
     }
-    let size = utils::dir_size(&p);
+    Some(roots)
+}
+
+/// Keep a complete root set for scope validation while measuring each nested
+/// tree only once. For example, Composer's default child caches live under its
+/// configured `cache-dir`.
+fn non_overlapping_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
+    roots
+        .iter()
+        .filter(|root| {
+            !roots
+                .iter()
+                .any(|other| other != *root && root.starts_with(other))
+        })
+        .cloned()
+        .collect()
+}
+
+fn roots_overlap(left: &Path, right: &Path) -> bool {
+    left.starts_with(right) || right.starts_with(left)
+}
+
+fn nuget_roots_are_disjoint(transient_roots: &[PathBuf], global_roots: &[PathBuf]) -> bool {
+    transient_roots.iter().all(|transient| {
+        global_roots
+            .iter()
+            .all(|global| !roots_overlap(transient, global))
+    })
+}
+
+fn scan_paths(
+    name: &'static str,
+    paths: Option<Vec<PathBuf>>,
+    note: &'static str,
+    needs_redownload: bool,
+    warnings: &mut ScopeWarnings,
+) -> Option<DevCache> {
+    let Some(roots) = paths
+        .and_then(|paths| validate_cache_roots(paths, utils::home_dir().as_deref().map(Path::new)))
+    else {
+        warnings.report(name);
+        return None;
+    };
+    let action_roots = non_overlapping_roots(&roots);
+    let size = action_roots.iter().map(|path| utils::dir_size(path)).sum();
     if size == 0 {
         return None;
     }
     Some(DevCache {
         name,
         size,
-        needs_redownload: false,
+        needs_redownload,
         note,
+        roots,
+        action_roots,
     })
+}
+
+fn scan_nuget(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
+    let Some(locals) = nuget_locals() else {
+        warnings.report("nuget");
+        return Vec::new();
+    };
+    let home = utils::home_dir();
+    let Some(roots) = validate_cache_roots(locals.roots, home.as_deref().map(Path::new)) else {
+        warnings.report("nuget");
+        return Vec::new();
+    };
+    let Some(transient_roots) =
+        validate_cache_roots(locals.transient_roots, home.as_deref().map(Path::new))
+    else {
+        warnings.report("nuget");
+        return Vec::new();
+    };
+    let Some(global_roots) =
+        validate_cache_roots(vec![locals.global_packages], home.as_deref().map(Path::new))
+    else {
+        warnings.report("nuget");
+        return Vec::new();
+    };
+
+    if global_roots.len() != 1
+        || !nuget_roots_are_disjoint(&transient_roots, &global_roots)
+        || !transient_roots.iter().all(|root| roots.contains(root))
+        || !global_roots.iter().all(|root| roots.contains(root))
+    {
+        warnings.report("nuget");
+        return Vec::new();
+    }
+
+    let mut caches = Vec::new();
+    let transient_size = transient_roots
+        .iter()
+        .map(|path| utils::dir_size(path))
+        .sum();
+    if transient_size > 0 {
+        caches.push(DevCache {
+            name: "nuget",
+            size: transient_size,
+            needs_redownload: false,
+            note: "transient locals",
+            roots: roots.clone(),
+            action_roots: transient_roots,
+        });
+    }
+    let global_size = global_roots.iter().map(|path| utils::dir_size(path)).sum();
+    if global_size > 0 {
+        caches.push(DevCache {
+            name: "nuget global packages",
+            size: global_size,
+            needs_redownload: true,
+            note: "re-download on next build",
+            roots,
+            action_roots: global_roots,
+        });
+    }
+    caches
+}
+
+fn scan_simple(
+    name: &'static str,
+    path: Option<PathBuf>,
+    note: &'static str,
+    warnings: &mut ScopeWarnings,
+) -> Option<DevCache> {
+    scan_paths(name, path.map(|path| vec![path]), note, false, warnings)
 }
 
 fn scan_redownload(
     name: &'static str,
     path: Option<PathBuf>,
     note: &'static str,
+    warnings: &mut ScopeWarnings,
 ) -> Option<DevCache> {
-    let p = path?;
-    if !p.exists() {
-        return None;
-    }
-    let size = utils::dir_size(&p);
-    if size == 0 {
-        return None;
-    }
-    Some(DevCache {
-        name,
-        size,
-        needs_redownload: true,
-        note,
-    })
+    scan_paths(name, path.map(|path| vec![path]), note, true, warnings)
 }
 
 /// Build the full list of dev-tool caches present on this system.
 /// Tools that aren't installed (or whose cache doesn't exist yet)
 /// are silently omitted.
-pub fn scan_all() -> Vec<DevCache> {
+fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
     let mut out: Vec<DevCache> = Vec::new();
 
     // ── Node ecosystem ──
-    if let Some(c) = scan_simple("npm", home_join(".npm/_cacache"), "safe") {
+    if let Some(c) = scan_simple("npm", home_join(".npm/_cacache"), "safe", warnings) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("yarn (classic)", home_join(".cache/yarn"), "safe") {
+    if let Some(c) = scan_simple("yarn (classic)", home_join(".cache/yarn"), "safe", warnings) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("yarn (berry)", home_join(".yarn/berry/cache"), "safe") {
+    if let Some(c) = scan_simple(
+        "yarn (berry)",
+        home_join(".yarn/berry/cache"),
+        "safe",
+        warnings,
+    ) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("bun", home_join(".bun/install/cache"), "safe") {
+    if let Some(c) = scan_simple("bun", home_join(".bun/install/cache"), "safe", warnings) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("pnpm", pnpm_store_path(), "store prune") {
+    if let Some(c) = scan_paths("pnpm", pnpm_store_paths(), "store prune", false, warnings) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("deno", deno_dir_path(), "safe") {
+    if let Some(c) = scan_paths("deno", deno_dir_paths(), "safe", false, warnings) {
         out.push(c);
     }
 
     // ── Python ecosystem ──
-    if let Some(c) = scan_simple("pip", home_join(".cache/pip"), "safe") {
+    if let Some(c) = scan_paths("pip", pip_cache_paths(), "safe", false, warnings) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("uv", uv_cache_path(), "safe") {
+    if let Some(c) = scan_paths("uv", uv_cache_paths(), "safe", false, warnings) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("pipenv", home_join(".cache/pipenv"), "safe") {
+    if let Some(c) = scan_simple("pipenv", home_join(".cache/pipenv"), "safe", warnings) {
         out.push(c);
     }
     // poetry: ONLY `cache/`, never `virtualenvs/`
@@ -271,21 +601,22 @@ pub fn scan_all() -> Vec<DevCache> {
         "poetry",
         home_join(".cache/pypoetry/cache"),
         "safe (virtualenvs preserved)",
+        warnings,
     ) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("conda", conda_cache_path(), "safe") {
+    if let Some(c) = scan_paths("conda", conda_cache_paths(), "safe", false, warnings) {
         out.push(c);
     }
 
     // ── C/C++ ──
-    if let Some(c) = scan_simple("ccache", ccache_dir_path(), "safe") {
+    if let Some(c) = scan_paths("ccache", ccache_dir_paths(), "safe", false, warnings) {
         out.push(c);
     }
 
     // ── .NET ──
-    if let Some(c) = scan_simple("nuget", nuget_cache_path(), "safe") {
-        out.push(c);
+    if utils::which("dotnet") {
+        out.extend(scan_nuget(warnings));
     }
 
     // ── Rust ──
@@ -293,6 +624,7 @@ pub fn scan_all() -> Vec<DevCache> {
         "cargo registry/src",
         home_join(".cargo/registry/src"),
         "re-extract only",
+        warnings,
     ) {
         out.push(c);
     }
@@ -300,6 +632,7 @@ pub fn scan_all() -> Vec<DevCache> {
         "cargo git/checkouts",
         home_join(".cargo/git/checkouts"),
         "re-extract only",
+        warnings,
     ) {
         out.push(c);
     }
@@ -307,6 +640,7 @@ pub fn scan_all() -> Vec<DevCache> {
         "cargo registry/cache",
         home_join(".cargo/registry/cache"),
         "re-download on next build",
+        warnings,
     ) {
         out.push(c);
     }
@@ -314,15 +648,18 @@ pub fn scan_all() -> Vec<DevCache> {
         "cargo git/db",
         home_join(".cargo/git/db"),
         "re-download on next build",
+        warnings,
     ) {
         out.push(c);
     }
 
     // ── Go ──
-    if let Some(c) = scan_redownload(
+    if let Some(c) = scan_paths(
         "go modules",
-        go_modcache_path(),
+        go_modcache_paths(),
         "re-download on next build",
+        true,
+        warnings,
     ) {
         out.push(c);
     }
@@ -331,35 +668,34 @@ pub fn scan_all() -> Vec<DevCache> {
     if utils::which("gem") {
         // gem cleanup doesn't operate on a fixed directory \u2014 it walks
         // GEM_PATH and removes old versions. We can't pre-measure it
-        // accurately, but we still want to advertise it.
-        out.push(DevCache {
-            name: "ruby gems (old versions)",
-            size: 0,
-            needs_redownload: false,
-            note: "gem cleanup",
-        });
+        // accurately, but we still want to advertise it once every root is
+        // known and safe.
+        if let Some(roots) = gem_cache_paths().and_then(|paths| {
+            validate_cache_roots(paths, utils::home_dir().as_deref().map(Path::new))
+        }) {
+            if !roots.is_empty() {
+                out.push(DevCache {
+                    name: "ruby gems (old versions)",
+                    size: 0,
+                    needs_redownload: false,
+                    note: "gem cleanup",
+                    action_roots: roots.clone(),
+                    roots,
+                });
+            }
+        } else {
+            warnings.report("ruby gems");
+        }
     }
 
     // ── PHP ──
-    if utils::which("composer") {
-        if let Some(p) = home_join(".cache/composer") {
-            if p.exists() {
-                let size = utils::dir_size(&p);
-                if size > 0 {
-                    out.push(DevCache {
-                        name: "composer",
-                        size,
-                        needs_redownload: false,
-                        note: "safe",
-                    });
-                }
-            }
-        }
+    if let Some(c) = scan_paths("composer", composer_cache_paths(), "safe", false, warnings) {
+        out.push(c);
     }
 
     // ── JVM ──
     // Gradle: ONLY `caches/`, never `wrapper/` (distributions).
-    if let Some(c) = scan_simple("gradle", home_join(".gradle/caches"), "safe") {
+    if let Some(c) = scan_simple("gradle", home_join(".gradle/caches"), "safe", warnings) {
         out.push(c);
     }
     // Maven local repo \u2014 will re-download. Often huge.
@@ -367,6 +703,7 @@ pub fn scan_all() -> Vec<DevCache> {
         "maven (.m2)",
         home_join(".m2/repository"),
         "re-download on next build",
+        warnings,
     ) {
         out.push(c);
     }
@@ -452,6 +789,117 @@ fn clean_dir_contents(path: &Path) -> u64 {
     utils::rm_contents(path)
 }
 
+fn same_root_set(left: &[PathBuf], right: &[PathBuf]) -> bool {
+    left.len() == right.len() && left.iter().all(|root| right.contains(root))
+}
+
+fn scope_matches_recorded(scanned: &[PathBuf], action: &[PathBuf], current: &[PathBuf]) -> bool {
+    same_root_set(scanned, current) && action.iter().all(|root| current.contains(root))
+}
+
+fn scope_matches_scan(c: &DevCache, paths: Option<Vec<PathBuf>>) -> bool {
+    let current = paths
+        .and_then(|paths| validate_cache_roots(paths, utils::home_dir().as_deref().map(Path::new)));
+    current.is_some_and(|roots| scope_matches_recorded(&c.roots, &c.action_roots, &roots))
+}
+
+fn run_scoped_command(
+    c: &DevCache,
+    resolve_paths: fn() -> Option<Vec<PathBuf>>,
+    command: &str,
+    args: &[&str],
+    warnings: &mut ScopeWarnings,
+) -> bool {
+    if !scope_matches_scan(c, resolve_paths()) {
+        warnings.report(c.name);
+        return false;
+    }
+    // Keep helper chatter out of JSON output; verbose mode still exposes it.
+    utils::run_quiet(command, args)
+}
+
+/// Validate the complete scope once before a group of commands that together
+/// make up one logical cleanup. Individual commands may remove their own root,
+/// so re-validating between them would turn a successful first clear into an
+/// artificial scope mismatch for the rest of the planned sequence.
+fn run_preflighted_commands(
+    c: &DevCache,
+    resolve_paths: fn() -> Option<Vec<PathBuf>>,
+    command: &str,
+    commands: &[&[&str]],
+    warnings: &mut ScopeWarnings,
+) -> bool {
+    if !scope_matches_scan(c, resolve_paths()) {
+        warnings.report(c.name);
+        return false;
+    }
+    // The commands target independent roots from the preflighted set. Continue
+    // after a helper failure and measure the actual bytes remaining afterward.
+    for args in commands {
+        utils::run_quiet(command, args);
+    }
+    true
+}
+
+fn clean_scoped_dirs(
+    c: &DevCache,
+    resolve_paths: fn() -> Option<Vec<PathBuf>>,
+    warnings: &mut ScopeWarnings,
+) -> u64 {
+    if !scope_matches_scan(c, resolve_paths()) {
+        warnings.report(c.name);
+        return 0;
+    }
+    c.action_roots
+        .iter()
+        .map(|path| clean_dir_contents(path))
+        .sum()
+}
+
+fn clean_recorded_dirs(c: &DevCache, warnings: &mut ScopeWarnings) -> u64 {
+    if !scope_matches_scan(c, Some(c.roots.clone())) {
+        warnings.report(c.name);
+        return 0;
+    }
+    c.action_roots
+        .iter()
+        .map(|path| clean_dir_contents(path))
+        .sum()
+}
+
+fn bytes_remaining(c: &DevCache) -> u64 {
+    c.action_roots
+        .iter()
+        .map(|path| utils::dir_size(path))
+        .sum()
+}
+
+fn bytes_freed_if_command_ran(c: &DevCache, command_ran: bool) -> u64 {
+    if command_ran {
+        c.size.saturating_sub(bytes_remaining(c))
+    } else {
+        0
+    }
+}
+
+fn nuget_clear_plan(
+    clear_transient: bool,
+    clear_global_packages: bool,
+) -> Vec<&'static [&'static str]> {
+    let mut commands = Vec::new();
+    if clear_transient {
+        commands.extend([
+            &["nuget", "locals", "http-cache", "--clear"][..],
+            &["nuget", "locals", "temp", "--clear"][..],
+            &["nuget", "locals", "plugins-cache", "--clear"][..],
+        ]);
+    }
+    if clear_global_packages {
+        commands.push(&["nuget", "locals", "global-packages", "--clear"]);
+    }
+    commands
+}
+
 /// Wipe everything inside the directory **except** entries whose name is
 /// listed in `keep`. Reserved for future cleaners that need to operate on
 /// a parent directory while preserving a protected child (e.g. cleaning
@@ -495,194 +943,126 @@ fn clean_dir_contents_except(path: &Path, keep: &[&str]) -> u64 {
     freed
 }
 
-fn clean_one(c: &DevCache, deep: bool, dry_run: bool) -> u64 {
-    if c.needs_redownload && !deep {
-        return 0; // skipped \u2014 already reported in summary
-    }
-    if dry_run {
+fn clean_one(c: &DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnings) -> u64 {
+    if c.roots.is_empty() || (c.needs_redownload && !deep) || dry_run {
         return 0;
     }
 
     match c.name {
-        // ── Node ──
-        "npm" => home_join(".npm/_cacache")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-        "yarn (classic)" => home_join(".cache/yarn")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-        "yarn (berry)" => home_join(".yarn/berry/cache")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-        "bun" => home_join(".bun/install/cache")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
+        "npm"
+        | "yarn (classic)"
+        | "yarn (berry)"
+        | "bun"
+        | "pipenv"
+        | "poetry"
+        | "cargo registry/src"
+        | "cargo git/checkouts"
+        | "cargo registry/cache"
+        | "cargo git/db"
+        | "gradle"
+        | "maven (.m2)" => clean_recorded_dirs(c, warnings),
 
-        // pnpm: hard-linked store \u2014 NEVER touch directly.
-        //
-        // Every command-driven cleaner below takes its "before" size from
-        // `c.size`, which scan_all already measured. Re-walking here doubled the
-        // cost of the largest trees for a number we were holding.
-        "pnpm" => {
-            let before = c.size;
-            utils::run("pnpm", &["store", "prune"]);
-            let after = pnpm_store_path().map(|p| utils::dir_size(&p)).unwrap_or(0);
-            before.saturating_sub(after)
-        }
+        // pnpm's store is hard-linked; never delete it directly.
+        "pnpm" => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command(c, pnpm_store_paths, "pnpm", &["store", "prune"], warnings),
+        ),
+        "deno" if utils::which("deno") => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command(c, deno_dir_paths, "deno", &["clean"], warnings),
+        ),
+        "deno" => clean_scoped_dirs(c, deno_dir_paths, warnings),
 
-        "deno" => {
-            // Prefer the official command when available; otherwise fall
-            // back to wiping DENO_DIR.
-            if utils::which("deno") {
-                let before = c.size;
-                utils::run("deno", &["clean"]);
-                let after = deno_dir_path().map(|p| utils::dir_size(&p)).unwrap_or(0);
-                before.saturating_sub(after)
-            } else {
-                deno_dir_path()
-                    .as_deref()
-                    .map(clean_dir_contents)
-                    .unwrap_or(0)
-            }
-        }
+        "pip" if utils::which("pip") => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command(c, pip_cache_paths, "pip", &["cache", "purge"], warnings),
+        ),
+        "pip" => clean_scoped_dirs(c, pip_cache_paths, warnings),
+        "uv" if utils::which("uv") => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command(c, uv_cache_paths, "uv", &["cache", "clean"], warnings),
+        ),
+        "uv" => clean_scoped_dirs(c, uv_cache_paths, warnings),
 
-        // ── Python ──
-        "pip" => {
-            if utils::which("pip") {
-                let before = c.size;
-                utils::run("pip", &["cache", "purge"]);
-                let after = home_join(".cache/pip")
-                    .map(|p| utils::dir_size(&p))
-                    .unwrap_or(0);
-                before.saturating_sub(after)
-            } else {
-                home_join(".cache/pip")
-                    .as_deref()
-                    .map(clean_dir_contents)
-                    .unwrap_or(0)
-            }
-        }
-        "uv" => {
-            if utils::which("uv") {
-                let before = c.size;
-                utils::run("uv", &["cache", "clean"]);
-                let after = uv_cache_path().map(|p| utils::dir_size(&p)).unwrap_or(0);
-                before.saturating_sub(after)
-            } else {
-                uv_cache_path()
-                    .as_deref()
-                    .map(clean_dir_contents)
-                    .unwrap_or(0)
-            }
-        }
-        "pipenv" => home_join(".cache/pipenv")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-        "poetry" => {
-            // ONLY the `cache/` subdir. Never `virtualenvs/`.
-            home_join(".cache/pypoetry/cache")
-                .as_deref()
-                .map(clean_dir_contents)
-                .unwrap_or(0)
-        }
-
-        // ── Rust ── (~/.cargo/bin is preserved by construction:
-        //  we operate on subdirectories that don't contain it.)
-        "cargo registry/src" => home_join(".cargo/registry/src")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-        "cargo git/checkouts" => home_join(".cargo/git/checkouts")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-        "cargo registry/cache" => home_join(".cargo/registry/cache")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-        "cargo git/db" => home_join(".cargo/git/db")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-
-        // ── Go ──
-        // Use the official command here because the module cache often
-        // contains read-only files; direct deletion is less reliable.
-        "go modules" if utils::which("go") => {
-            let before = c.size;
-            utils::run("go", &["clean", "-modcache"]);
-            let after = go_modcache_path().map(|p| utils::dir_size(&p)).unwrap_or(0);
-            before.saturating_sub(after)
-        }
+        "go modules" if utils::which("go") => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command(
+                c,
+                go_modcache_paths,
+                "go",
+                &["clean", "-modcache"],
+                warnings,
+            ),
+        ),
         "go modules" => 0,
-
-        // ── Ruby ──
         "ruby gems (old versions)" => {
-            // `gem cleanup` removes old versions only \u2014 it never touches
-            // currently required gems. Safe by design.
-            utils::run("gem", &["cleanup"]);
-            0 // gem cleanup doesn't report freed bytes in a parseable way
+            run_scoped_command(c, gem_cache_paths, "gem", &["cleanup"], warnings);
+            0
         }
-
-        // ── PHP ──
-        // Prefer Composer's own cache command when it exists instead of
-        // blindly deleting the directory.
-        "composer" if utils::which("composer") => {
-            let before = c.size;
-            utils::run("composer", &["clear-cache", "--no-interaction"]);
-            let after = home_join(".cache/composer")
-                .map(|p| utils::dir_size(&p))
-                .unwrap_or(0);
-            before.saturating_sub(after)
-        }
+        "composer" if utils::which("composer") => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command(
+                c,
+                composer_cache_paths,
+                "composer",
+                &["clear-cache", "--no-interaction"],
+                warnings,
+            ),
+        ),
         "composer" => 0,
-
-        "conda" if utils::which("conda") => {
-            let before = c.size;
-            utils::run("conda", &["clean", "--all", "--yes"]);
-            let after = conda_cache_path().map(|p| utils::dir_size(&p)).unwrap_or(0);
-            before.saturating_sub(after)
-        }
+        "conda" if utils::which("conda") => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command(
+                c,
+                conda_cache_paths,
+                "conda",
+                &["clean", "--all", "--yes"],
+                warnings,
+            ),
+        ),
         "conda" => 0,
-
-        // ── C/C++ ──
-        "ccache" if utils::which("ccache") => {
-            let before = c.size;
-            utils::run("ccache", &["-C"]);
-            let after = ccache_dir_path().map(|p| utils::dir_size(&p)).unwrap_or(0);
-            before.saturating_sub(after)
-        }
+        "ccache" if utils::which("ccache") => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command(c, ccache_dir_paths, "ccache", &["-C"], warnings),
+        ),
         "ccache" => 0,
 
-        // ── .NET ──
-        "nuget" if utils::which("dotnet") => {
-            let before = c.size;
-            utils::run("dotnet", &["nuget", "locals", "all", "--clear"]);
-            let after = nuget_cache_path().map(|p| utils::dir_size(&p)).unwrap_or(0);
-            before.saturating_sub(after)
-        }
-        "nuget" => 0,
-
-        // ── JVM ──
-        "gradle" => {
-            // ONLY the `caches/` subtree of `~/.gradle`. NEVER `wrapper/`.
-            home_join(".gradle/caches")
-                .as_deref()
-                .map(clean_dir_contents)
-                .unwrap_or(0)
-        }
-        "maven (.m2)" => home_join(".m2/repository")
-            .as_deref()
-            .map(clean_dir_contents)
-            .unwrap_or(0),
-
+        "nuget" | "nuget global packages" => 0,
         _ => 0,
     }
+}
+
+/// Clear all selected NuGet locals after one scope preflight. The individual
+/// NuGet commands can remove their own directories, so the transient and deep
+/// global entries must share this single action rather than revalidate between
+/// either command or summary row.
+fn clean_nuget_entries(
+    transient: Option<&DevCache>,
+    global_packages: Option<&DevCache>,
+    deep: bool,
+    dry_run: bool,
+    warnings: &mut ScopeWarnings,
+) -> u64 {
+    let clear_transient = transient.is_some();
+    let clear_global_packages = deep && global_packages.is_some();
+    if dry_run || (!clear_transient && !clear_global_packages) {
+        return 0;
+    }
+    let scope = transient
+        .or(global_packages)
+        .expect("NuGet scope is present");
+    let commands = nuget_clear_plan(clear_transient, clear_global_packages);
+    if !run_preflighted_commands(scope, nuget_cache_paths, "dotnet", &commands, warnings) {
+        return 0;
+    }
+    let transient_freed = transient
+        .map(|cache| cache.size.saturating_sub(bytes_remaining(cache)))
+        .unwrap_or(0);
+    let global_freed = global_packages
+        .filter(|_| clear_global_packages)
+        .map(|cache| cache.size.saturating_sub(bytes_remaining(cache)))
+        .unwrap_or(0);
+    transient_freed + global_freed
 }
 
 /// Run the whole dev-cache workflow. Returns total bytes freed.
@@ -690,7 +1070,8 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
     utils::section("Dev Cache");
 
     utils::info("Scanning...");
-    let caches = scan_all();
+    let mut scope_warnings = ScopeWarnings::new(deep);
+    let caches = scan_all_with_warnings(&mut scope_warnings);
     if caches.is_empty() {
         utils::info("No dev-tool caches detected");
         return 0;
@@ -727,9 +1108,22 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
     }
 
     let mut freed = 0u64;
+    let nuget_transient = caches.iter().find(|cache| cache.name == "nuget");
+    let nuget_global = caches
+        .iter()
+        .find(|cache| cache.name == "nuget global packages");
     for c in &caches {
-        freed += clean_one(c, deep, dry_run);
+        if c.name != "nuget" && c.name != "nuget global packages" {
+            freed += clean_one(c, deep, dry_run, &mut scope_warnings);
+        }
     }
+    freed += clean_nuget_entries(
+        nuget_transient,
+        nuget_global,
+        deep,
+        dry_run,
+        &mut scope_warnings,
+    );
     utils::success(&format!("Freed {}", utils::format_size(freed).green()));
     freed
 }
@@ -748,7 +1142,7 @@ mod tests {
     #[test]
     fn test_scan_simple_skips_missing_dir() {
         let p = Some(PathBuf::from("/tmp/oxiclean_definitely_not_exists_xyz"));
-        let c = scan_simple("ghost", p, "safe");
+        let c = scan_simple("ghost", p, "safe", &mut ScopeWarnings::new(false));
         assert!(c.is_none(), "missing directory must be reported as None");
     }
 
@@ -757,7 +1151,12 @@ mod tests {
         let dir = PathBuf::from("/tmp/oxiclean_dev_empty");
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
-        let c = scan_simple("empty", Some(dir.clone()), "safe");
+        let c = scan_simple(
+            "empty",
+            Some(dir.clone()),
+            "safe",
+            &mut ScopeWarnings::new(false),
+        );
         assert!(c.is_none(), "0-byte directory must be reported as None");
         let _ = fs::remove_dir_all(&dir);
     }
@@ -768,7 +1167,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a"), b"hello world").unwrap();
-        let c = scan_simple("real", Some(dir.clone()), "safe").expect("expected Some");
+        let c = scan_simple(
+            "real",
+            Some(dir.clone()),
+            "safe",
+            &mut ScopeWarnings::new(false),
+        )
+        .expect("expected Some");
         assert_eq!(c.name, "real");
         assert_eq!(c.size, 11);
         assert!(!c.needs_redownload);
@@ -781,7 +1186,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join("a"), b"x").unwrap();
-        let c = scan_redownload("redl", Some(dir.clone()), "re-download").expect("Some");
+        let c = scan_redownload(
+            "redl",
+            Some(dir.clone()),
+            "re-download",
+            &mut ScopeWarnings::new(false),
+        )
+        .expect("Some");
         assert!(c.needs_redownload);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -796,17 +1207,65 @@ mod tests {
                 size: 100,
                 needs_redownload: false,
                 note: "",
+                roots: vec![],
+                action_roots: vec![],
             },
             DevCache {
                 name: "redl",
                 size: 1000,
                 needs_redownload: true,
                 note: "",
+                roots: vec![],
+                action_roots: vec![],
             },
         ];
         assert_eq!(cleanable_size(&caches, false), 100);
         assert_eq!(cleanable_size(&caches, true), 1100);
         assert_eq!(total_size(&caches), 1100);
+    }
+
+    #[test]
+    fn test_protected_neighbor_and_deep_dispatch() {
+        let root = std::env::temp_dir().join(format!(
+            "oxiclean_dev_protected_neighbor_{}",
+            std::process::id()
+        ));
+        let cache = root.join(".cargo/registry/cache");
+        let cached_file = cache.join("crate");
+        let installed_binary = root.join(".cargo/bin/cargo-watch");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(installed_binary.parent().unwrap()).unwrap();
+        fs::write(&cached_file, b"cache").unwrap();
+        fs::write(&installed_binary, b"installed binary").unwrap();
+
+        let cache_entry = DevCache {
+            name: "cargo registry/cache",
+            size: 5,
+            needs_redownload: true,
+            note: "test",
+            roots: vec![cache.clone()],
+            action_roots: vec![cache],
+        };
+        let mut warnings = ScopeWarnings::new(false);
+        assert_eq!(clean_one(&cache_entry, false, false, &mut warnings), 0);
+        assert!(
+            cached_file.exists(),
+            "deep-gated cache must survive shallow clean"
+        );
+        assert!(
+            installed_binary.exists(),
+            "protected neighbor must survive shallow clean"
+        );
+
+        let mut warnings = ScopeWarnings::new(true);
+        assert!(clean_one(&cache_entry, true, false, &mut warnings) > 0);
+        assert!(!cached_file.exists(), "deep clean must remove the cache");
+        assert!(
+            installed_binary.exists(),
+            "deep clean must preserve protected neighbor"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 
     // ── Safety guarantees: must never delete what we promised not to ──
@@ -896,53 +1355,233 @@ mod tests {
         }
     }
 
-    /// conda must use the official `conda clean` command (which only removes
-    /// tarballs/index/unused pkgs), and its path must point at the package
-    /// cache, never at `envs/` where real environments live.
+    /// Conda's complete package-directory list is retained; an empty, missing,
+    /// or incorrectly typed JSON field must not be mistaken for a cache root.
     #[test]
-    fn test_conda_path_is_pkgs_not_envs() {
-        if let Some(p) = conda_cache_path() {
-            let s = p.to_string_lossy().to_string();
-            assert!(!s.contains("/envs/"), "conda must never target envs/: {s}");
-        }
-    }
-
-    /// The hand-rolled `pkgs_dirs` parser must read the first array entry, and
-    /// must return `None` (so the caller falls back) for an empty array or a
-    /// missing key — never the quote of the following JSON key.
-    #[test]
-    fn test_parse_conda_pkgs_dir() {
+    fn test_dynamic_root_multi_root_conda_parser() {
         let json = r#"{"pkgs_dirs": ["/home/u/.conda/pkgs", "/opt/conda/pkgs"], "envs_dirs": ["/home/u/.conda/envs"]}"#;
         assert_eq!(
-            parse_conda_pkgs_dir(json).as_deref(),
-            Some("/home/u/.conda/pkgs")
+            parse_conda_pkgs_dirs(json),
+            Some(vec![
+                PathBuf::from("/home/u/.conda/pkgs"),
+                PathBuf::from("/opt/conda/pkgs"),
+            ])
         );
 
-        // Empty array must NOT leak into envs_dirs' value.
         let empty = r#"{"pkgs_dirs": [], "envs_dirs": ["/home/u/.conda/envs"]}"#;
-        assert_eq!(parse_conda_pkgs_dir(empty), None);
-
-        // Missing key.
-        assert_eq!(parse_conda_pkgs_dir(r#"{"envs_dirs": []}"#), None);
+        assert_eq!(parse_conda_pkgs_dirs(empty), None);
+        assert_eq!(parse_conda_pkgs_dirs(r#"{"pkgs_dirs": [42]}"#), None);
+        assert_eq!(parse_conda_pkgs_dirs(r#"{"envs_dirs": []}"#), None);
     }
 
-    /// ccache is a pure compiler cache — fully safe to wipe. Just guard that
-    /// the resolved path is the ccache dir and not something unrelated.
     #[test]
-    fn test_ccache_path_shape() {
-        if let Some(p) = ccache_dir_path() {
-            let s = p.to_string_lossy().to_string();
-            assert!(s.contains("ccache"), "ccache path must mention ccache: {s}");
-        }
+    fn test_dynamic_root_ccache_config_parser_is_complete_and_strict() {
+        let output = "(default) base_dir = \n(/home/u/.config/ccache/ccache.conf) cache_dir = /cache/ccache\n(default) max_size = 5.0 GB";
+        assert_eq!(
+            parse_ccache_cache_dir(output),
+            Some(PathBuf::from("/cache/ccache"))
+        );
+        assert_eq!(parse_ccache_cache_dir("(default) max_size = 5.0 GB"), None);
+        assert_eq!(parse_ccache_cache_dir("cache_dir = /cache/ccache"), None);
+        assert_eq!(
+            parse_ccache_cache_dir(
+                "(default) cache_dir = /cache/one\n(default) cache_dir = /cache/two"
+            ),
+            None
+        );
     }
 
-    /// NuGet's global packages cache is safe to clear (restored on next build).
-    /// Guard the path shape.
     #[test]
-    fn test_nuget_path_shape() {
-        if let Some(p) = nuget_cache_path() {
-            let s = p.to_string_lossy().to_string();
-            assert!(s.ends_with(".nuget/packages"), "unexpected nuget path: {s}");
-        }
+    fn test_dynamic_root_composer_cache_parser_requires_all_configured_paths() {
+        let output = "[cache-dir] /cache/base\n[cache-files-dir] {$cache-dir}/files (/cache/files)\n[cache-repo-dir] /cache/repo\n[cache-vcs-dir] {$cache-dir}/vcs (/cache/vcs)\n[home] /home/u/.config/composer";
+        assert_eq!(
+            parse_composer_cache_paths(output),
+            Some(vec![
+                PathBuf::from("/cache/base"),
+                PathBuf::from("/cache/files"),
+                PathBuf::from("/cache/repo"),
+                PathBuf::from("/cache/vcs"),
+            ])
+        );
+        assert_eq!(
+            non_overlapping_roots(&[
+                PathBuf::from("/cache/base"),
+                PathBuf::from("/cache/base/files"),
+                PathBuf::from("/cache/base/repo"),
+                PathBuf::from("/cache/base/vcs"),
+            ]),
+            vec![PathBuf::from("/cache/base")],
+            "nested Composer paths must not inflate measured bytes"
+        );
+        assert_eq!(
+            parse_composer_cache_paths(
+                "[cache-dir] /cache/base\n[cache-files-dir] /cache/files\n[cache-repo-dir] /cache/repo"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_composer_cache_paths(
+                "[cache-dir] /cache/base\n[cache-dir] /cache/other\n[cache-files-dir] /cache/files\n[cache-repo-dir] /cache/repo\n[cache-vcs-dir] /cache/vcs"
+            ),
+            None
+        );
+        assert_eq!(
+            parse_composer_cache_paths(
+                "[cache-dir] /cache/base\n[cache-files-dir] {$cache-dir}/files\n[cache-repo-dir] /cache/repo\n[cache-vcs-dir] /cache/vcs"
+            ),
+            None
+        );
+        assert_eq!(
+            complete_composer_cache_paths(None),
+            None,
+            "without a Composer config query, there is no safe cleanup scope"
+        );
+    }
+
+    #[test]
+    fn test_dynamic_root_nuget_locals_rejects_malformed_output() {
+        let output = "http-cache: /home/u/.local/share/NuGet/v3-cache\nglobal-packages: /home/u/.nuget/packages\ntemp: /tmp/NuGetScratchroot\nplugins-cache: /home/u/.local/share/NuGet/plugins-cache";
+        assert_eq!(
+            parse_nuget_locals(output),
+            Some(NugetLocals {
+                roots: vec![
+                    PathBuf::from("/home/u/.local/share/NuGet/v3-cache"),
+                    PathBuf::from("/home/u/.nuget/packages"),
+                    PathBuf::from("/tmp/NuGetScratchroot"),
+                    PathBuf::from("/home/u/.local/share/NuGet/plugins-cache"),
+                ],
+                transient_roots: vec![
+                    PathBuf::from("/home/u/.local/share/NuGet/v3-cache"),
+                    PathBuf::from("/tmp/NuGetScratchroot"),
+                    PathBuf::from("/home/u/.local/share/NuGet/plugins-cache"),
+                ],
+                global_packages: PathBuf::from("/home/u/.nuget/packages"),
+            })
+        );
+        assert_eq!(
+            parse_nuget_locals("global-packages /home/u/.nuget/packages"),
+            None
+        );
+        assert_eq!(
+            parse_nuget_locals("global-packages: /a\nglobal-packages: /b"),
+            None
+        );
+        assert_eq!(
+            parse_nuget_locals(
+                "http-cache: /a\nhttp-cache: /b\ntemp: /tmp/t\nplugins-cache: /tmp/p\nglobal-packages: /g"
+            ),
+            None
+        );
+        assert_eq!(parse_nuget_locals("warning: /a\nglobal-packages: /b"), None);
+        assert_eq!(
+            parse_nuget_locals("global-packages: /b\ntemp: /tmp/t"),
+            None
+        );
+    }
+
+    #[test]
+    fn test_nuget_transient_and_global_roots_must_not_overlap() {
+        let global = vec![PathBuf::from("/cache/nuget/packages")];
+        assert!(nuget_roots_are_disjoint(
+            &[PathBuf::from("/cache/nuget/http-cache")],
+            &global
+        ));
+        assert!(!nuget_roots_are_disjoint(
+            &[PathBuf::from("/cache/nuget/packages")],
+            &global
+        ));
+        assert!(!nuget_roots_are_disjoint(
+            &[PathBuf::from("/cache/nuget")],
+            &global
+        ));
+        assert!(!nuget_roots_are_disjoint(
+            &[PathBuf::from("/cache/nuget/packages/http-cache")],
+            &global
+        ));
+    }
+
+    #[test]
+    fn test_dynamic_root_parse_path_lists() {
+        assert_eq!(
+            parse_path_list("/home/u/.gem/ruby:/opt/gems"),
+            Some(vec![
+                PathBuf::from("/home/u/.gem/ruby"),
+                PathBuf::from("/opt/gems"),
+            ])
+        );
+        assert_eq!(parse_path_list("/home/u/.gem/ruby:"), None);
+        assert_eq!(parse_path_list("/home/u/.gem/ruby\n/opt/gems"), None);
+        assert_eq!(parse_single_path("/cache\nwarning"), None);
+    }
+
+    #[test]
+    fn test_dynamic_root_changed_scope_requires_unchanged_canonical_set() {
+        let scanned = vec![PathBuf::from("/cache/a"), PathBuf::from("/cache/b")];
+        assert!(scope_matches_recorded(
+            &scanned,
+            &[PathBuf::from("/cache/a")],
+            &[PathBuf::from("/cache/b"), PathBuf::from("/cache/a")]
+        ));
+        assert!(!scope_matches_recorded(
+            &scanned,
+            &[PathBuf::from("/cache/a")],
+            &[PathBuf::from("/cache/a")]
+        ));
+        assert!(!scope_matches_recorded(
+            &scanned,
+            &[PathBuf::from("/cache/a")],
+            &[PathBuf::from("/cache/a"), PathBuf::from("/cache/changed")]
+        ));
+    }
+
+    #[test]
+    fn test_nuget_clear_plan_is_complete_after_one_preflight() {
+        assert_eq!(
+            nuget_clear_plan(true, false),
+            vec![
+                &["nuget", "locals", "http-cache", "--clear"][..],
+                &["nuget", "locals", "temp", "--clear"][..],
+                &["nuget", "locals", "plugins-cache", "--clear"][..],
+            ]
+        );
+        assert_eq!(
+            nuget_clear_plan(true, true),
+            vec![
+                &["nuget", "locals", "http-cache", "--clear"][..],
+                &["nuget", "locals", "temp", "--clear"][..],
+                &["nuget", "locals", "plugins-cache", "--clear"][..],
+                &["nuget", "locals", "global-packages", "--clear"][..],
+            ],
+            "deep mode must append global packages to the same preflighted plan"
+        );
+        assert_eq!(
+            nuget_clear_plan(false, false),
+            Vec::<&[&str]>::new(),
+            "an absent transient entry must not create a shallow plan"
+        );
+        assert_eq!(
+            nuget_clear_plan(false, true),
+            vec![&["nuget", "locals", "global-packages", "--clear"][..]]
+        );
+    }
+
+    #[test]
+    fn test_dynamic_root_validator_accepts_relocated_cache_and_rejects_broad_scope() {
+        let root = PathBuf::from("/tmp/oxiclean_dev_dynamic_root");
+        let home = root.join("home");
+        let relocated = root.join("relocated-cache");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&relocated).unwrap();
+
+        assert_eq!(
+            validate_cache_roots(vec![relocated.clone()], Some(&home)),
+            Some(vec![relocated])
+        );
+        assert_eq!(
+            validate_cache_roots(vec![PathBuf::from("/tmp")], Some(&home)),
+            None
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }
