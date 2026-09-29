@@ -486,7 +486,7 @@ oxiclean/
 ├── install.sh      # Prebuilt-binary installer (curl | sh)
 ├── tests/
 │   ├── cli_test.rs
-│   └── distro-smoke/ # Digest-pinned Docker guard probes and Void cache scenarios
+│   └── distro-smoke/ # Digest-pinned Docker guard probes and Void/Alpine cache scenarios
 └── src/
     ├── main.rs     # CLI parsing, orchestration, summary
     ├── detect.rs   # Distro detection, privilege/disk detection
@@ -513,9 +513,12 @@ binaries. After building both targets, run
 `sh tests/distro-smoke/run.sh --probe target/x86_64-unknown-linux-gnu/release/oxiclean target/x86_64-unknown-linux-musl/release/oxiclean`.
 For Void cache regression coverage, replace `--probe` with `void`: two fresh
 containers install curl through xbps, then verify normal cleanup retains its
-archive and deep cleanup removes it after uninstall. Only the binary is mounted
-read-only into each container. Run `sh tests/distro-smoke/static_check.sh` to
-check the harness's host-safety constraints.
+archive and deep cleanup removes it after uninstall. Use `alpine` to verify
+that a fetched archive matching installed BusyBox survives normal cleanup and
+that deep cleanup removes every regular APK cache file in a separate container.
+Only the binary is mounted read-only into each container. Run
+`sh tests/distro-smoke/static_check.sh` to check the harness's host-safety
+constraints.
 
 The interesting tests aren't the trivial "does this format correctly" checks —
 they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,

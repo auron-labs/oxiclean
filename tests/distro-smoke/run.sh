@@ -11,10 +11,10 @@ fail() {
     exit 1
 }
 
-[ "$#" -eq 3 ] || fail 'usage: run.sh {--probe|void} <gnu-binary> <musl-binary>'
+[ "$#" -eq 3 ] || fail 'usage: run.sh {--probe|void|alpine} <gnu-binary> <musl-binary>'
 case "$1" in
---probe | void) mode=$1 ;;
-*) fail 'usage: run.sh {--probe|void} <gnu-binary> <musl-binary>' ;;
+--probe | void | alpine) mode=$1 ;;
+*) fail 'usage: run.sh {--probe|void|alpine} <gnu-binary> <musl-binary>' ;;
 esac
 command -v docker >/dev/null 2>&1 || fail 'Docker is required'
 docker info >/dev/null 2>&1 || fail 'Docker daemon is required'
@@ -51,7 +51,10 @@ if [ "$mode" = --probe ]; then
     probe void "$VOID_IMAGE" "$gnu"
     probe alpine "$ALPINE_IMAGE" "$musl"
     probe opensuse "$OPENSUSE_IMAGE" "$gnu"
-else
+elif [ "$mode" = void ]; then
     probe void "$VOID_IMAGE" "$gnu" normal
     probe void "$VOID_IMAGE" "$gnu" deep
+else
+    probe alpine "$ALPINE_IMAGE" "$musl" normal
+    probe alpine "$ALPINE_IMAGE" "$musl" deep
 fi
