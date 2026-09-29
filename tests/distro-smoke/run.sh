@@ -11,7 +11,11 @@ fail() {
     exit 1
 }
 
-[ "$#" -eq 3 ] && [ "$1" = --probe ] || fail 'usage: run.sh --probe <gnu-binary> <musl-binary> (scenarios not yet implemented)'
+[ "$#" -eq 3 ] || fail 'usage: run.sh {--probe|void} <gnu-binary> <musl-binary>'
+case "$1" in
+--probe | void) mode=$1 ;;
+*) fail 'usage: run.sh {--probe|void} <gnu-binary> <musl-binary>' ;;
+esac
 command -v docker >/dev/null 2>&1 || fail 'Docker is required'
 docker info >/dev/null 2>&1 || fail 'Docker daemon is required'
 command -v file >/dev/null 2>&1 || fail 'file is required for binary validation'
@@ -38,10 +42,16 @@ probe() {
     distro=$1
     image=$2
     binary=$3
+    case_name=${4:-probe}
     # Only the binary crosses the container boundary; the script is stdin.
-    docker run --rm -i --mount "type=bind,src=$binary,dst=/opt/oxiclean,readonly" --entrypoint /bin/sh "$image" -s -- "$distro" 'OXICLEAN_DISTRO_SMOKE_018' <tests/distro-smoke/scenario.sh
+    docker run --rm -i --mount "type=bind,src=$binary,dst=/opt/oxiclean,readonly" --entrypoint /bin/sh "$image" -s -- "$distro" 'OXICLEAN_DISTRO_SMOKE_018' "$case_name" <tests/distro-smoke/scenario.sh
 }
 
-probe void "$VOID_IMAGE" "$gnu"
-probe alpine "$ALPINE_IMAGE" "$musl"
-probe opensuse "$OPENSUSE_IMAGE" "$gnu"
+if [ "$mode" = --probe ]; then
+    probe void "$VOID_IMAGE" "$gnu"
+    probe alpine "$ALPINE_IMAGE" "$musl"
+    probe opensuse "$OPENSUSE_IMAGE" "$gnu"
+else
+    probe void "$VOID_IMAGE" "$gnu" normal
+    probe void "$VOID_IMAGE" "$gnu" deep
+fi
