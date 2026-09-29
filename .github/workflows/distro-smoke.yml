@@ -1,0 +1,42 @@
+name: Distro smoke
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 3 * * 2'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: distro-smoke-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  smoke:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+        with:
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
+      - name: Install musl tools
+        run: sudo apt-get install -y musl-tools
+      - name: Build GNU
+        run: cargo build --locked --release --target x86_64-unknown-linux-gnu
+      - name: Build musl
+        run: cargo build --locked --release --target x86_64-unknown-linux-musl
+      - name: Check host-safety guards
+        run: sh tests/distro-smoke/static_check.sh
+      - name: Run guarded scenarios
+        shell: bash
+        run: sh tests/distro-smoke/run.sh target/x86_64-unknown-linux-gnu/release/oxiclean target/x86_64-unknown-linux-musl/release/oxiclean 2>&1 | tee distro-smoke.log
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: failure()
+        with:
+          name: distro-smoke-log
+          path: distro-smoke.log
+          if-no-files-found: ignore

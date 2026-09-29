@@ -524,6 +524,8 @@ reports freed bytes.
 Only the binary is mounted read-only into each container. Run
 `sh tests/distro-smoke/static_check.sh` to check the harness's host-safety
 constraints.
+The manual/weekly `distro-smoke` workflow builds both x86_64 targets and runs
+these five fresh-container cases; failed runs upload only the scenario log.
 
 The interesting tests aren't the trivial "does this format correctly" checks —
 they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
