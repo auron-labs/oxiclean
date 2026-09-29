@@ -485,7 +485,8 @@ oxiclean/
 ├── PKGBUILD
 ├── install.sh      # Prebuilt-binary installer (curl | sh)
 ├── tests/
-│   └── cli_test.rs
+│   ├── cli_test.rs
+│   └── distro-smoke/ # Digest-pinned Docker guard probes (no cleanup scenarios yet)
 └── src/
     ├── main.rs     # CLI parsing, orchestration, summary
     ├── detect.rs   # Distro detection, privilege/disk detection
@@ -506,6 +507,13 @@ cargo test -- --nocapture  # with output
 cargo clippy -- -D warnings
 cargo fmt -- --check
 ```
+
+The opt-in distro guard probes require Docker and x86_64 GNU/musl release
+binaries. After building both targets, run
+`sh tests/distro-smoke/run.sh --probe target/x86_64-unknown-linux-gnu/release/oxiclean target/x86_64-unknown-linux-musl/release/oxiclean`.
+Only the binary is mounted read-only into each fresh container; no package
+cleanup scenario is enabled yet. Run `sh tests/distro-smoke/static_check.sh`
+to check the harness's host-safety constraints.
 
 The interesting tests aren't the trivial "does this format correctly" checks —
 they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
