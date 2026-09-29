@@ -52,7 +52,7 @@ grep -Fxq '    timeout-minutes: 30' "$workflow" || fail '30-minute timeout missi
 expected_steps=$(
     cat <<'EOF'
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
-      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master v1
       - name: Install musl tools
         run: sudo apt-get install -y musl-tools
       - name: Build GNU
@@ -68,6 +68,18 @@ EOF
 )
 steps=$(grep -E '^      - (uses:|name:)|^        run:' "$workflow")
 [ "$steps" = "$expected_steps" ] || fail 'unexpected step or shell command (including target paths)'
+toolchain_step=$(sed -n '/^      - uses: dtolnay\/rust-toolchain@/,/^      - name: Install musl tools$/p' "$workflow")
+expected_toolchain_step=$(
+    cat <<'EOF'
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master v1
+        with:
+          toolchain: stable
+          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl
+      - name: Install musl tools
+EOF
+)
+[ "$toolchain_step" = "$expected_toolchain_step" ] || fail 'master-pinned action requires stable toolchain and both targets'
+[ "$(grep -c '^[[:space:]]*toolchain:' "$workflow")" -eq 1 ] || fail 'unexpected toolchain input'
 # An explicit bash shell makes GitHub Actions run this pipeline with -e -o
 # pipefail; otherwise tee can hide a failing guarded launcher from failure().
 scenario_step=$(sed -n '/^      - name: Run guarded scenarios$/,/^      - uses: actions\/upload-artifact@/p' "$workflow")
@@ -81,7 +93,6 @@ EOF
 )
 [ "$scenario_step" = "$expected_scenario_step" ] || fail 'launcher pipeline must run under bash with pipefail'
 [ "$(grep -c '^[[:space:]]*shell:' "$workflow")" -eq 1 ] || fail 'unexpected shell override'
-grep -Fxq '          targets: x86_64-unknown-linux-gnu,x86_64-unknown-linux-musl' "$workflow" || fail 'toolchain targets missing'
 grep -Fxq '          persist-credentials: false' "$workflow" || fail 'checkout credentials must not persist'
 upload=$(sed -n '/^      - uses: actions\/upload-artifact@/,$p' "$workflow")
 expected_upload=$(
