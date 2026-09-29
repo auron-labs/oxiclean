@@ -496,8 +496,7 @@ pub fn rm_contents(path: &Path) -> u64 {
 /// removal must use the same root; this is not a substitute for validating an
 /// environment-derived cache root. Bytes are scan-time logical lengths, not a
 /// claim of exact space reclaimed under concurrent modification.
-// The dev/trash callers adopt this primitive in subsequent tickets.
-#[allow(dead_code)]
+// Used by measured dev-cache and trash cleanup after root validation.
 pub struct MeasuredContents {
     root: PathBuf,
     root_identity: EntryIdentity,
@@ -505,7 +504,6 @@ pub struct MeasuredContents {
     bytes: u64,
 }
 
-#[allow(dead_code)]
 struct MeasuredEntry {
     path: PathBuf,
     bytes: u64,
@@ -513,7 +511,6 @@ struct MeasuredEntry {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 enum EntryKind {
     Directory,
     Symlink,
@@ -522,14 +519,12 @@ enum EntryKind {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 struct EntryIdentity {
     kind: EntryKind,
     device: u64,
     inode: u64,
 }
 
-#[allow(dead_code)]
 impl EntryIdentity {
     fn from_metadata(metadata: &fs::Metadata) -> Self {
         let kind = if metadata.file_type().is_symlink() {
@@ -552,7 +547,6 @@ impl EntryIdentity {
 /// A pure accounting rule: never credit an entry absent at removal time or one
 /// whose identity cannot be established. A failed directory removal can credit
 /// only the observed difference from its scan-time snapshot.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum RemovalObservation {
     Removed,
@@ -562,7 +556,6 @@ enum RemovalObservation {
     Unknown,
 }
 
-#[allow(dead_code)]
 fn credited_bytes(recorded: u64, observation: RemovalObservation) -> u64 {
     match observation {
         RemovalObservation::Removed => recorded,
@@ -576,7 +569,6 @@ fn credited_bytes(recorded: u64, observation: RemovalObservation) -> u64 {
 /// Strictly measure a directory's contents, including the lengths of symlinks
 /// themselves but never descending into their targets. Unlike `dir_size`, an
 /// unreadable entry makes the snapshot unknown rather than silently incomplete.
-#[allow(dead_code)]
 fn measured_tree_bytes(path: &Path) -> io::Result<u64> {
     let mut total = 0u64;
     let mut stack = vec![path.to_path_buf()];
@@ -596,7 +588,6 @@ fn measured_tree_bytes(path: &Path) -> io::Result<u64> {
     Ok(total)
 }
 
-#[allow(dead_code)]
 impl MeasuredContents {
     /// Take a complete scan or fail without a usable manifest. The root must
     /// be a real directory; callers retain responsibility for root validation.
@@ -691,7 +682,6 @@ impl MeasuredContents {
     }
 }
 
-#[allow(dead_code)]
 fn identity_matches(path: &Path, expected: EntryIdentity) -> bool {
     fs::symlink_metadata(path)
         .is_ok_and(|metadata| EntryIdentity::from_metadata(&metadata) == expected)
