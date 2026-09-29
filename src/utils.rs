@@ -492,6 +492,205 @@ pub fn rm_contents(path: &Path) -> u64 {
     freed
 }
 
+/// A snapshot of the immediate children of a validated directory. Scan and
+/// removal must use the same root; this is not a substitute for validating an
+/// environment-derived cache root. Bytes are scan-time logical lengths, not a
+/// claim of exact space reclaimed under concurrent modification.
+// The dev/trash callers adopt this primitive in subsequent tickets.
+#[allow(dead_code)]
+pub struct MeasuredContents {
+    root: PathBuf,
+    root_identity: EntryIdentity,
+    entries: Vec<MeasuredEntry>,
+    bytes: u64,
+}
+
+#[allow(dead_code)]
+struct MeasuredEntry {
+    path: PathBuf,
+    bytes: u64,
+    identity: EntryIdentity,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+enum EntryKind {
+    Directory,
+    Symlink,
+    File,
+    Other,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[allow(dead_code)]
+struct EntryIdentity {
+    kind: EntryKind,
+    device: u64,
+    inode: u64,
+}
+
+#[allow(dead_code)]
+impl EntryIdentity {
+    fn from_metadata(metadata: &fs::Metadata) -> Self {
+        let kind = if metadata.file_type().is_symlink() {
+            EntryKind::Symlink
+        } else if metadata.is_dir() {
+            EntryKind::Directory
+        } else if metadata.is_file() {
+            EntryKind::File
+        } else {
+            EntryKind::Other
+        };
+        Self {
+            kind,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+}
+
+/// A pure accounting rule: never credit an entry absent at removal time or one
+/// whose identity cannot be established. A failed directory removal can credit
+/// only the observed difference from its scan-time snapshot.
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemovalObservation {
+    Removed,
+    Partial { remaining_bytes: u64 },
+    Missing,
+    Changed,
+    Unknown,
+}
+
+#[allow(dead_code)]
+fn credited_bytes(recorded: u64, observation: RemovalObservation) -> u64 {
+    match observation {
+        RemovalObservation::Removed => recorded,
+        RemovalObservation::Partial { remaining_bytes } => recorded.saturating_sub(remaining_bytes),
+        RemovalObservation::Missing | RemovalObservation::Changed | RemovalObservation::Unknown => {
+            0
+        }
+    }
+}
+
+/// Strictly measure a directory's contents, including the lengths of symlinks
+/// themselves but never descending into their targets. Unlike `dir_size`, an
+/// unreadable entry makes the snapshot unknown rather than silently incomplete.
+#[allow(dead_code)]
+fn measured_tree_bytes(path: &Path) -> io::Result<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let metadata = fs::symlink_metadata(entry.path())?;
+            if metadata.is_dir() && !metadata.file_type().is_symlink() {
+                stack.push(entry.path());
+            } else {
+                total = total.checked_add(metadata.len()).ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::InvalidData, "measured size overflow")
+                })?;
+            }
+        }
+    }
+    Ok(total)
+}
+
+#[allow(dead_code)]
+impl MeasuredContents {
+    /// Take a complete scan or fail without a usable manifest. The root must
+    /// be a real directory; callers retain responsibility for root validation.
+    pub fn scan(root: &Path) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(root)?;
+        if !metadata.is_dir() || metadata.file_type().is_symlink() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "measured root must be a real directory",
+            ));
+        }
+        let root_identity = EntryIdentity::from_metadata(&metadata);
+        let mut entries = Vec::new();
+        let mut bytes = 0u64;
+        for entry in fs::read_dir(root)? {
+            let entry = entry?;
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            let identity = EntryIdentity::from_metadata(&metadata);
+            let size = if identity.kind == EntryKind::Directory {
+                measured_tree_bytes(&path)?
+            } else {
+                metadata.len()
+            };
+            bytes = bytes.checked_add(size).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "measured size overflow")
+            })?;
+            entries.push(MeasuredEntry {
+                path,
+                bytes: size,
+                identity,
+            });
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            root_identity,
+            entries,
+            bytes,
+        })
+    }
+
+    /// Scan-time bytes, including link lengths (but not linked targets).
+    pub fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Remove matching entries only. Successful removals use recorded bytes
+    /// without a second recursive walk; failed directory removals are rescanned
+    /// only when the same directory remains and can be observed completely.
+    pub fn remove(self) -> u64 {
+        let mut freed = 0u64;
+        for entry in self.entries {
+            if !identity_matches(&self.root, self.root_identity) {
+                break;
+            }
+            let observation = match fs::symlink_metadata(&entry.path) {
+                Ok(metadata) if EntryIdentity::from_metadata(&metadata) == entry.identity => {
+                    let result = if entry.identity.kind == EntryKind::Directory {
+                        fs::remove_dir_all(&entry.path)
+                    } else {
+                        fs::remove_file(&entry.path)
+                    };
+                    if result.is_ok() {
+                        RemovalObservation::Removed
+                    } else if entry.identity.kind == EntryKind::Directory
+                        && identity_matches(&self.root, self.root_identity)
+                        && identity_matches(&entry.path, entry.identity)
+                    {
+                        match measured_tree_bytes(&entry.path) {
+                            Ok(remaining_bytes) => RemovalObservation::Partial { remaining_bytes },
+                            Err(_) => RemovalObservation::Unknown,
+                        }
+                    } else {
+                        RemovalObservation::Unknown
+                    }
+                }
+                Ok(_) => RemovalObservation::Changed,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    RemovalObservation::Missing
+                }
+                Err(_) => RemovalObservation::Unknown,
+            };
+            freed = freed.saturating_add(credited_bytes(entry.bytes, observation));
+        }
+        freed
+    }
+}
+
+#[allow(dead_code)]
+fn identity_matches(path: &Path, expected: EntryIdentity) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|metadata| EntryIdentity::from_metadata(&metadata) == expected)
+}
+
 /// Format bytes to human-readable string
 pub fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
@@ -1353,6 +1552,108 @@ mod tests {
         fs::create_dir_all(&test_dir).unwrap();
         assert_eq!(rm_contents(&test_dir), 0);
         let _ = fs::remove_dir_all(&test_dir);
+    }
+
+    #[test]
+    fn test_measured_removal_accounting() {
+        let cases = [
+            (RemovalObservation::Removed, 100),
+            (
+                RemovalObservation::Partial {
+                    remaining_bytes: 40,
+                },
+                60,
+            ),
+            (
+                RemovalObservation::Partial {
+                    remaining_bytes: 100,
+                },
+                0,
+            ),
+            (
+                RemovalObservation::Partial {
+                    remaining_bytes: 150,
+                },
+                0,
+            ),
+            (RemovalObservation::Missing, 0),
+            (RemovalObservation::Changed, 0),
+            (RemovalObservation::Unknown, 0),
+        ];
+        for (observation, expected) in cases {
+            assert_eq!(
+                credited_bytes(100, observation),
+                expected,
+                "{observation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_measured_contents_removes_matching_entries_without_following_links() {
+        use std::os::unix::fs::symlink;
+        let (base, _, root) = cache_root_fixture();
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("untouched"), vec![0; 100_000]).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/data"), vec![0; 70]).unwrap();
+        symlink(&outside, root.join("nested/link")).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        let expected = 70
+            + fs::symlink_metadata(root.join("nested/link"))
+                .unwrap()
+                .len()
+            + fs::symlink_metadata(root.join("link")).unwrap().len();
+
+        let manifest = MeasuredContents::scan(&root).unwrap();
+        assert_eq!(manifest.bytes(), expected);
+        assert_eq!(manifest.remove(), expected);
+        assert!(root.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert!(outside.join("untouched").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_measured_contents_skips_missing_and_replaced_entries() {
+        let (base, _, root) = cache_root_fixture();
+        let missing = root.join("missing");
+        let replaced = root.join("replaced");
+        let matching = root.join("matching");
+        fs::write(&missing, vec![0; 30]).unwrap();
+        fs::write(&replaced, vec![0; 40]).unwrap();
+        fs::write(&matching, vec![0; 50]).unwrap();
+        let manifest = MeasuredContents::scan(&root).unwrap();
+        fs::remove_file(&missing).unwrap();
+        fs::rename(&replaced, root.join("old")).unwrap();
+        fs::create_dir(&replaced).unwrap();
+        fs::write(replaced.join("keep"), vec![0; 100]).unwrap();
+
+        assert_eq!(manifest.remove(), 50);
+        assert!(replaced.join("keep").exists());
+        assert!(root.join("old").exists());
+        assert!(!matching.exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_measured_contents_refuses_changed_root_and_symlink_root() {
+        use std::os::unix::fs::symlink;
+        let (base, _, root) = cache_root_fixture();
+        fs::write(root.join("entry"), vec![0; 10]).unwrap();
+        let manifest = MeasuredContents::scan(&root).unwrap();
+        fs::rename(&root, base.join("original")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("entry"), vec![0; 20]).unwrap();
+        assert_eq!(manifest.remove(), 0);
+        assert!(root.join("entry").exists());
+        assert!(base.join("original/entry").exists());
+
+        let link = base.join("linked-root");
+        symlink(&root, &link).unwrap();
+        assert!(MeasuredContents::scan(&link).is_err());
+        fs::remove_dir_all(base).unwrap();
     }
 
     // ── Privilege escalation ──
