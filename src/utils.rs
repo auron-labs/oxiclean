@@ -643,6 +643,12 @@ impl MeasuredContents {
         self.bytes
     }
 
+    /// The exact root supplied at scan time, for matching against the caller's
+    /// validated action root before consuming this manifest.
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
     /// Remove matching entries only. Successful removals use recorded bytes
     /// without a second recursive walk; failed directory removals are rescanned
     /// only when the same directory remains and can be observed completely.
@@ -1646,6 +1652,8 @@ mod tests {
         fs::rename(&root, base.join("original")).unwrap();
         fs::create_dir(&root).unwrap();
         fs::write(root.join("entry"), vec![0; 20]).unwrap();
+        assert_eq!(manifest.root(), root.as_path(), "scan root stays recorded");
+        assert_ne!(manifest.root(), base.join("original").as_path());
         assert_eq!(manifest.remove(), 0);
         assert!(root.join("entry").exists());
         assert!(base.join("original/entry").exists());
