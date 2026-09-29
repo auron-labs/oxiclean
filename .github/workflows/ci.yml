@@ -10,6 +10,14 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  msrv:
+    name: Minimum supported Rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.85
+      - run: cargo check --locked
+
   test:
     name: Test
     runs-on: ubuntu-latest
@@ -27,7 +35,8 @@ jobs:
             ~/.cargo/git/db/
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - run: cargo build --verbose
-      - run: cargo test --verbose
-      - run: cargo clippy -- -D warnings
+      - run: sh tests/ci_msrv_test.sh
+      - run: cargo build --locked --verbose
+      - run: cargo test --locked --verbose
+      - run: cargo clippy --locked -- -D warnings
       - run: cargo fmt -- --check

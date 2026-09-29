@@ -2,6 +2,7 @@
 name = "oxiclean"
 version = "1.8.0"
 edition = "2021"
+rust-version = "1.85"
 description = "Fast cross-distribution Linux system cleaner"
 authors = ["croaky-fx <217624563+croaky-fx@users.noreply.github.com>"]
 license = "MIT"
@@ -10,13 +11,13 @@ license = "MIT"
 clap = { version = "4", features = ["derive"] }
 clap_complete = "=4.5.20"
 colored = "2"
-ureq = { version = "3", features = ["json"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+ureq = { version = "3", features = ["json"] }
 
 [profile.release]
 opt-level = "z"
-lto = true
 strip = true
-codegen-units = 1
+lto = true
 panic = "abort"
+codegen-units = 1

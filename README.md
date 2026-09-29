@@ -4,7 +4,7 @@
 
 **Fast Cross-Distribution Linux System Cleaner — Written in Rust**
 
-[![Rust](https://img.shields.io/badge/Rust-1.70%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Linux](https://img.shields.io/badge/Platform-Linux-yellow?logo=linux&logoColor=white)](https://kernel.org)
 [![AUR](https://img.shields.io/aur/version/oxiclean?logo=archlinux&label=AUR&color=1793D1)](https://aur.archlinux.org/packages/oxiclean)
@@ -175,7 +175,7 @@ sudo install -Dm755 oxiclean-x86_64-linux-gnu /usr/local/bin/oxiclean
 ```
 
 Requires: Linux. Sudo or doas is needed only for some system operations;
-project cleanup never escalates. Building from source needs Rust 1.70+.
+project cleanup never escalates. Building from source needs Rust 1.85+.
 
 ---
 
