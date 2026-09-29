@@ -753,30 +753,30 @@ pub fn print_summary(caches: &[DevCache], deep: bool) {
         } else {
             utils::format_size(c.size)
         };
-        println!(
-            "      \u{2022} {:width$}  {:>10}   {} {}",
+        utils::detail(&format!(
+            "\u{2022} {:width$}  {:>10}   {} {}",
             c.name,
             size_str,
             marker,
             c.note.dimmed(),
             width = name_width
-        );
+        ));
     }
 
     let total = total_size(caches);
     let to_clean = cleanable_size(caches, deep);
-    println!(
-        "      {} Total: {}   |   Will clean now: {}",
+    utils::detail(&format!(
+        "{} Total: {}   |   Will clean now: {}",
         "\u{2500}".dimmed(),
         utils::format_size(total).cyan().bold(),
         utils::format_size(to_clean).green().bold()
-    );
+    ));
     if !deep && total > to_clean {
-        println!(
-            "      {} {}",
+        utils::detail(&format!(
+            "{} {}",
             "\u{2139}".blue(),
             "Pass --deep to also clean caches that trigger re-downloads".dimmed()
-        );
+        ));
     }
 }
 

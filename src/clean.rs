@@ -9,7 +9,7 @@ use crate::utils;
 // Default is `utils::*_quiet`: cache-clearing commands emit several lines each
 // and on a full `--all` run there was more foreign output than ours, which
 // buried the section results. Those are captured (and their stderr replayed if
-// they fail). `--verbose` turns capturing off globally.
+// they fail). `--verbose` turns capturing off in human mode; JSON always captures.
 //
 // Three kinds of command stay on the plain `utils::run`/`utils::sudo`, because
 // hiding them would cost the user something real rather than just noise:
@@ -870,7 +870,7 @@ pub fn orphans(distro: &Distro, dry_run: bool, yes: bool) -> u64 {
             let pkgs: Vec<&str> = out.lines().collect();
             utils::info(&format!("Found {} orphan(s):", pkgs.len()));
             for p in &pkgs {
-                println!("      {} {}", "\u{2022}".dimmed(), p);
+                utils::detail(&format!("{} {}", "\u{2022}".dimmed(), p));
             }
             if dry_run {
                 utils::info("[DRY RUN] Would remove above packages");

@@ -80,12 +80,26 @@ pub fn trusted_path() -> String {
     TRUSTED_BIN_DIRS.join(":")
 }
 
-/// Run command with visible output (inherits stdio)
+/// Run command with visible output in human mode; JSON captures child stdio.
 pub fn run(cmd: &str, args: &[&str]) -> bool {
-    harden_env(Command::new(cmd).args(args))
-        .status()
-        .map(|s| s.success())
-        .unwrap_or(false)
+    let mut command = Command::new(cmd);
+    command.args(args);
+    if is_json() {
+        return run_captured(&mut command);
+    }
+    harden_env(&mut command).status().is_ok_and(|s| s.success())
+}
+
+fn run_captured(command: &mut Command) -> bool {
+    match harden_env(command).output() {
+        Ok(out) => {
+            if !out.status.success() {
+                replay_stderr(&out.stderr);
+            }
+            out.status.success()
+        }
+        Err(_) => false,
+    }
 }
 
 /// Run a command without letting its own chatter into our report.
@@ -100,7 +114,7 @@ pub fn run(cmd: &str, args: &[&str]) -> bool {
 /// replayed under the caller's `✘` line, which is strictly better than before —
 /// the error used to scroll past inside 30 lines of unrelated success chatter.
 ///
-/// `--verbose` opts back into the raw firehose by delegating to [`run`].
+/// `--verbose` opts back into the raw firehose except in JSON mode.
 ///
 /// `output()` gives the child a null stdin, which is the behaviour we want: a
 /// helper that unexpectedly wants input fails fast with a captured message we
@@ -110,41 +124,25 @@ pub fn run(cmd: &str, args: &[&str]) -> bool {
 /// Privileged calls work because `main()` caches credentials up front via
 /// `acquire_sudo`, which does inherit the terminal.
 pub fn run_quiet(cmd: &str, args: &[&str]) -> bool {
-    if is_verbose() {
+    if is_verbose() && !is_json() {
         return run(cmd, args);
     }
-    match harden_env(Command::new(cmd).args(args)).output() {
-        Ok(out) => {
-            if !out.status.success() {
-                replay_stderr(&out.stderr);
-            }
-            out.status.success()
-        }
-        Err(_) => false,
-    }
+    run_captured(Command::new(cmd).args(args))
 }
 
 /// [`run_quiet`] with a validated cache root supplied to the child. This keeps
 /// a helper from resolving an untrusted inherited `XDG_CACHE_HOME`; verbose
-/// mode still inherits stdio, but receives the same explicit environment.
+/// mode still inherits stdio in human mode, but receives the same explicit environment.
 pub fn run_quiet_with_xdg_cache_home(cmd: &str, args: &[&str], cache_home: &Path) -> bool {
     let mut command = Command::new(cmd);
     command.args(args).env("XDG_CACHE_HOME", cache_home);
-    if is_verbose() {
+    if is_verbose() && !is_json() {
         return harden_env(&mut command)
             .status()
             .map(|s| s.success())
             .unwrap_or(false);
     }
-    match harden_env(&mut command).output() {
-        Ok(out) => {
-            if !out.status.success() {
-                replay_stderr(&out.stderr);
-            }
-            out.status.success()
-        }
-        Err(_) => false,
-    }
+    run_captured(&mut command)
 }
 
 /// Print a failed command's captured stderr, indented and dimmed to read as
@@ -212,7 +210,7 @@ static QUIET: OnceLock<bool> = OnceLock::new();
 /// non-interactive run.
 static JSON: OnceLock<bool> = OnceLock::new();
 
-/// Verbose flag set by `--verbose` / `-v`. When true, [`run_quiet`] stops
+/// Verbose flag set by `--verbose` / `-v`. In human mode, [`run_quiet`] stops
 /// capturing and inherits stdio again, so every helper's raw output is visible.
 /// This is the escape hatch for debugging a misbehaving package manager: the
 /// clean report is the default, the firehose is one flag away.
@@ -255,8 +253,8 @@ fn silent() -> bool {
 }
 
 /// Enable verbose mode. Called once from `main()` when `--verbose` is passed.
-/// JSON mode wins: a machine consumer must never get helper output on stdout,
-/// so `main()` never enables verbose alongside `--json`.
+/// JSON mode wins: a machine consumer must never get helper output on stdout.
+/// `main()` also avoids enabling verbose alongside `--json`.
 pub fn set_verbose(v: bool) {
     let _ = VERBOSE.set(v);
 }
@@ -833,6 +831,14 @@ pub fn skip(msg: &str) {
     println!("    {} {}", "⊘".dimmed(), msg.dimmed());
 }
 
+/// Indented detail row, distinct from action results. Hidden in quiet and JSON modes.
+pub fn detail(msg: &str) {
+    if is_quiet() || silent() {
+        return;
+    }
+    println!("      {msg}");
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -882,6 +888,54 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_json_run_captures_child_stdout() {
+        // Fresh processes isolate OnceLock output mode and let us observe a real
+        // child's inherited stdout, not just the wrapper's return value.
+        for json in [false, true] {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "utils::tests::json_run_child_probe",
+                    "--nocapture",
+                ])
+                .env("OXICLEAN_STDOUT_PROBE", if json { "json" } else { "human" })
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{output:?}");
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert_eq!(
+                stdout.contains("oxiclean-child-stdout-marker"),
+                !json,
+                "{stdout}"
+            );
+        }
+    }
+
+    #[test]
+    fn json_run_child_probe() {
+        let Ok(mode) = std::env::var("OXICLEAN_STDOUT_PROBE") else {
+            return;
+        };
+        set_json(mode == "json");
+        set_verbose(true);
+        assert!(run("sh", &["-c", "printf oxiclean-child-stdout-marker"]));
+        assert!(run_quiet(
+            "sh",
+            &["-c", "printf oxiclean-child-stdout-marker"]
+        ));
+        assert!(run_quiet_with_xdg_cache_home(
+            "sh",
+            &["-c", "printf oxiclean-child-stdout-marker"],
+            &std::env::temp_dir()
+        ));
+        assert!(elevate(
+            Privilege::Root,
+            "sh",
+            &["-c", "printf oxiclean-child-stdout-marker"]
+        ));
     }
 
     #[test]

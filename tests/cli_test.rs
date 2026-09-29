@@ -373,6 +373,97 @@ fn test_json_output_has_no_banner_or_color() {
 }
 
 #[test]
+fn test_update_json_conflict_exits_two() {
+    let output = oxiclean().args(["--update", "--json"]).output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    assert!(output.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("cannot be used"));
+}
+
+fn dev_cache_fixture(label: &str) -> PathBuf {
+    let root = temp_root(label);
+    let home = root.join("home");
+    let npm = home.join(".npm/_cacache");
+    let maven = home.join(".m2/repository");
+    fs::create_dir_all(&npm).unwrap();
+    fs::create_dir_all(&maven).unwrap();
+    fs::write(npm.join("entry"), b"npm cache entry").unwrap();
+    fs::write(maven.join("entry"), b"maven cache entry").unwrap();
+    root
+}
+
+fn dev_dry_run(root: &Path, mode: &str) -> std::process::Output {
+    let home = root.join("home");
+    oxiclean()
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .args(["--dev", "--dry-run", mode])
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_dev_json() {
+    let root = dev_cache_fixture("dev_json");
+    for verbose in [false, true] {
+        let home = root.join("home");
+        let mut command = oxiclean();
+        command
+            .env("HOME", &home)
+            .env("XDG_CACHE_HOME", home.join(".cache"))
+            .env("XDG_DATA_HOME", home.join(".local/share"))
+            .args(["--dev", "--dry-run", "--json"]);
+        if verbose {
+            command.arg("--verbose");
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert_eq!(stdout.lines().count(), 1, "{stdout}");
+        assert!(
+            !stdout.contains('\u{1b}') && !stdout.contains('•'),
+            "{stdout}"
+        );
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_json_report_shape(&report);
+        assert_eq!(report["operations"]["dev"], 0);
+        assert_eq!(report["dry_run"], true);
+        assert!(root.join("home/.npm/_cacache/entry").exists());
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_dev_quiet() {
+    let root = dev_cache_fixture("dev_quiet");
+    let human = dev_dry_run(&root, "--verbose");
+    assert!(human.status.success(), "{human:?}");
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(human_stdout.contains("• npm"), "{human_stdout}");
+    assert!(human_stdout.contains("Total:"), "{human_stdout}");
+    assert!(human_stdout.contains("Pass --deep"), "{human_stdout}");
+
+    let output = dev_dry_run(&root, "--quiet");
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("━━▶ Dev Cache"), "{stdout}");
+    for hidden in [
+        "Scanning...",
+        "• npm",
+        "Total:",
+        "Pass --deep",
+        "DRY RUN",
+        "dry run",
+        "•",
+    ] {
+        assert!(!stdout.contains(hidden), "unexpected {hidden}: {stdout}");
+    }
+    assert!(root.join("home/.npm/_cacache/entry").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn test_unsafe_cache_json_is_single_document() {
     let root = temp_root("unsafe_cache_json");
     let home = root.join("home");

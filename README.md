@@ -287,7 +287,9 @@ oxiclean --all --skip journal,orphans  # keep logs and orphaned packages
 ```
 
 For scripts and cron, `--json` prints a single machine-readable line instead of
-the human report — no banner, no colors, no prompts:
+the human report — no banner, no colors, no prompts. `--verbose` cannot add
+helper output to JSON; `--update --json` is invalid because self-update has no
+JSON report schema:
 
 ```bash
 oxiclean --all --yes --json | jq .total_freed_bytes

@@ -152,7 +152,7 @@ struct Cli {
     /// (implies non-interactive: no banner, no colors, no prompts). For
     /// automation and cron. Destructive prompts are treated as declined unless
     /// --yes/--deep is also given.
-    #[arg(long)]
+    #[arg(long, conflicts_with = "update")]
     json: bool,
 
     /// Show raw helper command output (captured by default)
@@ -424,7 +424,7 @@ fn main() {
             );
         }
 
-        if cli.dry_run {
+        if cli.dry_run && !cli.quiet {
             println!();
             println!(
                 "  {}",
@@ -615,7 +615,7 @@ fn main() {
             "⏱  Completed in:".white().bold(),
             elapsed.as_secs_f64()
         );
-        if cli.dry_run {
+        if cli.dry_run && !cli.quiet {
             println!(
                 "  {}",
                 "📋 This was a dry run — no changes were made"
@@ -875,6 +875,14 @@ mod tests {
     fn test_projects_flags_conflict_with_update() {
         assert!(Cli::try_parse_from(["oxiclean", "--update", "--projects-root", "/tmp"]).is_err());
         assert!(Cli::try_parse_from(["oxiclean", "--update", "--projects-min-age", "3"]).is_err());
+    }
+
+    #[test]
+    fn test_json_conflicts_with_update() {
+        let error = Cli::try_parse_from(["oxiclean", "--update", "--json"])
+            .err()
+            .expect("update has no JSON report schema");
+        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
     }
 
     // ── JSON string encoder ──
