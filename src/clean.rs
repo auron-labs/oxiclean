@@ -1576,10 +1576,12 @@ pub fn coredumps(dry_run: bool) -> u64 {
 
     // ── Apport (/var/crash) ──
     if has_apport {
-        // Measure only the flat report files we'd actually delete, so the
-        // reported size never includes kdump vmcore subdirs we deliberately keep.
-        let size = apport_report_size(&apport_dir);
-        if size == 0 {
+        let reports = apport_report_files(&apport_dir);
+        // Carry this exact selection through measurement and deletion: kdump,
+        // unrelated files, and reports that do not match the owned suffixes
+        // must never affect the tally or the command arguments.
+        let size = apport_report_size(&reports);
+        if reports.is_empty() {
             utils::success("Apport: no crash reports to clean");
         } else if dry_run {
             utils::info(&format!(
@@ -1587,39 +1589,79 @@ pub fn coredumps(dry_run: bool) -> u64 {
                 utils::format_size(size)
             ));
         } else {
-            // -maxdepth 1 -type f: top-level report files only, never the
-            // dated kdump subdirectories.
-            utils::sudo_quiet(
-                "find",
-                &["/var/crash", "-maxdepth", "1", "-type", "f", "-delete"],
-            );
-            let after = apport_report_size(&apport_dir);
-            let got = size.saturating_sub(after);
-            freed += got;
-            utils::success(&format!(
-                "Apport reports cleared ({})",
-                utils::format_size(got).green()
-            ));
+            if let Some(args) = apport_rm_args(&reports) {
+                let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+                utils::sudo_quiet("rm", &arg_refs);
+                let after = apport_report_size(&reports);
+                let got = size.saturating_sub(after);
+                freed += got;
+                utils::success(&format!(
+                    "Apport reports cleared ({})",
+                    utils::format_size(got).green()
+                ));
+            } else {
+                utils::error("Apport report path is not valid UTF-8 — skipped");
+            }
         }
     }
 
     freed
 }
 
-/// Total size of the top-level regular files directly inside `/var/crash`
-/// (Apport reports). Excludes subdirectories so kdump's `vmcore` dumps, which
-/// live in dated subdirs, are never counted or touched.
-fn apport_report_size(dir: &Path) -> u64 {
-    let mut total = 0u64;
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let p = entry.path();
-            if p.is_file() && !p.is_symlink() {
-                total += p.metadata().map(|m| m.len()).unwrap_or(0);
+/// Total size of the selected Apport report files.
+fn apport_report_size(reports: &[PathBuf]) -> u64 {
+    reports
+        .iter()
+        .map(|report| {
+            report
+                .metadata()
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        })
+        .sum()
+}
+
+/// True for the exact Apport report suffixes that routine cleanup owns.
+fn is_apport_report_name(name: &str) -> bool {
+    name.ends_with(".crash") || name.ends_with(".uploaded")
+}
+
+/// Enumerate the top-level regular Apport report files in `dir`.
+///
+/// Entry names must be UTF-8 and end exactly in `.crash` or `.uploaded`.
+/// Symlinks, directories, special files, nested entries, and unreadable
+/// directory entries are excluded so callers fail closed.
+fn apport_report_files(dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+
+    entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            if !name.to_str().is_some_and(is_apport_report_name) {
+                return None;
             }
-        }
+            if !entry.file_type().ok().is_some_and(|kind| kind.is_file()) {
+                return None;
+            }
+            Some(entry.path())
+        })
+        .collect()
+}
+
+/// Build the exact `rm` arguments for the selected Apport report files.
+///
+/// The production directory (`/var/crash`) and accepted basenames are UTF-8,
+/// but keep this conversion fallible so a caller never passes a lossy path to
+/// `rm` if that invariant changes.
+fn apport_rm_args(reports: &[PathBuf]) -> Option<Vec<String>> {
+    let mut args = vec!["--".to_string()];
+    for report in reports {
+        args.push(report.to_str()?.to_owned());
     }
-    total
+    Some(args)
 }
 
 // ══════════════════════════════════════════════════
@@ -1760,6 +1802,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_USER_CACHE_BASE: AtomicU64 = AtomicU64::new(0);
+    static NEXT_APPORT_FIXTURE: AtomicU64 = AtomicU64::new(0);
 
     fn user_cache_base_fixture() -> (PathBuf, PathBuf) {
         let id = NEXT_USER_CACHE_BASE.fetch_add(1, Ordering::Relaxed);
@@ -2526,7 +2569,103 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
     }
 
-    // ── Apport: measure only flat report files, never kdump subdirs ──
+    // ── Apport: select only recognized flat report files ──
+
+    #[test]
+    fn test_apport_name_requires_exact_suffix() {
+        for name in ["report.crash", "report.uploaded", ".crash", ".uploaded"] {
+            assert!(is_apport_report_name(name), "{name} must be accepted");
+        }
+
+        for name in [
+            "report",
+            "report.crash.bak",
+            "report.uploaded.old",
+            "report.crash~",
+            "report.CRASH",
+        ] {
+            assert!(!is_apport_report_name(name), "{name} must be rejected");
+        }
+    }
+
+    #[test]
+    fn test_apport_rm_args_only_include_selected_report_paths() {
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::os::unix::fs::symlink;
+
+        let id = NEXT_APPORT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "oxiclean_apport_selector_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let crash_report = base.join("report.crash");
+        let uploaded_report = base.join("report.uploaded");
+        let unrelated = base.join("unrelated.txt");
+        let non_utf8 = base.join(OsString::from_vec(b"non-utf8-\xff.crash".to_vec()));
+        let linked_report = base.join("linked.crash");
+        let nested_report = base.join("kdump.crash/nested/vmcore.crash");
+
+        fs::write(&crash_report, b"crash").unwrap();
+        fs::write(&uploaded_report, b"uploaded").unwrap();
+        fs::write(&unrelated, b"keep").unwrap();
+        fs::write(base.join("similar.crash.bak"), b"keep").unwrap();
+        fs::write(base.join("similar.uploaded.old"), b"keep").unwrap();
+        fs::write(base.join("similar.crash~"), b"keep").unwrap();
+        fs::write(base.join("similar.CRASH"), b"keep").unwrap();
+        fs::write(&non_utf8, b"keep").unwrap();
+        fs::create_dir_all(base.join("kdump.crash/nested")).unwrap();
+        fs::write(&nested_report, b"keep").unwrap();
+        symlink(&crash_report, &linked_report).unwrap();
+
+        let selected = apport_report_files(&base);
+        let args = apport_rm_args(&selected).expect("selected paths must be UTF-8");
+        let passed_paths: Vec<PathBuf> = args[1..].iter().map(PathBuf::from).collect();
+
+        assert_eq!(args[0], "--");
+        assert_eq!(passed_paths.len(), selected.len());
+        assert!(
+            passed_paths.iter().all(|path| selected.contains(path)),
+            "only selected reports may follow --"
+        );
+        assert!(passed_paths.contains(&crash_report));
+        assert!(passed_paths.contains(&uploaded_report));
+        assert!(!passed_paths.contains(&unrelated));
+        assert!(!passed_paths.contains(&non_utf8));
+        assert!(!passed_paths.contains(&linked_report));
+        assert!(!passed_paths.contains(&nested_report));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_zero_byte_apport_report_remains_eligible_for_deletion() {
+        let id = NEXT_APPORT_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let base = std::env::temp_dir().join(format!(
+            "oxiclean_apport_zero_byte_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&base).unwrap();
+
+        let report = base.join("report.crash");
+        fs::write(&report, b"").unwrap();
+
+        let selected = apport_report_files(&base);
+        assert_eq!(apport_report_size(&selected), 0);
+        assert_eq!(selected, [report.clone()]);
+        assert_eq!(
+            apport_rm_args(&selected),
+            Some(vec!["--".to_string(), report.to_str().unwrap().to_string()])
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 
     #[test]
     fn test_apport_report_size_ignores_subdirs() {
@@ -2543,7 +2682,7 @@ mod tests {
         fs::write(base.join("202607091200/vmcore"), vec![0u8; 100_000]).unwrap();
 
         assert_eq!(
-            apport_report_size(&base),
+            apport_report_size(&apport_report_files(&base)),
             150,
             "only the two flat report files (100+50) count; the vmcore subdir is excluded"
         );
