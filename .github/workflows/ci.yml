@@ -36,6 +36,10 @@ jobs:
             target/
           key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
       - run: sh tests/ci_msrv_test.sh
+      - run: |
+          for script in install.sh tests/*_test.sh; do sh -n "$script"; done
+          sh tests/install_test.sh
+          sh tests/release_workflow_test.sh
       - run: cargo build --locked --verbose
       - run: cargo test --locked --verbose
       - run: cargo clippy --locked -- -D warnings
