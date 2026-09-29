@@ -292,6 +292,29 @@ fn checked_parent(dir: &Path, id: (u64, u64)) -> Result<(), String> {
     }
 }
 
+fn checked_writable_parent(dir: &Path, id: (u64, u64), uid: u32) -> Result<(), String> {
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    if !meta.is_dir() || identity(&meta) != id {
+        return Err("target parent changed".to_string());
+    }
+    if parent_policy(&meta, uid)? {
+        Ok(())
+    } else {
+        Err("target parent is not writable by this user".to_string())
+    }
+}
+
+fn rename_writable(
+    tmp: &Path,
+    target: &Path,
+    dir: &Path,
+    id: (u64, u64),
+    uid: u32,
+) -> Result<(), String> {
+    checked_writable_parent(dir, id, uid)?;
+    fs::rename(tmp, target).map_err(|e| e.to_string())
+}
+
 /// Replace `target` with `new_bin` atomically and ETXTBSY-safe: copy into a
 /// sibling temp file in `target`'s own directory, then `rename` over the
 /// target. When the directory needs root, do the same three steps in one
@@ -321,8 +344,13 @@ fn replace_writable(
     id: (u64, u64),
 ) -> Result<(), String> {
     let handle = File::open(dir).map_err(|e| e.to_string())?;
-    if identity(&handle.metadata().map_err(|e| e.to_string())?) != id {
+    let handle_meta = handle.metadata().map_err(|e| e.to_string())?;
+    if identity(&handle_meta) != id {
         return Err("target parent changed".to_string());
+    }
+    let uid = effective_uid().map_err(|e| e.to_string())?;
+    if !parent_policy(&handle_meta, uid)? {
+        return Err("target parent is not writable by this user".to_string());
     }
     // All file operations use the open directory, not a path that can be swapped
     // between validation and rename.
@@ -330,7 +358,7 @@ fn replace_writable(
     let anchored = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
     let name = target.file_name().ok_or("missing target name")?;
     for _ in 0..16 {
-        checked_parent(dir, id)?;
+        checked_writable_parent(dir, id, uid)?;
         let tmp = anchored.join(format!(
             ".oxiclean.new.{}",
             random_suffix().map_err(|e| e.to_string())?
@@ -347,15 +375,15 @@ fn replace_writable(
         };
         let file_id = identity(&file.metadata().map_err(|e| e.to_string())?);
         let result = (|| {
+            checked_writable_parent(dir, id, uid)?;
             let mut source = File::open(new_bin).map_err(|e| e.to_string())?;
             io::copy(&mut source, &mut file).map_err(|e| e.to_string())?;
             file.set_permissions(fs::Permissions::from_mode(0o755))
                 .map_err(|e| e.to_string())?;
-            checked_parent(dir, id)?;
-            fs::rename(&tmp, anchored.join(name)).map_err(|e| e.to_string())
+            rename_writable(&tmp, &anchored.join(name), dir, id, uid)
         })();
         if result.is_err()
-            && unchanged_dir(dir, id)
+            && checked_writable_parent(dir, id, uid).is_ok()
             && fs::symlink_metadata(&tmp)
                 .is_ok_and(|meta| meta.is_file() && identity(&meta) == file_id)
         {
@@ -668,13 +696,14 @@ mod tests {
     #[test]
     fn test_secure_staging_does_not_delete_replaced_paths() {
         let mut stage = private_directory(&std::env::temp_dir()).unwrap();
-        drop(stage.create_file().unwrap());
+        let original_file = stage.create_file().unwrap();
         let path = stage.path();
         fs::remove_file(&path).unwrap();
         fs::write(&path, b"replacement").unwrap();
         let dir = stage.dir.clone();
         drop(stage);
         assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        drop(original_file);
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&dir).unwrap();
 
@@ -733,6 +762,24 @@ mod tests {
         fs::set_permissions(&stage.dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::remove_file(source).unwrap();
         fs::remove_file(target).unwrap();
+    }
+
+    #[test]
+    fn test_replace_writable_rejects_parent_mode_change_before_rename() {
+        let stage = private_directory(&std::env::temp_dir()).unwrap();
+        let target = stage.dir.join("target");
+        let sibling = stage.dir.join("sibling");
+        fs::write(&target, b"old").unwrap();
+        fs::write(&sibling, b"new").unwrap();
+        let id = identity(&fs::metadata(&stage.dir).unwrap());
+        let uid = effective_uid().unwrap();
+        assert!(checked_writable_parent(&stage.dir, id, uid).is_ok());
+        fs::set_permissions(&stage.dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert_eq!(identity(&fs::metadata(&stage.dir).unwrap()), id);
+        assert!(rename_writable(&sibling, &target, &stage.dir, id, uid).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"old");
+        assert_eq!(fs::read(&sibling).unwrap(), b"new");
+        fs::set_permissions(&stage.dir, fs::Permissions::from_mode(0o700)).unwrap();
     }
 
     #[test]
