@@ -29,6 +29,34 @@ normal | deep) ;;
 esac
 case_name=$3
 
+if [ "$1" = opensuse ]; then
+    [ "$case_name" = normal ] || fail 'openSUSE only supports normal cleanup'
+    cache=/var/cache/zypp
+    zypper --non-interactive refresh --force || fail 'zypper refresh failed'
+    before=$(du -sk "$cache") || fail 'cannot measure zypp cache'
+    before=${before%%[!0-9]*}
+    [ "$before" -gt 0 ] || fail 'empty zypp cache'
+    metadata=
+    for file in "$cache"/raw/*/* "$cache"/raw/*/*/* "$cache"/solv/*/* "$cache"/solv/*/*/*; do
+        if [ -f "$file" ] && [ -s "$file" ]; then
+            metadata=$file
+            break
+        fi
+    done
+    [ -n "$metadata" ] || fail 'no raw or solv metadata file'
+
+    output=$(/opt/oxiclean --packages --yes) || fail 'oxiclean package cleanup failed'
+    printf '%s\n' "$output"
+    printf '%s\n' "$output" | grep -Fq 'openSUSE/SLES (zypper)' || fail 'wrong distro or package manager'
+    printf '%s\n' "$output" | grep -Fq 'zypper cache cleaned' || fail 'zypper cleanup not reported'
+    after=$(du -sk "$cache") || fail 'cannot measure zypp cache after cleanup'
+    after=${after%%[!0-9]*}
+    [ "$after" -lt "$before" ] || fail 'zypp cache did not shrink'
+    printf '%s\n' "$output" | grep -Eq 'Package cache freed: [1-9][0-9]*(\.[0-9]+)? (KB|MB|GB|TB)' || fail 'nonzero freed bytes not reported'
+    echo "OPENSUSE_CACHE_OK:$before:$after"
+    exit 0
+fi
+
 if [ "$1" = alpine ]; then
     cache=/var/cache/apk
     apk update || fail 'apk update failed'

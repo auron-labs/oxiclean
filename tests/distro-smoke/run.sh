@@ -11,10 +11,19 @@ fail() {
     exit 1
 }
 
-[ "$#" -eq 3 ] || fail 'usage: run.sh {--probe|void|alpine} <gnu-binary> <musl-binary>'
-case "$1" in
---probe | void | alpine) mode=$1 ;;
-*) fail 'usage: run.sh {--probe|void|alpine} <gnu-binary> <musl-binary>' ;;
+[ "$#" -ge 2 ] || fail 'usage: run.sh [--probe|void|alpine|opensuse] <gnu-binary> <musl-binary>'
+case "$#:$1" in
+2:*)
+    mode=all
+    gnu_path=$1
+    musl_path=$2
+    ;;
+3:--probe | 3:void | 3:alpine | 3:opensuse)
+    mode=$1
+    gnu_path=$2
+    musl_path=$3
+    ;;
+*) fail 'usage: run.sh [--probe|void|alpine|opensuse] <gnu-binary> <musl-binary>' ;;
 esac
 command -v docker >/dev/null 2>&1 || fail 'Docker is required'
 docker info >/dev/null 2>&1 || fail 'Docker daemon is required'
@@ -33,10 +42,10 @@ check_binary() {
     esac
 }
 
-check_binary "$2" gnu
-check_binary "$3" musl
-gnu=$(realpath "$2")
-musl=$(realpath "$3")
+check_binary "$gnu_path" gnu
+check_binary "$musl_path" musl
+gnu=$(realpath "$gnu_path")
+musl=$(realpath "$musl_path")
 
 probe() {
     distro=$1
@@ -54,7 +63,15 @@ if [ "$mode" = --probe ]; then
 elif [ "$mode" = void ]; then
     probe void "$VOID_IMAGE" "$gnu" normal
     probe void "$VOID_IMAGE" "$gnu" deep
-else
+elif [ "$mode" = alpine ]; then
     probe alpine "$ALPINE_IMAGE" "$musl" normal
     probe alpine "$ALPINE_IMAGE" "$musl" deep
+elif [ "$mode" = opensuse ]; then
+    probe opensuse "$OPENSUSE_IMAGE" "$gnu" normal
+else
+    probe void "$VOID_IMAGE" "$gnu" normal
+    probe void "$VOID_IMAGE" "$gnu" deep
+    probe alpine "$ALPINE_IMAGE" "$musl" normal
+    probe alpine "$ALPINE_IMAGE" "$musl" deep
+    probe opensuse "$OPENSUSE_IMAGE" "$gnu" normal
 fi

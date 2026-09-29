@@ -486,7 +486,7 @@ oxiclean/
 ├── install.sh      # Prebuilt-binary installer (curl | sh)
 ├── tests/
 │   ├── cli_test.rs
-│   └── distro-smoke/ # Digest-pinned Docker guard probes and Void/Alpine cache scenarios
+│   └── distro-smoke/ # Digest-pinned Docker guard probes and Void/Alpine/openSUSE cache scenarios
 └── src/
     ├── main.rs     # CLI parsing, orchestration, summary
     ├── detect.rs   # Distro detection, privilege/disk detection
@@ -510,12 +510,17 @@ cargo fmt -- --check
 
 The opt-in distro smoke tests require Docker and x86_64 GNU/musl release
 binaries. After building both targets, run
-`sh tests/distro-smoke/run.sh --probe target/x86_64-unknown-linux-gnu/release/oxiclean target/x86_64-unknown-linux-musl/release/oxiclean`.
+`sh tests/distro-smoke/run.sh target/x86_64-unknown-linux-gnu/release/oxiclean target/x86_64-unknown-linux-musl/release/oxiclean`
+to exercise all three distros in fresh containers. Add `--probe` before the
+binary paths to run only the three guarded image/binary probes.
 For Void cache regression coverage, replace `--probe` with `void`: two fresh
 containers install curl through xbps, then verify normal cleanup retains its
 archive and deep cleanup removes it after uninstall. Use `alpine` to verify
 that a fetched archive matching installed BusyBox survives normal cleanup and
 that deep cleanup removes every regular APK cache file in a separate container.
+Use `opensuse` to verify a real repository refresh seeds `raw` or `solv`
+metadata and that normal zypper cleanup shrinks the complete zypp cache and
+reports freed bytes.
 Only the binary is mounted read-only into each container. Run
 `sh tests/distro-smoke/static_check.sh` to check the harness's host-safety
 constraints.
