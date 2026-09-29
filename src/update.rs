@@ -75,6 +75,15 @@ fn asset_arch() -> Option<&'static str> {
     }
 }
 
+/// Only the four architecture/libc pairs published by the release workflow
+/// have prebuilt assets (using the same names as the installer).
+fn release_asset_name(arch: &str, libc: &str) -> Option<String> {
+    match (arch, libc) {
+        ("x86_64" | "aarch64", "gnu" | "musl") => Some(format!("oxiclean-{arch}-linux-{libc}")),
+        _ => None,
+    }
+}
+
 /// Detect libc by looking for the musl loader file — pure `std::fs`, no shell,
 /// nothing non-POSIX. Defaults to `gnu` when no musl loader is present.
 fn detect_libc() -> &'static str {
@@ -483,7 +492,7 @@ impl UpdateBackend for SystemUpdateBackend {
 
     fn select_asset(&mut self) -> Option<String> {
         let arch = asset_arch()?;
-        Some(format!("oxiclean-{arch}-linux-{}", detect_libc()))
+        release_asset_name(arch, detect_libc())
     }
 
     fn download(&mut self, url: &str) -> Result<Self::StagedArtifact, String> {
@@ -996,6 +1005,30 @@ mod tests {
     fn test_asset_arch_is_supported_on_this_host() {
         // CI and dev machines are x86_64 or aarch64 — both must map.
         assert!(asset_arch().is_some());
+    }
+
+    #[test]
+    fn test_release_asset_name() {
+        let cases = [
+            ("x86_64", "gnu", Some("oxiclean-x86_64-linux-gnu")),
+            ("x86_64", "musl", Some("oxiclean-x86_64-linux-musl")),
+            ("aarch64", "gnu", Some("oxiclean-aarch64-linux-gnu")),
+            ("aarch64", "musl", Some("oxiclean-aarch64-linux-musl")),
+            ("amd64", "gnu", None),
+            ("arm64", "musl", None),
+            ("riscv64", "gnu", None),
+            ("", "gnu", None),
+            ("x86_64", "glibc", None),
+            ("aarch64", "", None),
+            ("x86_64", "GNU", None),
+        ];
+        for (arch, libc, expected) in cases {
+            assert_eq!(
+                release_asset_name(arch, libc).as_deref(),
+                expected,
+                "{arch}/{libc}"
+            );
+        }
     }
 
     #[test]
