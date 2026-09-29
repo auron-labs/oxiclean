@@ -1,5 +1,7 @@
 #!/bin/sh
 set -eu
+LC_ALL=C
+export LC_ALL
 
 fail() {
     printf 'release contract: %s\n' "$1" >&2
@@ -9,6 +11,10 @@ fail() {
 check_artifact() {
     name=$1
     path=$2
+    case "$path" in
+    /*) ;;
+    *) path="./$path" ;;
+    esac
     arch=${name#oxiclean-}
     arch=${arch%%-linux-*}
     libc=${name##*-}

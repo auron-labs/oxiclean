@@ -38,6 +38,21 @@ sh "$checker" "$version" "oxiclean-x86_64-linux-gnu=$gnu"
 sh "$checker" "$version" "oxiclean-x86_64-linux-musl=$musl"
 sh "$checker" "$version" "oxiclean-x86_64-linux-gnu=$gnu" "oxiclean-x86_64-linux-musl=$musl"
 
+# A bare NAME=NAME must execute the inspected file, not a same-named PATH entry.
+mkdir "$tmp/hostile"
+cat >"$tmp/hostile/oxiclean-x86_64-linux-gnu" <<'EOF'
+#!/bin/sh
+printf 'invoked\n' >"$RELEASE_TEST_MARKER"
+printf 'oxiclean %s\n' "$RELEASE_TEST_VERSION"
+EOF
+chmod +x "$tmp/hostile/oxiclean-x86_64-linux-gnu"
+export RELEASE_TEST_MARKER="$tmp/path-stub-ran" RELEASE_TEST_VERSION="$version"
+(
+    cd "$tmp"
+    PATH="$tmp/hostile:$PATH" sh "$checker" "$version" oxiclean-x86_64-linux-gnu=oxiclean-x86_64-linux-gnu
+) || fail 'bare relative artifact did not validate'
+[ ! -e "$RELEASE_TEST_MARKER" ] || fail 'checker executed the PATH stub instead of the inspected artifact'
+
 expect_failure 'no args'
 expect_failure 'unknown name' "$version" "oxiclean-unsupported-linux-gnu=$gnu"
 expect_failure 'duplicate name' "$version" "oxiclean-x86_64-linux-gnu=$gnu" "oxiclean-x86_64-linux-gnu=$gnu"
