@@ -18,6 +18,9 @@
 //   `--version` reporting the expected release, which also proves the libc
 //   flavour matched.
 
+use std::fs::{self, File, Metadata, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -196,14 +199,13 @@ fn fetch_latest() -> Result<Release, String> {
         .map_err(|e| e.to_string())
 }
 
-fn download(url: &str, dest: &Path) -> Result<(), String> {
+fn download(url: &str, file: &mut File) -> Result<(), String> {
     let mut resp = ureq::get(url)
         .header("User-Agent", &user_agent())
         .call()
         .map_err(|e| e.to_string())?;
-    let mut file = std::fs::File::create(dest).map_err(|e| e.to_string())?;
     let mut reader = resp.body_mut().as_reader();
-    std::io::copy(&mut reader, &mut file).map_err(|e| e.to_string())?;
+    std::io::copy(&mut reader, file).map_err(|e| e.to_string())?;
     Ok(())
 }
 
@@ -214,16 +216,70 @@ fn set_exec(path: &Path) -> std::io::Result<()> {
     std::fs::set_permissions(path, perms)
 }
 
-/// True if we can create files in `dir` (probe rather than parse mode bits, so
-/// root and ACLs are handled correctly).
-fn dir_writable(dir: &Path) -> bool {
-    let probe = dir.join(format!(".oxiclean.wtest.{}", std::process::id()));
-    match std::fs::File::create(&probe) {
-        Ok(_) => {
-            let _ = std::fs::remove_file(&probe);
-            true
+fn identity(meta: &Metadata) -> (u64, u64) {
+    (meta.dev(), meta.ino())
+}
+
+fn random_suffix() -> io::Result<String> {
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")?.read_exact(&mut bytes)?;
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn private_directory(base: &Path) -> io::Result<StagedBinary> {
+    for _ in 0..16 {
+        let dir = base.join(format!("oxiclean-update.{}", random_suffix()?));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&dir)?;
+                return Ok(StagedBinary {
+                    dir,
+                    id: identity(&meta),
+                    file_id: None,
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
         }
-        Err(_) => false,
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "update staging collisions",
+    ))
+}
+
+fn unchanged_dir(dir: &Path, id: (u64, u64)) -> bool {
+    fs::symlink_metadata(dir).is_ok_and(|meta| meta.is_dir() && identity(&meta) == id)
+}
+
+fn effective_uid() -> io::Result<u32> {
+    let status = fs::read_to_string("/proc/self/status")?;
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("Uid:"))
+        .and_then(|uids| uids.split_whitespace().nth(1))
+        .and_then(|uid| uid.parse().ok())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "missing effective UID"))
+}
+
+fn parent_policy(meta: &Metadata, uid: u32) -> Result<bool, String> {
+    if !meta.is_dir() || meta.mode() & 0o022 != 0 {
+        return Err("unsafe target parent permissions".to_string());
+    }
+    if meta.uid() == uid && meta.mode() & 0o300 == 0o300 {
+        return Ok(true);
+    }
+    if meta.uid() == 0 {
+        return Ok(false);
+    }
+    Err("unsafe target parent owner".to_string())
+}
+
+fn checked_parent(dir: &Path, id: (u64, u64)) -> Result<(), String> {
+    if unchanged_dir(dir, id) {
+        Ok(())
+    } else {
+        Err("target parent changed".to_string())
     }
 }
 
@@ -233,33 +289,100 @@ fn dir_writable(dir: &Path) -> bool {
 /// privileged shell call so the swap is still a single atomic rename.
 fn replace_binary(new_bin: &Path, target: &Path) -> Result<(), String> {
     let dir = target.parent().unwrap_or_else(|| Path::new("/"));
-    let tmp = dir.join(format!(".oxiclean.new.{}", std::process::id()));
-
-    if dir_writable(dir) {
-        std::fs::copy(new_bin, &tmp).map_err(|e| e.to_string())?;
-        set_exec(&tmp).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, target).map_err(|e| {
-            let _ = std::fs::remove_file(&tmp);
-            e.to_string()
-        })?;
-        return Ok(());
+    let meta = fs::symlink_metadata(dir).map_err(|e| e.to_string())?;
+    let id = identity(&meta);
+    if parent_policy(&meta, effective_uid().map_err(|e| e.to_string())?)? {
+        return replace_writable(new_bin, target, dir, id);
     }
-
+    checked_parent(dir, id)?;
     let priv_ = crate::detect::find_privilege();
-    let tmp_q = shell_quote(&tmp.to_string_lossy());
-    // `trap ... EXIT` removes the temp file even if `mv` fails, so a failed
-    // privileged install never leaves a root-owned leftover next to the target.
-    let script = format!(
-        "trap 'rm -f {tmp}' EXIT; cp -f {src} {tmp} && chmod 755 {tmp} && mv -f {tmp} {dst}",
-        src = shell_quote(&new_bin.to_string_lossy()),
-        tmp = tmp_q,
-        dst = shell_quote(&target.to_string_lossy()),
-    );
-    if utils::elevate(priv_, "sh", &["-c", &script]) {
+    let script = privileged_script(new_bin, target, &meta, 0)?;
+    let sh = utils::resolve_trusted("sh").ok_or("trusted shell unavailable")?;
+    if utils::elevate(priv_, &sh, &["-c", &script]) {
         Ok(())
     } else {
         Err("privileged install failed".to_string())
     }
+}
+
+fn replace_writable(
+    new_bin: &Path,
+    target: &Path,
+    dir: &Path,
+    id: (u64, u64),
+) -> Result<(), String> {
+    let handle = File::open(dir).map_err(|e| e.to_string())?;
+    if identity(&handle.metadata().map_err(|e| e.to_string())?) != id {
+        return Err("target parent changed".to_string());
+    }
+    // All file operations use the open directory, not a path that can be swapped
+    // between validation and rename.
+    use std::os::fd::AsRawFd;
+    let anchored = PathBuf::from(format!("/proc/self/fd/{}", handle.as_raw_fd()));
+    let name = target.file_name().ok_or("missing target name")?;
+    for _ in 0..16 {
+        checked_parent(dir, id)?;
+        let tmp = anchored.join(format!(
+            ".oxiclean.new.{}",
+            random_suffix().map_err(|e| e.to_string())?
+        ));
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(&tmp)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error.to_string()),
+        };
+        let file_id = identity(&file.metadata().map_err(|e| e.to_string())?);
+        let result = (|| {
+            let mut source = File::open(new_bin).map_err(|e| e.to_string())?;
+            io::copy(&mut source, &mut file).map_err(|e| e.to_string())?;
+            file.set_permissions(fs::Permissions::from_mode(0o755))
+                .map_err(|e| e.to_string())?;
+            checked_parent(dir, id)?;
+            fs::rename(&tmp, anchored.join(name)).map_err(|e| e.to_string())
+        })();
+        if result.is_err()
+            && unchanged_dir(dir, id)
+            && fs::symlink_metadata(&tmp)
+                .is_ok_and(|meta| meta.is_file() && identity(&meta) == file_id)
+        {
+            let _ = fs::remove_file(&tmp);
+        }
+        return result;
+    }
+    Err("update sibling collisions".to_string())
+}
+
+fn privileged_script(
+    new_bin: &Path,
+    target: &Path,
+    parent: &Metadata,
+    expected_uid: u32,
+) -> Result<String, String> {
+    if parent_policy(parent, expected_uid).is_err() || parent.uid() != expected_uid {
+        return Err("unsafe privileged target parent".to_string());
+    }
+    let dir = target.parent().ok_or("missing target parent")?;
+    let name = target.file_name().ok_or("missing target name")?;
+    let expected = format!(
+        "{}:{}:{}:{:o}",
+        parent.dev(),
+        parent.ino(),
+        expected_uid,
+        parent.mode() & 0o7777
+    );
+    Ok(format!(
+        "set -e; export PATH={path}; cd -- {dir}; [ \"$(stat -c '%d:%i:%u:%a' .)\" = {expected} ]; tmp=$(mktemp ./.oxiclean.new.XXXXXXXXXX); trap 'rm -f -- \"$tmp\"' EXIT; cp -- {src} \"$tmp\"; chmod 755 \"$tmp\"; [ \"$(stat -c '%d:%i:%u:%a' .)\" = {expected} ]; mv -f -- \"$tmp\" {dst}",
+        path = shell_quote(&utils::trusted_path()),
+        dir = shell_quote(&dir.to_string_lossy()),
+        expected = shell_quote(&expected),
+        src = shell_quote(&new_bin.to_string_lossy()),
+        dst = shell_quote(&name.to_string_lossy()),
+    ))
 }
 
 /// Single-quote a path for safe use inside the privileged `sh -c` string.
@@ -295,11 +418,47 @@ trait UpdateBackend {
         -> Result<(), String>;
 }
 
-struct StagedBinary(PathBuf);
+struct StagedBinary {
+    dir: PathBuf,
+    id: (u64, u64),
+    file_id: Option<(u64, u64)>,
+}
+
+impl StagedBinary {
+    fn path(&self) -> PathBuf {
+        self.dir.join("binary")
+    }
+
+    fn create_file(&mut self) -> io::Result<File> {
+        if !unchanged_dir(&self.dir, self.id) {
+            return Err(io::Error::other("update staging directory changed"));
+        }
+        let file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o700)
+            .open(self.path())?;
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(io::Error::other("update staging is not a regular file"));
+        }
+        self.file_id = Some(identity(&meta));
+        Ok(file)
+    }
+}
 
 impl Drop for StagedBinary {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.0);
+        if !unchanged_dir(&self.dir, self.id) {
+            return;
+        }
+        let path = self.path();
+        if self.file_id.is_some_and(|id| {
+            fs::symlink_metadata(&path).is_ok_and(|meta| meta.is_file() && identity(&meta) == id)
+        }) {
+            let _ = fs::remove_file(path);
+        }
+        let _ = fs::remove_dir(&self.dir);
     }
 }
 
@@ -328,10 +487,9 @@ impl UpdateBackend for SystemUpdateBackend {
     }
 
     fn download(&mut self, url: &str) -> Result<Self::StagedArtifact, String> {
-        let artifact = StagedBinary(
-            std::env::temp_dir().join(format!("oxiclean-update.{}", std::process::id())),
-        );
-        download(url, &artifact.0)?;
+        let mut artifact = private_directory(&std::env::temp_dir()).map_err(|e| e.to_string())?;
+        let mut file = artifact.create_file().map_err(|e| e.to_string())?;
+        download(url, &mut file)?;
         Ok(artifact)
     }
 
@@ -340,12 +498,12 @@ impl UpdateBackend for SystemUpdateBackend {
         artifact: &Self::StagedArtifact,
         expected_version: &str,
     ) -> Result<(), VerificationError> {
-        if !is_elf(&artifact.0) {
+        if !is_elf(&artifact.path()) {
             return Err(VerificationError::NotElf);
         }
-        let _ = set_exec(&artifact.0);
+        let _ = set_exec(&artifact.path());
 
-        let got = Command::new(&artifact.0)
+        let got = Command::new(artifact.path())
             .arg("--version")
             .output()
             .ok()
@@ -363,7 +521,7 @@ impl UpdateBackend for SystemUpdateBackend {
         artifact: &Self::StagedArtifact,
         executable: &Path,
     ) -> Result<(), String> {
-        replace_binary(&artifact.0, executable)
+        replace_binary(&artifact.path(), executable)
     }
 }
 
@@ -480,6 +638,118 @@ fn run_with_backend<B: UpdateBackend>(backend: &mut B, yes: bool) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn test_secure_staging_creation_and_cleanup() {
+        let mut stage = private_directory(&std::env::temp_dir()).unwrap();
+        let dir = stage.dir.clone();
+        assert_eq!(fs::symlink_metadata(&dir).unwrap().mode() & 0o777, 0o700);
+        let mut file = stage.create_file().unwrap();
+        assert!(file.metadata().unwrap().is_file());
+        assert_eq!(file.metadata().unwrap().mode() & 0o777, 0o700);
+        file.write_all(b"original").unwrap();
+        assert!(stage.create_file().is_err());
+        assert_eq!(fs::read(stage.path()).unwrap(), b"original");
+        drop(file);
+        drop(stage);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn test_secure_staging_does_not_delete_replaced_paths() {
+        let mut stage = private_directory(&std::env::temp_dir()).unwrap();
+        drop(stage.create_file().unwrap());
+        let path = stage.path();
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, b"replacement").unwrap();
+        let dir = stage.dir.clone();
+        drop(stage);
+        assert_eq!(fs::read(&path).unwrap(), b"replacement");
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&dir).unwrap();
+
+        let mut stage = private_directory(&std::env::temp_dir()).unwrap();
+        drop(stage.create_file().unwrap());
+        let original = stage.dir.clone();
+        let moved = original.with_extension("moved");
+        fs::rename(&original, &moved).unwrap();
+        fs::create_dir(&original).unwrap();
+        fs::write(original.join("sentinel"), b"keep").unwrap();
+        drop(stage);
+        assert_eq!(fs::read(original.join("sentinel")).unwrap(), b"keep");
+        fs::remove_file(original.join("sentinel")).unwrap();
+        fs::remove_dir(original).unwrap();
+        fs::remove_file(moved.join("binary")).unwrap();
+        fs::remove_dir(moved).unwrap();
+    }
+
+    #[test]
+    fn test_target_parent_policy_owner_and_mode() {
+        let stage = private_directory(&std::env::temp_dir()).unwrap();
+        let uid = effective_uid().unwrap();
+        let meta = fs::metadata(&stage.dir).unwrap();
+        assert_eq!(parent_policy(&meta, uid), Ok(true));
+        assert!(parent_policy(&meta, uid.wrapping_add(1)).is_err());
+        fs::set_permissions(&stage.dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(parent_policy(&fs::metadata(&stage.dir).unwrap(), uid).is_err());
+        assert!(privileged_script(
+            Path::new("/unused/source"),
+            &stage.dir.join("target"),
+            &fs::metadata(&stage.dir).unwrap(),
+            uid,
+        )
+        .is_err());
+        fs::set_permissions(&stage.dir, fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(parent_policy(&fs::metadata(&stage.dir).unwrap(), uid).is_err());
+        fs::set_permissions(&stage.dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    #[test]
+    fn test_replace_binary_writable_and_identity() {
+        let stage = private_directory(&std::env::temp_dir()).unwrap();
+        let source = stage.dir.join("source");
+        let target = stage.dir.join("target");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        replace_binary(&source, &target).unwrap();
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
+        let id = identity(&fs::metadata(&stage.dir).unwrap());
+        assert!(checked_parent(&stage.dir, id).is_ok());
+        assert!(checked_parent(&stage.dir, (id.0, id.1.wrapping_add(1))).is_err());
+        fs::set_permissions(&stage.dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(replace_binary(&source, &target).is_err());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        fs::set_permissions(&stage.dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::remove_file(source).unwrap();
+        fs::remove_file(target).unwrap();
+    }
+
+    #[test]
+    fn test_replace_binary_privileged_script_without_escalation() {
+        let stage = private_directory(&std::env::temp_dir()).unwrap();
+        let source = stage.dir.join("source");
+        let target = stage.dir.join("target");
+        fs::write(&source, b"new").unwrap();
+        fs::write(&target, b"old").unwrap();
+        let parent = fs::metadata(&stage.dir).unwrap();
+        assert!(
+            privileged_script(&source, &target, &parent, parent.uid().wrapping_add(1)).is_err()
+        );
+        let script =
+            privileged_script(&source, &target, &parent, effective_uid().unwrap()).unwrap();
+        let sh = utils::resolve_trusted("sh").unwrap();
+        assert!(Command::new(sh)
+            .args(["-c", &script])
+            .status()
+            .unwrap()
+            .success());
+        assert_eq!(fs::read(&target).unwrap(), b"new");
+        assert_eq!(fs::metadata(&target).unwrap().mode() & 0o777, 0o755);
+        fs::remove_file(source).unwrap();
+        fs::remove_file(target).unwrap();
+    }
 
     #[derive(Clone, Copy, Debug, Eq, PartialEq)]
     enum TransactionCall {
