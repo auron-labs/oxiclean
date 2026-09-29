@@ -1235,6 +1235,7 @@ fn git_eligibility_inner(
         .env("LC_ALL", "C")
         .arg("-C")
         .arg(&worktree)
+        .arg("--literal-pathspecs")
         .args(["ls-files", "--cached", "--error-unmatch", "-z", "--"])
         .arg(&pathspec)
         .output()
@@ -3180,6 +3181,45 @@ mod tests {
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(outside);
         let _ = fs::remove_dir_all(foreign);
+    }
+
+    #[test]
+    fn git_check_treats_magic_and_punctuation_leading_paths_as_literal() {
+        let root = temp_root("git_literal_pathspec");
+        let magic_project = cargo_project(&root, ":(top)app");
+        let tracked = magic_project.join("target");
+        fs::create_dir(&tracked).unwrap();
+        fs::write(tracked.join("tracked.bin"), "tracked").unwrap();
+
+        let punctuation_project = cargo_project(&root, "!app");
+        let untracked = punctuation_project.join("target");
+        fs::create_dir(&untracked).unwrap();
+
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .arg("-C")
+            .arg(&root)
+            .arg("--literal-pathspecs")
+            .args(["add", ":(top)app/target/tracked.bin"])
+            .status()
+            .unwrap()
+            .success());
+
+        assert_eq!(
+            git_eligibility(&tracked),
+            FsState::Present(GitEligibility::Tracked)
+        );
+        assert_eq!(
+            git_eligibility(&untracked),
+            FsState::Present(GitEligibility::Untracked)
+        );
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

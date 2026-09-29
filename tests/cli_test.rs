@@ -1303,6 +1303,73 @@ fn test_projects_new_families_filesystem_uncertainty_is_quiet_and_preserved() {
 }
 
 #[test]
+fn test_projects_magic_path_is_literal() {
+    let root = temp_root("magic_path");
+    let magic_project = cargo_project(&root, ":(top)app");
+    let tracked_target = old_target(&magic_project);
+    let tracked_file = tracked_target.join("tracked.js");
+    fs::write(&tracked_file, b"tracked").unwrap();
+
+    let untracked_project = cargo_project(&root, "!sibling");
+    let untracked_target = old_target(&untracked_project);
+
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["init", "-q"])
+        .status()
+        .unwrap()
+        .success());
+    assert!(Command::new("git")
+        .arg("-C")
+        .arg(&root)
+        .args(["--literal-pathspecs", "add", "-f", "--"])
+        .arg(":(top)app/target/tracked.js")
+        .status()
+        .unwrap()
+        .success());
+
+    let output = oxiclean()
+        .args([
+            "--projects-root",
+            root.to_str().unwrap(),
+            "--projects-min-age",
+            "7",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "project cleanup failed. stdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains(":(top)app/target") && stdout.contains("tracked_by_git"),
+        "tracked artifact should be reported as preserved. stdout was:\n{stdout}"
+    );
+    assert!(
+        stdout.contains("!sibling/target") && stdout.contains("removed"),
+        "untracked sibling artifact should be removed. stdout was:\n{stdout}"
+    );
+    assert!(
+        tracked_target.join("tracked.js").exists(),
+        "tracked descendant must be preserved"
+    );
+    assert!(
+        tracked_target.exists(),
+        "tracked project artifact must be preserved"
+    );
+    assert!(
+        !untracked_target.exists(),
+        "untracked punctuation-leading sibling artifact should be removed"
+    );
+
+    let _ = fs::remove_dir_all(root);
+}
+
+#[test]
 fn test_projects_node_tracked_descendant_is_preserved() {
     let root = temp_root("node_tracked");
     let project = marker_project(&root, "app", "package.json");
