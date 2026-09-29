@@ -1466,18 +1466,49 @@ pub fn trash(dry_run: bool) -> u64 {
         }
     };
 
-    let trash_dirs = [
-        PathBuf::from(&home).join(".local/share/Trash/files"),
-        PathBuf::from(&home).join(".local/share/Trash/info"),
-        PathBuf::from(&home).join(".Trash"),
-    ];
+    trash_at_home(Path::new(&home), dry_run)
+}
 
-    let mut total_size = 0u64;
-    for dir in &trash_dirs {
-        if dir.exists() {
-            total_size += utils::dir_size(dir);
+/// Only scan roots accepted by the shared HOME/root validator. Keep each
+/// canonical path alongside its snapshot for the final action check.
+fn trash_manifests(home: &Path) -> Vec<(PathBuf, utils::MeasuredContents)> {
+    let mut manifests = Vec::new();
+    for relative in [
+        ".local/share/Trash/files",
+        ".local/share/Trash/info",
+        ".Trash",
+    ] {
+        let path = home.join(relative);
+        if let utils::UserCacheRoot::Safe(root) = utils::validate_user_cache_root(&path, home) {
+            if let Ok(manifest) = utils::MeasuredContents::scan(&root) {
+                manifests.push((path, manifest));
+            }
         }
     }
+    manifests
+}
+
+fn remove_trash_manifests(home: &Path, manifests: Vec<(PathBuf, utils::MeasuredContents)>) -> u64 {
+    let mut freed = 0u64;
+    for (path, manifest) in manifests {
+        // An ancestor may have changed since scanning; refuse an unvalidated
+        // path even if the root identity in the snapshot still matches.
+        if matches!(
+            utils::validate_user_cache_root(&path, home),
+            utils::UserCacheRoot::Safe(_)
+        ) {
+            freed = freed.saturating_add(manifest.remove());
+        }
+    }
+    freed
+}
+
+/// Explicit HOME seam: no test needs to change the process environment.
+fn trash_at_home(home: &Path, dry_run: bool) -> u64 {
+    let manifests = trash_manifests(home);
+    let total_size = manifests.iter().fold(0u64, |total, (_, manifest)| {
+        total.saturating_add(manifest.bytes())
+    });
 
     if total_size == 0 {
         utils::success("Trash is empty");
@@ -1497,12 +1528,7 @@ pub fn trash(dry_run: bool) -> u64 {
         return 0;
     }
 
-    let mut freed = 0u64;
-    for dir in &trash_dirs {
-        if dir.exists() {
-            freed += utils::rm_contents(dir);
-        }
-    }
+    let freed = remove_trash_manifests(home, manifests);
 
     utils::success(&format!("Freed {}", utils::format_size(freed).green()));
     freed
@@ -1815,6 +1841,112 @@ mod tests {
         let home = base.join("home");
         fs::create_dir_all(&home).unwrap();
         (base, home)
+    }
+
+    #[test]
+    fn test_trash_explicit_home_dry_run_and_action_use_all_three_roots() {
+        use std::os::unix::fs::symlink;
+
+        let (base, home) = user_cache_base_fixture();
+        let files = home.join(".local/share/Trash/files");
+        let info = home.join(".local/share/Trash/info");
+        let legacy = home.join(".Trash");
+        for dir in [&files, &info, &legacy] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::create_dir(files.join("nested")).unwrap();
+        fs::write(files.join("nested/item"), vec![0; 30]).unwrap();
+        fs::write(info.join("item.trashinfo"), vec![0; 40]).unwrap();
+        fs::write(legacy.join("old"), vec![0; 50]).unwrap();
+        let outside = base.join("outside");
+        fs::write(&outside, vec![0; 1000]).unwrap();
+        symlink(&outside, files.join("linked")).unwrap();
+        let expected = 120 + fs::symlink_metadata(files.join("linked")).unwrap().len();
+
+        let manifests = trash_manifests(&home);
+        assert_eq!(manifests.len(), 3);
+        assert_eq!(
+            manifests
+                .iter()
+                .map(|(_, manifest)| manifest.bytes())
+                .sum::<u64>(),
+            expected
+        );
+        assert_eq!(trash_at_home(&home, true), 0);
+        assert!(files.join("nested/item").exists());
+        assert!(info.join("item.trashinfo").exists());
+        assert!(legacy.join("old").exists());
+        assert_eq!(trash_at_home(&home, false), expected);
+        assert!(outside.exists());
+        for dir in [&files, &info, &legacy] {
+            assert!(dir.is_dir());
+            assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
+        }
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_trash_refuses_unsafe_home_and_roots() {
+        use std::os::unix::fs::symlink;
+
+        let (base, home) = user_cache_base_fixture();
+        let files = home.join(".local/share/Trash/files");
+        let info = home.join(".local/share/Trash/info");
+        fs::create_dir_all(&files).unwrap();
+        fs::create_dir_all(&info).unwrap();
+        fs::write(files.join("keep"), b"untouched").unwrap();
+        fs::write(info.join("keep"), b"untouched").unwrap();
+        let link_home = base.join("linked-home");
+        symlink(&home, &link_home).unwrap();
+        for unsafe_home in [
+            Path::new("/"),
+            Path::new("/var/log"),
+            Path::new("relative"),
+            &link_home,
+        ] {
+            assert!(trash_manifests(unsafe_home).is_empty());
+            assert_eq!(trash_at_home(unsafe_home, false), 0);
+        }
+
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"untouched").unwrap();
+        fs::remove_dir_all(&files).unwrap();
+        symlink(&outside, &files).unwrap();
+        fs::remove_dir_all(&info).unwrap();
+        symlink(&outside, &info).unwrap();
+        symlink(&outside, home.join(".Trash")).unwrap();
+        assert!(trash_manifests(&home).is_empty());
+        assert_eq!(trash_at_home(&home, false), 0);
+        assert!(outside.join("keep").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_trash_manifest_action_skips_changed_entries_and_revalidated_roots() {
+        use std::os::unix::fs::symlink;
+
+        let (base, home) = user_cache_base_fixture();
+        let files = home.join(".local/share/Trash/files");
+        let info = home.join(".local/share/Trash/info");
+        fs::create_dir_all(&files).unwrap();
+        fs::create_dir_all(&info).unwrap();
+        fs::write(files.join("gone"), vec![0; 20]).unwrap();
+        fs::write(files.join("changed"), vec![0; 30]).unwrap();
+        fs::write(files.join("matching"), vec![0; 40]).unwrap();
+        fs::write(info.join("keep"), vec![0; 50]).unwrap();
+        let manifests = trash_manifests(&home);
+        fs::remove_file(files.join("gone")).unwrap();
+        fs::rename(files.join("changed"), files.join("old")).unwrap();
+        fs::write(files.join("changed"), vec![0; 60]).unwrap();
+        fs::rename(&info, home.join("original-info")).unwrap();
+        symlink(home.join("original-info"), &info).unwrap();
+        assert_eq!(remove_trash_manifests(&home, manifests), 40);
+        assert!(files.join("changed").exists());
+        assert!(files.join("old").exists());
+        assert!(!files.join("matching").exists());
+        assert!(info.join("keep").exists());
+        fs::remove_dir_all(base).unwrap();
     }
 
     #[test]
