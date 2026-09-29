@@ -41,10 +41,13 @@ pub struct DevCache {
     pub note: &'static str,
     /// Canonical cache roots measured during the scan. Command cleaners retain
     /// the complete set so their destructive scope can be checked before use.
-    pub roots: Vec<PathBuf>,
+    roots: Vec<PathBuf>,
     /// Roots directly affected by this entry's cleanup. Usually this is every
     /// scanned root; NuGet keeps its restorable package store deep-gated.
     action_roots: Vec<PathBuf>,
+    /// Present only for directly removable cache contents. Each snapshot is
+    /// tied to the validated canonical root captured during scanning.
+    measured: Option<Vec<utils::MeasuredContents>>,
 }
 
 /// A dev-cache run reports the first unsafe or unresolvable scope only. More
@@ -455,6 +458,19 @@ fn scan_paths(
     needs_redownload: bool,
     warnings: &mut ScopeWarnings,
 ) -> Option<DevCache> {
+    let measure =
+        name == "composer" || matches!(name, "deno" | "pip" | "uv") && !utils::which(name);
+    scan_paths_with_measure(name, paths, note, needs_redownload, measure, warnings)
+}
+
+fn scan_paths_with_measure(
+    name: &'static str,
+    paths: Option<Vec<PathBuf>>,
+    note: &'static str,
+    needs_redownload: bool,
+    measure: bool,
+    warnings: &mut ScopeWarnings,
+) -> Option<DevCache> {
     let Some(roots) = paths
         .and_then(|paths| validate_cache_roots(paths, utils::home_dir().as_deref().map(Path::new)))
     else {
@@ -462,7 +478,29 @@ fn scan_paths(
         return None;
     };
     let action_roots = non_overlapping_roots(&roots);
-    let size = action_roots.iter().map(|path| utils::dir_size(path)).sum();
+    let (size, measured) = if measure {
+        let snapshots: Option<Vec<_>> = action_roots
+            .iter()
+            .map(|root| utils::MeasuredContents::scan(root).ok())
+            .collect();
+        let Some(snapshots) = snapshots else {
+            warnings.report(name);
+            return None;
+        };
+        let Some(size) = snapshots
+            .iter()
+            .try_fold(0u64, |total, snapshot| total.checked_add(snapshot.bytes()))
+        else {
+            warnings.report(name);
+            return None;
+        };
+        (size, Some(snapshots))
+    } else {
+        (
+            action_roots.iter().map(|path| utils::dir_size(path)).sum(),
+            None,
+        )
+    };
     if size == 0 {
         return None;
     }
@@ -473,6 +511,7 @@ fn scan_paths(
         note,
         roots,
         action_roots,
+        measured,
     })
 }
 
@@ -521,6 +560,7 @@ fn scan_nuget(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
             note: "transient locals",
             roots: roots.clone(),
             action_roots: transient_roots,
+            measured: None,
         });
     }
     let global_size = global_roots.iter().map(|path| utils::dir_size(path)).sum();
@@ -532,6 +572,7 @@ fn scan_nuget(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
             note: "re-download on next build",
             roots,
             action_roots: global_roots,
+            measured: None,
         });
     }
     caches
@@ -543,7 +584,14 @@ fn scan_simple(
     note: &'static str,
     warnings: &mut ScopeWarnings,
 ) -> Option<DevCache> {
-    scan_paths(name, path.map(|path| vec![path]), note, false, warnings)
+    scan_paths_with_measure(
+        name,
+        path.map(|path| vec![path]),
+        note,
+        false,
+        true,
+        warnings,
+    )
 }
 
 fn scan_redownload(
@@ -552,7 +600,14 @@ fn scan_redownload(
     note: &'static str,
     warnings: &mut ScopeWarnings,
 ) -> Option<DevCache> {
-    scan_paths(name, path.map(|path| vec![path]), note, true, warnings)
+    scan_paths_with_measure(
+        name,
+        path.map(|path| vec![path]),
+        note,
+        true,
+        true,
+        warnings,
+    )
 }
 
 /// Build the full list of dev-tool caches present on this system.
@@ -681,6 +736,7 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
                     note: "gem cleanup",
                     action_roots: roots.clone(),
                     roots,
+                    measured: None,
                 });
             }
         } else {
@@ -782,13 +838,6 @@ pub fn print_summary(caches: &[DevCache], deep: bool) {
 
 // ─── Cleaners ────────────────────────────────────────
 
-fn clean_dir_contents(path: &Path) -> u64 {
-    if !path.exists() {
-        return 0;
-    }
-    utils::rm_contents(path)
-}
-
 fn same_root_set(left: &[PathBuf], right: &[PathBuf]) -> bool {
     left.len() == right.len() && left.iter().all(|root| right.contains(root))
 }
@@ -841,29 +890,33 @@ fn run_preflighted_commands(
     true
 }
 
-fn clean_scoped_dirs(
-    c: &DevCache,
-    resolve_paths: fn() -> Option<Vec<PathBuf>>,
-    warnings: &mut ScopeWarnings,
-) -> u64 {
-    if !scope_matches_scan(c, resolve_paths()) {
+fn clean_scanned(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
+    let Some(snapshots) = c.measured.as_ref() else {
+        warnings.report(c.name);
+        return 0;
+    };
+    if c.roots.is_empty()
+        || c.action_roots.is_empty()
+        || snapshots.len() != c.action_roots.len()
+        || non_overlapping_roots(&c.roots) != c.action_roots
+        || !c
+            .action_roots
+            .iter()
+            .zip(snapshots)
+            .all(|(root, snapshot)| root == snapshot.root())
+        || snapshots
+            .iter()
+            .try_fold(0u64, |total, snapshot| total.checked_add(snapshot.bytes()))
+            != Some(c.size)
+    {
         warnings.report(c.name);
         return 0;
     }
-    c.action_roots
-        .iter()
-        .map(|path| clean_dir_contents(path))
-        .sum()
-}
-
-fn clean_recorded_dirs(c: &DevCache, warnings: &mut ScopeWarnings) -> u64 {
-    if !scope_matches_scan(c, Some(c.roots.clone())) {
-        warnings.report(c.name);
-        return 0;
-    }
-    c.action_roots
-        .iter()
-        .map(|path| clean_dir_contents(path))
+    c.measured
+        .take()
+        .expect("checked measured contents")
+        .into_iter()
+        .map(utils::MeasuredContents::remove)
         .sum()
 }
 
@@ -943,7 +996,7 @@ fn clean_dir_contents_except(path: &Path, keep: &[&str]) -> u64 {
     freed
 }
 
-fn clean_one(c: &DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnings) -> u64 {
+fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnings) -> u64 {
     if c.roots.is_empty() || (c.needs_redownload && !deep) || dry_run {
         return 0;
     }
@@ -960,7 +1013,7 @@ fn clean_one(c: &DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnin
         | "cargo registry/cache"
         | "cargo git/db"
         | "gradle"
-        | "maven (.m2)" => clean_recorded_dirs(c, warnings),
+        | "maven (.m2)" => clean_scanned(c, warnings),
 
         // pnpm's store is hard-linked; never delete it directly.
         "pnpm" => bytes_freed_if_command_ran(
@@ -971,18 +1024,18 @@ fn clean_one(c: &DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnin
             c,
             run_scoped_command(c, deno_dir_paths, "deno", &["clean"], warnings),
         ),
-        "deno" => clean_scoped_dirs(c, deno_dir_paths, warnings),
+        "deno" => clean_scanned(c, warnings),
 
         "pip" if utils::which("pip") => bytes_freed_if_command_ran(
             c,
             run_scoped_command(c, pip_cache_paths, "pip", &["cache", "purge"], warnings),
         ),
-        "pip" => clean_scoped_dirs(c, pip_cache_paths, warnings),
+        "pip" => clean_scanned(c, warnings),
         "uv" if utils::which("uv") => bytes_freed_if_command_ran(
             c,
             run_scoped_command(c, uv_cache_paths, "uv", &["cache", "clean"], warnings),
         ),
-        "uv" => clean_scoped_dirs(c, uv_cache_paths, warnings),
+        "uv" => clean_scanned(c, warnings),
 
         "go modules" if utils::which("go") => bytes_freed_if_command_ran(
             c,
@@ -1009,7 +1062,7 @@ fn clean_one(c: &DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnin
                 warnings,
             ),
         ),
-        "composer" => 0,
+        "composer" => clean_scanned(c, warnings),
         "conda" if utils::which("conda") => bytes_freed_if_command_ran(
             c,
             run_scoped_command(
@@ -1071,7 +1124,7 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
 
     utils::info("Scanning...");
     let mut scope_warnings = ScopeWarnings::new(deep);
-    let caches = scan_all_with_warnings(&mut scope_warnings);
+    let mut caches = scan_all_with_warnings(&mut scope_warnings);
     if caches.is_empty() {
         utils::info("No dev-tool caches detected");
         return 0;
@@ -1108,15 +1161,15 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
     }
 
     let mut freed = 0u64;
-    let nuget_transient = caches.iter().find(|cache| cache.name == "nuget");
-    let nuget_global = caches
-        .iter()
-        .find(|cache| cache.name == "nuget global packages");
-    for c in &caches {
+    for c in &mut caches {
         if c.name != "nuget" && c.name != "nuget global packages" {
             freed += clean_one(c, deep, dry_run, &mut scope_warnings);
         }
     }
+    let nuget_transient = caches.iter().find(|cache| cache.name == "nuget");
+    let nuget_global = caches
+        .iter()
+        .find(|cache| cache.name == "nuget global packages");
     freed += clean_nuget_entries(
         nuget_transient,
         nuget_global,
@@ -1209,6 +1262,7 @@ mod tests {
                 note: "",
                 roots: vec![],
                 action_roots: vec![],
+                measured: None,
             },
             DevCache {
                 name: "redl",
@@ -1217,6 +1271,7 @@ mod tests {
                 note: "",
                 roots: vec![],
                 action_roots: vec![],
+                measured: None,
             },
         ];
         assert_eq!(cleanable_size(&caches, false), 100);
@@ -1239,16 +1294,15 @@ mod tests {
         fs::write(&cached_file, b"cache").unwrap();
         fs::write(&installed_binary, b"installed binary").unwrap();
 
-        let cache_entry = DevCache {
-            name: "cargo registry/cache",
-            size: 5,
-            needs_redownload: true,
-            note: "test",
-            roots: vec![cache.clone()],
-            action_roots: vec![cache],
-        };
+        let mut cache_entry = scan_redownload(
+            "cargo registry/cache",
+            Some(cache),
+            "test",
+            &mut ScopeWarnings::new(true),
+        )
+        .expect("measured cache");
         let mut warnings = ScopeWarnings::new(false);
-        assert_eq!(clean_one(&cache_entry, false, false, &mut warnings), 0);
+        assert_eq!(clean_one(&mut cache_entry, false, false, &mut warnings), 0);
         assert!(
             cached_file.exists(),
             "deep-gated cache must survive shallow clean"
@@ -1259,12 +1313,178 @@ mod tests {
         );
 
         let mut warnings = ScopeWarnings::new(true);
-        assert!(clean_one(&cache_entry, true, false, &mut warnings) > 0);
+        assert!(clean_one(&mut cache_entry, true, false, &mut warnings) > 0);
         assert!(!cached_file.exists(), "deep clean must remove the cache");
         assert!(
             installed_binary.exists(),
             "deep clean must preserve protected neighbor"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_real_dispatch_preserves_protected_neighbors() {
+        let root =
+            std::env::temp_dir().join(format!("oxiclean_dev_dispatch_{}", std::process::id()));
+        let cases = [
+            ("npm", ".npm/_cacache", ".npm/lib/node_modules/tool"),
+            (
+                "poetry",
+                ".cache/pypoetry/cache",
+                ".cache/pypoetry/virtualenvs/env",
+            ),
+            ("gradle", ".gradle/caches", ".gradle/wrapper/distribution"),
+        ];
+        let _ = fs::remove_dir_all(&root);
+        for (name, cache_suffix, neighbor_suffix) in cases {
+            let cache = root.join(cache_suffix);
+            let target = cache.join("entry");
+            let neighbor = root.join(neighbor_suffix);
+            fs::create_dir_all(&cache).unwrap();
+            fs::create_dir_all(neighbor.parent().unwrap()).unwrap();
+            fs::write(&target, b"cache contents").unwrap();
+            fs::write(&neighbor, b"keep").unwrap();
+            let mut scanned =
+                scan_simple(name, Some(cache), "safe", &mut ScopeWarnings::new(false))
+                    .expect("validated measured cache");
+            assert_eq!(
+                clean_one(&mut scanned, false, true, &mut ScopeWarnings::new(false)),
+                0
+            );
+            assert!(target.exists(), "{name} dry run removed cache");
+            assert_eq!(
+                clean_one(&mut scanned, false, false, &mut ScopeWarnings::new(false)),
+                14
+            );
+            assert!(!target.exists(), "{name} cache survived dispatch");
+            assert!(neighbor.exists(), "{name} removed protected neighbor");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_clean_scanned_fails_closed_on_missing_or_mismatched_manifest() {
+        let root =
+            std::env::temp_dir().join(format!("oxiclean_dev_mismatch_{}", std::process::id()));
+        let cache = root.join("cache");
+        let other = root.join("other");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        fs::write(cache.join("entry"), b"cache").unwrap();
+        fs::write(other.join("keep"), b"keep").unwrap();
+        let mut scanned = scan_simple(
+            "npm",
+            Some(cache.clone()),
+            "safe",
+            &mut ScopeWarnings::new(false),
+        )
+        .unwrap();
+        scanned.action_roots = vec![other.clone()];
+        assert_eq!(
+            clean_scanned(&mut scanned, &mut ScopeWarnings::new(false)),
+            0
+        );
+        assert!(cache.join("entry").exists());
+        assert!(other.join("keep").exists());
+        scanned.action_roots = vec![cache.clone()];
+        scanned.measured = None;
+        assert_eq!(
+            clean_scanned(&mut scanned, &mut ScopeWarnings::new(false)),
+            0
+        );
+        assert!(cache.join("entry").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_clean_scanned_rejects_same_size_manifest_from_different_root() {
+        let root = std::env::temp_dir().join(format!(
+            "oxiclean_dev_wrong_manifest_{}",
+            std::process::id()
+        ));
+        let cache = root.join("cache");
+        let other = root.join("other");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&cache).unwrap();
+        fs::create_dir_all(&other).unwrap();
+        let cache_file = cache.join("entry");
+        let other_file = other.join("keep");
+        fs::write(&cache_file, b"cache").unwrap();
+        fs::write(&other_file, b"other").unwrap();
+
+        let mut scanned =
+            scan_simple("npm", Some(cache), "safe", &mut ScopeWarnings::new(false)).unwrap();
+        // The reported bytes and recorded action root still match, but the
+        // manifest itself belongs to the other directory.
+        scanned.measured = Some(vec![utils::MeasuredContents::scan(&other).unwrap()]);
+        assert_eq!(
+            clean_scanned(&mut scanned, &mut ScopeWarnings::new(false)),
+            0
+        );
+        assert!(cache_file.exists());
+        assert!(other_file.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_clean_scanned_uses_snapshot_and_rejects_replaced_entry() {
+        let root =
+            std::env::temp_dir().join(format!("oxiclean_dev_snapshot_{}", std::process::id()));
+        let cache = root.join("cache");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&cache).unwrap();
+        let original = cache.join("entry");
+        fs::write(&original, b"five!").unwrap();
+        let mut scanned = scan_simple(
+            "npm",
+            Some(cache.clone()),
+            "safe",
+            &mut ScopeWarnings::new(false),
+        )
+        .unwrap();
+        assert_eq!(scanned.size, 5);
+        fs::rename(&original, cache.join("old")).unwrap();
+        fs::write(&original, b"replacement").unwrap();
+        assert_eq!(
+            clean_scanned(&mut scanned, &mut ScopeWarnings::new(false)),
+            0
+        );
+        assert!(original.exists());
+        assert!(cache.join("old").exists());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_clean_scanned_composer_nested_roots_measured_once() {
+        let root = std::env::temp_dir().join(format!(
+            "oxiclean_dev_composer_measure_{}",
+            std::process::id()
+        ));
+        let cache = root.join("composer");
+        let child = cache.join("files");
+        let neighbor = root.join("project/composer.json");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&child).unwrap();
+        fs::create_dir_all(neighbor.parent().unwrap()).unwrap();
+        fs::write(child.join("archive"), b"package").unwrap();
+        fs::write(&neighbor, b"keep").unwrap();
+
+        let mut scanned = scan_paths(
+            "composer",
+            Some(vec![cache.clone(), child.clone()]),
+            "safe",
+            false,
+            &mut ScopeWarnings::new(false),
+        )
+        .unwrap();
+        assert_eq!(scanned.size, 7);
+        assert_eq!(
+            clean_scanned(&mut scanned, &mut ScopeWarnings::new(false)),
+            7
+        );
+        assert!(!child.exists());
+        assert!(neighbor.exists());
         let _ = fs::remove_dir_all(&root);
     }
 
