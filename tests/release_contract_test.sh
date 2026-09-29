@@ -56,7 +56,13 @@ check_artifact() {
         ;;
     musl)
         case "$interpreter" in
-        '') [ -z "$needed" ] || fail "static musl artifact has shared dependencies: $name" ;;
+        '')
+            [ -z "$needed" ] || fail "static musl artifact has shared dependencies: $name"
+            notes=$(readelf -n "$path") || fail "cannot read ELF notes: $path"
+            if printf '%s\n' "$notes" | grep -Fq 'NT_GNU_ABI_TAG'; then
+                fail "GNU ABI tag in musl artifact: $name"
+            fi
+            ;;
         *"$musl_loader") ;;
         *) fail "wrong musl interpreter for $name: $interpreter" ;;
         esac

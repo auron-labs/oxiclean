@@ -71,6 +71,26 @@ mkdir "$tmp/mislabeled"
 cp "$gnu" "$tmp/mislabeled/oxiclean-x86_64-linux-musl"
 expect_failure 'GNU/musl mislabel' "$version" "oxiclean-x86_64-linux-musl=$tmp/mislabeled/oxiclean-x86_64-linux-musl"
 
+# glibc's static startup leaves an ABI tag even after ordinary symbol stripping.
+command -v gcc >/dev/null 2>&1 || fail 'gcc is required for the static GNU fixture'
+mkdir "$tmp/static-gnu"
+cat >"$tmp/static-gnu/version.c" <<'EOF'
+#include <stdio.h>
+#include <stdlib.h>
+int main(void) {
+    const char *version = getenv("RELEASE_TEST_VERSION");
+    if (!version) return 1;
+    printf("oxiclean %s\n", version);
+    return 0;
+}
+EOF
+static_gnu="$tmp/static-gnu/oxiclean-x86_64-linux-musl"
+gcc -static -s -o "$static_gnu" "$tmp/static-gnu/version.c" || fail 'cannot build static GNU fixture'
+readelf -n "$static_gnu" | grep -Fq 'NT_GNU_ABI_TAG' || fail 'static GNU fixture lacks its ABI tag'
+[ "$("$static_gnu" --version)" = "oxiclean $version" ] || fail 'static GNU fixture has wrong version'
+expect_failure 'static GNU mislabeled musl' "$version" "oxiclean-x86_64-linux-musl=$static_gnu"
+grep -q 'GNU ABI tag' "$tmp/output" || fail 'static GNU fixture was not rejected by libc metadata'
+
 mkdir "$tmp/wrong-machine"
 wrong="$tmp/wrong-machine/oxiclean-x86_64-linux-gnu"
 cp "$gnu" "$wrong"
@@ -80,4 +100,4 @@ printf '\267\000' | dd of="$wrong" bs=1 seek=18 conv=notrunc 2>/dev/null
 expect_failure 'wrong ELF machine' "$version" "oxiclean-x86_64-linux-gnu=$wrong"
 grep -q 'wrong ELF machine' "$tmp/output" || fail 'wrong-machine rejection did not inspect architecture'
 
-printf 'Release contract self-test passed: two valid artifacts, ten negative cases\n'
+printf 'Release contract self-test passed: two valid artifacts, eleven negative cases\n'
