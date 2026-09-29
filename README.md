@@ -63,7 +63,7 @@ $ oxiclean -A -y
   ══════════════════════════════════════════════
 ```
 
-*(Real run on CachyOS with a 5400rpm HDD, on a system cleaned recently — hence the `already clean` lines. The `⊘` line is the safety guard in action: dev-tool caches under `~/.cache` are left for `--dev` to handle with the right per-tool command, and model weights (HuggingFace/torch) are kept silently — nothing here ever deletes them. Every installed AUR helper is cleaned and reports its own figure. The helpers print plenty of their own output during a run; it's captured so the report stays readable — pass `--verbose` if you want to see it, and a command that fails shows its stderr either way.)*
+*(Real run on CachyOS with a 5400rpm HDD, on a system cleaned recently — hence the `already clean` lines. The `⊘` line is the safety guard in action: dev-tool caches under `~/.cache` are left for `--dev` to handle with official tool commands or validated direct deletion, and model weights (HuggingFace/torch) are kept silently — nothing here ever deletes them. Every installed AUR helper is cleaned and reports its own figure. The helpers print plenty of their own output during a run; it's captured so the report stays readable — pass `--verbose` if you want to see it, and a command that fails shows its stderr either way.)*
 
 ---
 
@@ -73,7 +73,7 @@ $ oxiclean -A -y
 - `~/.cache` — the obvious stuff, but it **spares expensive caches**: HuggingFace/torch
   model weights (multi-GB, and nobody clears a 40 GB model as routine cleanup) are kept
   silently, and dev-tool caches that `--dev` owns are left for `--dev` to handle (with a
-  one-line hint so you know they were skipped).
+  one-line hint in human output; quiet and JSON modes suppress it).
 - Package manager cache (pacman, apt, dnf, zypper, xbps, apk, portage...)
 - Orphaned packages — things nothing depends on anymore
 - AUR helper cache (paru, yay, trizen, etc.) — *every* helper you have installed,
@@ -422,7 +422,10 @@ image swaps, not the package manager — while user-level cleanup still runs.
 
 ## Good to know
 
-**It won't touch your personal files.** No documents, no downloads, no running app data, no boot files — only caches, package leftovers, and logs. `--dry-run` exists if you'd rather see first.
+**Routine system cleanup targets caches, package leftovers, logs, and trash.**
+It doesn't scan live documents or downloads; trash may contain files you put
+there. Opt-in `--projects-root` can remove the listed stale build artifacts
+inside your chosen tree; use `--dry-run` to inspect candidates first.
 
 **Results vary a lot.** Whether you free 5 MB or 2 GB depends on how long since you last cleaned, your distro, and your disk. The value isn't the number — it's not having to remember ten commands for ten distros.
 
@@ -467,9 +470,13 @@ Avoid `--deep` in automated runs. Add `--dev` if you want dev caches included.
   (unknown)        → universal cleaning only
 ```
 
-Freed space is measured by checking directory sizes before and after — not estimated. The one exception is orphan removal, since those files are scattered across the system.
+Freed space is measured rather than estimated: command-driven cache cleanup
+compares directory sizes before and after, while direct dev-cache and trash
+deletion credits validated scan-time entries actually removed. Orphan removal
+cannot be measured as one cache tree, `fstrim` works on device blocks, and Nix
+reports its own freed total.
 
-The binary is a single self-contained file (~2 MB). It uses `clap` for CLI
+The binary is a single file. It uses `clap` for CLI
 parsing, `colored` for terminal colors, `clap_complete` for shell completions,
 and `ureq` + `rustls` for the built-in `--update` command — the TLS stack is
 what takes most of the size, but it means self-update needs no external `curl`
@@ -493,8 +500,8 @@ oxiclean/
     ├── clean.rs    # System cleaning operations
     ├── dev.rs      # Dev-tool cache cleanup (npm, cargo, pip, ...)
     ├── projects.rs # Opt-in project artifact cleanup (--projects-root)
-    ├── update.rs   # Self-update (--update): GitHub check, verify, swap
-    └── utils.rs    # Command execution, file ops, helpers
+    ├── update.rs   # Self-update: asset selection, verification, safe replacement
+    └── utils.rs    # Trusted execution, output modes, root validation, measured deletion
 ```
 
 ---
@@ -507,6 +514,22 @@ cargo test -- --nocapture  # with output
 cargo clippy -- -D warnings
 cargo fmt -- --check
 ```
+
+Unit tests live in `src/*.rs`; compiled-binary CLI regression tests live in
+`tests/cli_test.rs`. They cover validated roots and scan-manifest binding for
+dev caches and trash, changed-entry accounting, project marker/shape and
+eligibility checks, and JSON stdout ownership including the `--update --json`
+conflict. Self-update tests cover private staging and identity-safe cleanup,
+target-parent owner/mode policy, atomic replacement, ownership, verification
+and privileged replacement without escalation. See [DETAILS.md](DETAILS.md#testing)
+for the safety seams and non-Cargo checks.
+
+The MSRV is Rust 1.85. POSIX shell tests check installer mapping/failures and
+release workflow contracts. Release-asset validation checks ELF machine, libc
+and version for the four GNU/musl x86_64/aarch64 names before publication. Its
+self-test needs working x86_64 GNU and musl artifacts/toolchains, `readelf`,
+and `gcc -static` with glibc static libraries for a deliberately mislabeled
+static-GNU fixture; it is not a dependency-free Cargo test.
 
 The opt-in distro smoke tests require Docker and x86_64 GNU/musl release
 binaries. After building both targets, run
@@ -526,6 +549,7 @@ Only the binary is mounted read-only into each container. Run
 constraints.
 The manual/weekly `distro-smoke` workflow builds both x86_64 targets and runs
 these five fresh-container cases; failed runs upload only the scenario log.
+These guarded container cases do not cover immutable/atomic-system VM paths.
 
 The interesting tests aren't the trivial "does this format correctly" checks —
 they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
@@ -552,9 +576,9 @@ JSON; read-only-rootfs detection matching only the exact `ro` mount flag; and
 self-update refusing to overwrite a package-manager-owned binary. Those are the
 ones that would actually ruin someone's day.
 
-The package-cache path for every family has been checked by running the tool in
-a container for that distro, not just read off documentation — that is how the
-Void, Alpine and openSUSE bugs in 1.7.1 were found.
+The Void, Alpine and openSUSE cache regressions have fresh-container checks
+rather than relying only on package-manager documentation. Immutable-system
+paths still need separate real-system or VM testing.
 
 ---
 
@@ -572,7 +596,8 @@ cargo build && cargo test
 3. Add cache cleaning in `clean.rs → pkg_cache()`
 4. Add orphan removal in `clean.rs → orphans()` (skip if the distro is atomic/immutable — it has no orphans)
 5. Update the README table
-6. Test it (a VM or container works fine)
+6. Test it in a suitable container or VM, and compare cache bytes before and
+   after; immutable-system detection needs real-system/VM testing
 
 **Things I'd love help with:**
 - Testing on immutable systems (Silverblue, Kinoite, Bazzite, SteamOS, MicroOS) — the atomic/read-only paths are the newest and least battle-tested

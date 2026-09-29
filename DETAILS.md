@@ -25,8 +25,9 @@ unit test that fails loudly if a refactor breaks it.
 | Everything under `--dev` | Not part of `--all`. Some of it triggers gigabyte-scale re-downloads, so it must be an explicit choice. |
 
 Dev-tool caches that live under `~/.cache` are skipped by `--cache` and left to
-`--dev`, which cleans each with its own correct per-tool command. A one-line hint
-tells you when that happened, so a skip is never silent.
+`--dev`, which uses official tool commands where appropriate and validated
+scan-time manifests for direct deletion. In human output, a one-line hint
+identifies the skip; quiet and JSON modes suppress that hint.
 
 ### Immutable and atomic systems
 
@@ -114,6 +115,39 @@ boundary, and both sudo and doas strip it — verified in a container.
 - **Verified before trusted.** The download must be a real ELF and must run
   `--version` reporting the expected release, which also proves the libc flavour
   matched.
+- **Private staging and parent policy.** A fresh mode-0700 staging directory
+  and exclusive download file are checked by identity before cleanup. Both
+  writable and privileged replacement reject unsafe target parents (wrong
+  owner or group/other-writable); the writable branch uses an exclusive sibling
+  and rechecks the parent before rename, while the privileged branch uses a
+  trusted command path. Replacement is atomic, not a hostile-race-proof guarantee.
+
+### Project artifacts
+
+`--projects-root` is opt-in, separate from `--all`, `--dev`, and `--trim`, and
+never asks for sudo or doas. The **projects root** is a validated, canonical,
+existing readable directory and the traversal boundary: `/`, home, and
+protected system subtrees cannot be roots. A **project directory** is recognized
+by an exact build/manifest marker, not merely a similarly named directory.
+An **artifact family** is a marker-supported set of rebuildable names; a
+**candidate artifact** must belong to the nearest supporting marker in a nested
+tree. Shared `dist` chooses the nearest Node or Python marker (Node wins a
+same-directory tie). CMake/Meson `build` requires an immediate regular
+`CMakeCache.txt` or `build.ninja`, `.cxx` is CMake-only, and .NET `bin`/`obj`
+requires matching recursive output/metadata. This **generated-shape guard**
+keeps ordinary directories with ambiguous names out of cleanup; the complete
+marker and artifact allowlist is in the [README](README.md#what-it-cleans).
+
+The **activity timestamp** is the most recent observed activity used against
+the **staleness threshold** (`--projects-min-age`, default 7 whole days).
+Tracked Git paths (checked with literal pathspecs), mounted or read-only
+subtrees, wrong-owner paths, and recent candidates are preserved. An
+**uncertain candidate** (unreadable metadata, unknown mount or failed Git
+check, for example) is preserved and reported; an incomplete scan exits 1.
+Before either deletion or dry-run reporting, the cleaner revalidates candidate
+identity, marker ownership, generated shape, and eligibility. It follows no
+symlinks, prunes VCS administration and mounted subtrees, and never escalates.
+These checks are conservative, not a hostile-race-proof guarantee.
 
 ### Portage build-tmp cleanup
 
@@ -146,10 +180,14 @@ Values may be quoted with either `"` or `'` — the os-release spec permits both
 and Gentoo ships `ID='gentoo'`. Handling only double quotes dropped Gentoo into
 `Unknown`; that was a real bug, reported by a user, fixed in 1.7.2.
 
-Freed space is **measured** — directory size before and after — not estimated.
-Three exceptions: orphan removal, whose files are scattered across the
+Freed space is **measured**, not estimated. Command-driven cache cleanup compares
+directory sizes before and after. Dev-cache and trash direct deletion instead
+reuse scan-time manifests tied to validated roots: each entry records size and
+identity, action rechecks it, and changed or missing entries credit zero.
+Partial removal credits only observed progress. Exceptions to filesystem-byte
+measurement include orphan removal, whose files are scattered across the
 filesystem; `fstrim`, which frees blocks on the device rather than measurable
-cache bytes; and Nix, which reports its own exact total (see below).
+cache bytes; and Nix, which reports its own total (see below).
 
 Nix is the one case where the tool's own number beats measuring.
 `nix-collect-garbage` ends with `1576 store paths deleted, 454.8 MiB freed`,
@@ -172,7 +210,7 @@ A command that **fails** replays its stderr under the error line, and
 `fstrim --verbose` still print live: the first two are slow enough that silence
 would read as a hang, and `fstrim`'s output *is* the result.
 
-The binary is a single self-contained file (~2 MB) using `clap` for CLI parsing,
+The binary is a single file using `clap` for CLI parsing,
 `colored` for terminal colors, `clap_complete` for completions, and
 `ureq` + `rustls` for `--update`. The TLS stack is most of the size, but it means
 self-update needs no external `curl` or `wget`. The `musl` build is fully static
@@ -188,14 +226,16 @@ oxiclean/
 ├── PKGBUILD
 ├── install.sh      # Prebuilt-binary installer (curl | sh)
 ├── tests/
-│   └── cli_test.rs
+│   ├── cli_test.rs # Safe compiled-binary CLI regression tests
+│   └── distro-smoke/ # Guarded Void/Alpine/openSUSE container scenarios
 └── src/
-    ├── main.rs     # CLI parsing, orchestration, summary
-    ├── detect.rs   # Distro detection, privilege/disk detection
-    ├── clean.rs    # System cleaning operations
-    ├── dev.rs      # Dev-tool cache cleanup (npm, cargo, pip, ...)
-    ├── update.rs   # Self-update (--update): GitHub check, verify, swap
-    └── utils.rs    # Command execution, trusted resolution, file ops
+    ├── main.rs     # CLI parsing, operation selection, JSON/human reporting
+    ├── detect.rs   # Distro, AUR helper, privilege, disk and read-only detection
+    ├── clean.rs    # System operations, including validated trash cleanup
+    ├── dev.rs      # Opt-in dev-cache scan, scope validation and cleaning
+    ├── projects.rs # Opt-in project discovery, eligibility and deletion
+    ├── update.rs   # Self-update: asset selection, verification, safe replacement
+    └── utils.rs    # Trusted execution, output modes, root validation, measured deletion
 ```
 
 ---
@@ -209,8 +249,8 @@ cargo clippy -- -D warnings
 cargo fmt -- --check
 ```
 
-132 unit tests and 17 integration tests. The interesting ones are not the
-"does this format correctly" checks — they are the regression guards:
+Unit tests live beside the implementation in `src/*.rs`; compiled-binary CLI
+tests live in `tests/cli_test.rs`. The regression guards include:
 
 - A binary reachable only through `$PATH` never resolves for a privileged call
 - No trusted directory is user-writable, no entry names a per-user Nix profile,
@@ -224,9 +264,20 @@ cargo fmt -- --check
   the store-path count that precedes it on the same line
 - The dev cleaner never targets `~/.cargo/bin`, `~/.cache/pypoetry/virtualenvs`,
   or `~/.gradle/wrapper`
+- Validated canonical cache roots bind dev scan-time manifests to the action;
+  different roots (even with equal sizes), changed entries, unsafe HOME, and
+  symlinked trash roots do not become deletion or reported freed bytes. Trash
+  uses the same measured manifests across its supported locations
 - `--cache` never selects a HuggingFace/torch model cache, and never claims a
   model can be cleaned with `--dev` (it cannot)
-- `--all` never enables `--dev` or `--trim`
+- `--all` never enables `--dev`, `--trim`, or project cleanup; `--skip` only
+  applies to the skippable system operations with `--all`
+- Project root validation, nearest-marker ownership for nested/mixed artifact
+  families, generated-shape checks, literal Git pathspecs (including magic
+  prefixes), nested mounts and read-only mounts, invoking-user ownership,
+  staleness cutoffs, changed-candidate revalidation, dry-run without deletion,
+  JSON statuses/relative paths and non-escalation are exercised by unit and
+  CLI tests. Unknown filesystem/Git state preserves the candidate
 - trizen's clean stays scoped to the AUR cache, so a plain run cannot wipe every
   cached pacman package
 - aura's prune lists never name `snapshots/` or `hashes/`, and its cache dir is
@@ -237,15 +288,32 @@ cargo fmt -- --check
 - Hostile `PORTAGE_TMPDIR` values never resolve to a deletable path, and the
   build-tmp cleanup clears contents while leaving the directory
 - Distro detection survives single-quoted, double-quoted and unquoted values
-- `--json` output parses as valid JSON
+- `--json` owns stdout even with verbose child commands: one valid JSON
+  object, no banner/helper chatter; `--update --json` is rejected before run
 - Read-only-rootfs detection matches only the exact `ro` mount flag
-- Self-update refuses to overwrite a package-manager-owned binary
+- Self-update refuses package-manager-owned binaries; tests exercise private
+  staging/identity-safe cleanup, parent owner/mode policy, atomic writable
+  replacement, trusted privileged replacement without escalation, version
+  verification and failure paths
 
-The package-cache path for every family has been checked by **running the tool in
-a container for that distro**, not read off documentation — that is how the Void,
-Alpine and openSUSE bugs in 1.7.1 were found. Both Void and Alpine are documented
-as "cleans the cache"; the gap only appears when you run it and diff the
-directory.
+Outside Cargo, `sh tests/ci_msrv_test.sh` checks the Rust 1.85 MSRV CI gate,
+`sh tests/install_test.sh` exercises the POSIX shell installer's asset mapping
+and failure paths, and `sh tests/release_workflow_test.sh` checks release tag,
+matrix and publication gating. `tests/release_contract_test.sh` checks ELF
+architecture, libc metadata, names and version/execution for release assets;
+`tests/release_contract_self_test.sh` additionally uses `gcc -static` and
+`readelf` for a glibc-static negative fixture. Its self-test needs working
+x86_64 GNU and musl artifacts and their build toolchains, not just Cargo tests.
+The installer itself needs a downloader (`curl` or `wget`) and standard shell
+utilities; built-in updater networking does not require either downloader.
+
+The opt-in Docker smoke harness (`sh tests/distro-smoke/static_check.sh` for
+host-safety checks, then `sh tests/distro-smoke/run.sh <gnu-binary> <musl-binary>`)
+uses digest-pinned images, guard probes and fresh Void normal/deep, Alpine
+normal/deep and openSUSE cache/accounting scenarios. A manual/weekly workflow
+builds both x86_64 release variants and runs these guarded containers. The
+container regressions do not substitute for immutable/atomic-system VM
+coverage; those paths still need real-system testing.
 
 ---
 
