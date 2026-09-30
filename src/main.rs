@@ -648,6 +648,7 @@ fn exit_user_error(message: &str, json: bool) -> ! {
 
 fn print_projects_report(report: &projects::ProjectsReport) {
     utils::section("Projects");
+    let verbose = utils::is_verbose() && !utils::is_quiet();
     for candidate in &report.candidates {
         let age = candidate
             .age_days
@@ -666,25 +667,23 @@ fn print_projects_report(report: &projects::ProjectsReport) {
                 "{} — would remove; age={}d; threshold={}d; bytes={}",
                 candidate.path, age, candidate.threshold_days, candidate.bytes
             )),
-            projects::CandidateStatus::Recent => utils::skip(&format!(
+            projects::CandidateStatus::Recent if verbose => utils::skip(&format!(
                 "{} — retained; age={}d; threshold={}d",
                 candidate.path, age, candidate.threshold_days
             )),
             projects::CandidateStatus::Skipped
-                if matches!(
-                    candidate.reason,
-                    Some(
-                        projects::CandidateReason::TrackedByGit
-                            | projects::CandidateReason::ArtifactGuardFailed
-                    )
-                ) =>
+                if candidate
+                    .reason
+                    .is_some_and(projects::CandidateReason::is_deterministic_exclusion) =>
             {
-                utils::skip(&format!(
-                    "{} — skipped; reason={}; age={}; threshold={}d",
-                    candidate.path, reason, age, candidate.threshold_days
-                ))
+                if verbose {
+                    utils::skip(&format!(
+                        "{} — skipped; reason={}; age={}; threshold={}d",
+                        candidate.path, reason, age, candidate.threshold_days
+                    ));
+                }
             }
-            projects::CandidateStatus::Skipped => utils::warning(&format!(
+            projects::CandidateStatus::Skipped if verbose => utils::warning(&format!(
                 "{} — preserved; reason={}; age={}; threshold={}d",
                 candidate.path, reason, age, candidate.threshold_days
             )),
@@ -693,17 +692,37 @@ fn print_projects_report(report: &projects::ProjectsReport) {
                 candidate.path, age, candidate.threshold_days, candidate.bytes
             )),
             // A race that removes the candidate is benign and has no action line.
-            projects::CandidateStatus::Disappeared => {}
+            projects::CandidateStatus::Disappeared
+            | projects::CandidateStatus::Recent
+            | projects::CandidateStatus::Skipped => {}
         }
     }
 
-    for warning in &report.warnings {
-        if warning.reason != projects::CandidateReason::DeletionFailed {
-            utils::warning(&format!(
-                "Projects scan incomplete: {}; reason={}",
-                warning.path, warning.reason
-            ));
-        }
+    let recent = report
+        .candidates
+        .iter()
+        .filter(|candidate| candidate.status == projects::CandidateStatus::Recent)
+        .count();
+    let excluded = report
+        .candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.status == projects::CandidateStatus::Skipped
+                && candidate
+                    .reason
+                    .is_some_and(projects::CandidateReason::is_deterministic_exclusion)
+        })
+        .count();
+    if recent + excluded > 0 {
+        utils::info(&format!(
+            "{recent} recent artifacts retained; {excluded} safely excluded"
+        ));
+    }
+    for line in project_warning_lines(report, verbose) {
+        utils::warning(&line);
+    }
+    if !verbose && (recent + excluded > 0 || !report.warnings.is_empty()) {
+        utils::info("Use --verbose for details");
     }
 
     if report.status == projects::ProjectStatus::Ok
@@ -716,6 +735,49 @@ fn print_projects_report(report: &projects::ProjectsReport) {
     {
         utils::success("No stale project artifacts found");
     }
+}
+
+/// Collapse human warning chatter without changing the detailed JSON report.
+fn project_warning_lines(report: &projects::ProjectsReport, verbose: bool) -> Vec<String> {
+    let mut groups = std::collections::BTreeMap::<(PathBuf, String), Vec<&str>>::new();
+    for warning in &report.warnings {
+        if warning.reason == projects::CandidateReason::DeletionFailed
+            || (verbose
+                && report.candidates.iter().any(|candidate| {
+                    candidate.status == projects::CandidateStatus::Skipped
+                        && candidate.path == warning.path
+                        && candidate.reason == Some(warning.reason)
+                }))
+        {
+            continue;
+        }
+        let parent = std::path::Path::new(&warning.path)
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let paths = groups
+            .entry((parent.to_path_buf(), warning.reason.to_string()))
+            .or_default();
+        if !paths.contains(&warning.path.as_str()) {
+            paths.push(&warning.path);
+        }
+    }
+    let mut lines = Vec::new();
+    for ((parent, reason), paths) in groups {
+        if verbose || paths.len() == 1 {
+            for path in paths {
+                lines.push(format!("Projects scan incomplete: {path}; reason={reason}"));
+            }
+        } else {
+            let examples = paths.iter().take(3).copied().collect::<Vec<_>>().join(", ");
+            lines.push(format!(
+                "Projects scan incomplete: {}; reason={reason}; count={}; examples={examples}",
+                parent.display(),
+                paths.len()
+            ));
+        }
+    }
+    lines
 }
 
 /// Escape a string as a JSON string literal (including surrounding quotes).
@@ -886,6 +948,53 @@ mod tests {
     }
 
     // ── JSON string encoder ──
+
+    #[test]
+    fn project_warnings_group_siblings_and_bound_examples_without_losing_details() {
+        let mut report = projects::ProjectsReport {
+            root: "/fixture".to_string(),
+            min_age_days: 7,
+            status: projects::ProjectStatus::Incomplete,
+            candidates: Vec::new(),
+            warnings: Vec::new(),
+        };
+        for path in [
+            "repo/storage/app/1",
+            "repo/storage/app/2",
+            "repo/storage/app/3",
+            "repo/storage/app/4",
+            "repo/storage/app/5",
+            "repo/storage/app/1",
+            "repo/storage/application/1",
+        ] {
+            report.warnings.push(projects::ProjectWarning {
+                path: path.to_string(),
+                reason: projects::CandidateReason::Unreadable,
+            });
+        }
+        report.warnings.push(projects::ProjectWarning {
+            path: "repo/storage/app/1".to_string(),
+            reason: projects::CandidateReason::ChangedDuringScan,
+        });
+        let lines = project_warning_lines(&report, false);
+        assert_eq!(lines.len(), 3);
+        let grouped = lines.iter().find(|line| line.contains("count=5")).unwrap();
+        assert!(grouped.contains("repo/storage/app; reason=unreadable"));
+        assert!(grouped.contains("repo/storage/app/3"));
+        assert!(!grouped.contains("repo/storage/app/4"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("repo/storage/application/1; reason=unreadable")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("reason=changed_during_scan")));
+        assert_eq!(project_warning_lines(&report, true).len(), 7);
+        assert_eq!(
+            report.warnings.len(),
+            8,
+            "human grouping must not alter JSON records"
+        );
+    }
 
     #[test]
     fn test_json_string_escapes() {

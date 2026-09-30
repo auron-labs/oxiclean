@@ -94,6 +94,7 @@ pub enum CandidateReason {
     NewerThanThreshold,
     TrackedByGit,
     ArtifactGuardFailed,
+    Symlink,
     Unreadable,
     ChangedDuringScan,
     NestedMount,
@@ -111,6 +112,7 @@ impl fmt::Display for CandidateReason {
             Self::NewerThanThreshold => "newer_than_threshold",
             Self::TrackedByGit => "tracked_by_git",
             Self::ArtifactGuardFailed => "artifact_guard_failed",
+            Self::Symlink => "symlink",
             Self::Unreadable => "unreadable",
             Self::ChangedDuringScan => "changed_during_scan",
             Self::NestedMount => "nested_mount",
@@ -122,6 +124,15 @@ impl fmt::Display for CandidateReason {
             Self::CandidateDisappeared => "candidate_disappeared",
         };
         f.write_str(name)
+    }
+}
+
+impl CandidateReason {
+    pub(crate) fn is_deterministic_exclusion(self) -> bool {
+        matches!(
+            self,
+            Self::TrackedByGit | Self::ArtifactGuardFailed | Self::Symlink
+        )
     }
 }
 
@@ -547,6 +558,12 @@ fn evaluate_candidate(
         }
     };
 
+    if let Some(reason) = candidate.marker_error {
+        return skip_candidate(candidate, reason, true, root, warnings);
+    }
+    if metadata.file_type().is_symlink() {
+        return skip_candidate(candidate, CandidateReason::Symlink, false, root, warnings);
+    }
     if !metadata.file_type().is_dir() {
         return skip_candidate(
             candidate,
@@ -555,9 +572,6 @@ fn evaluate_candidate(
             root,
             warnings,
         );
-    }
-    if let Some(reason) = candidate.marker_error {
-        return skip_candidate(candidate, reason, true, root, warnings);
     }
     if candidate.project_marker.is_none() {
         return skip_candidate(
@@ -996,6 +1010,13 @@ fn inspect_entry(
 ) {
     let path = entry.path();
     let name = entry.file_name();
+    if VCS_ADMIN_DIRS
+        .iter()
+        .any(|directory| name.as_os_str() == OsStr::new(directory))
+        || prune_discovery_subtree(&path, root)
+    {
+        return;
+    }
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return,
@@ -1010,10 +1031,7 @@ fn inspect_entry(
         }
     };
 
-    if VCS_ADMIN_DIRS
-        .iter()
-        .any(|directory| name.as_os_str() == OsStr::new(directory))
-    {
+    if !metadata.file_type().is_dir() && !metadata.file_type().is_symlink() {
         return;
     }
 
@@ -1032,6 +1050,12 @@ fn inspect_entry(
                 Ok(marker) => (marker, None),
                 Err(reason) => (None, Some(reason)),
             };
+        // A known artifact basename is a traversal boundary, even without a
+        // supporting marker. Unrelated names are not report candidates, but
+        // uncertainty must still be evaluated and reported rather than hidden.
+        if project_marker.is_none() && marker_error.is_none() {
+            return;
+        }
         discovery.candidates.push(DiscoveredCandidate {
             path,
             project_marker,
@@ -1055,6 +1079,21 @@ fn inspect_entry(
     }
 
     walk_directory(&path, root, mounts, discovery);
+}
+
+/// Leave cache and bundled dependency trees untouched during project discovery.
+/// Only entries below the selected root are checked; activity assessment and
+/// final revalidation deliberately do not use this pruning policy.
+fn prune_discovery_subtree(path: &Path, root: &Path) -> bool {
+    let relative = match path.strip_prefix(root) {
+        Ok(relative) => relative,
+        Err(_) => return false,
+    };
+    matches!(
+        path.file_name().and_then(OsStr::to_str),
+        Some(".cache" | ".vscode-test" | "Pods")
+    ) || relative.ends_with("tmp/bun-cache")
+        || relative.ends_with(".tmp-go/gomodcache")
 }
 
 fn assess_activity_with(
@@ -1940,7 +1979,7 @@ mod tests {
         fs::create_dir_all(outer.join("target/nested/Cargo.toml")).unwrap();
 
         let discovery = discover(&root);
-        assert_eq!(discovery.candidates.len(), 3);
+        assert_eq!(discovery.candidates.len(), 2);
         assert_eq!(
             discovery
                 .candidates
@@ -1957,14 +1996,11 @@ mod tests {
                 .and_then(|candidate| candidate.project_marker.as_ref()),
             Some(&nested.join("Cargo.toml"))
         );
-        assert_eq!(
-            discovery
-                .candidates
-                .iter()
-                .find(|candidate| candidate.path == root.join("unknown/target"))
-                .and_then(|candidate| candidate.project_marker.as_ref()),
-            None
-        );
+        assert!(!discovery
+            .candidates
+            .iter()
+            .any(|candidate| candidate.path == root.join("unknown/target")));
+        assert!(root.join("unknown/target").exists());
         let _ = fs::remove_dir_all(root);
     }
 
@@ -2126,14 +2162,10 @@ mod tests {
         assert_eq!(marker(&markerless_build), None);
         assert_eq!(marker(&near_miss_cmake_build), None);
         assert_eq!(marker(&near_miss_meson_build), None);
-        assert_eq!(
-            discovery
-                .candidates
-                .iter()
-                .find(|candidate| candidate.path == meson_cxx)
-                .map(|candidate| candidate.family),
-            Some(CMAKE_FAMILY)
-        );
+        assert!(!discovery
+            .candidates
+            .iter()
+            .any(|candidate| candidate.path == meson_cxx));
 
         let _ = fs::remove_dir_all(root);
     }
@@ -2325,12 +2357,11 @@ mod tests {
         }
         for project in [solution, markerless, near_miss] {
             for artifact in ["bin", "obj"] {
-                let candidate = discovery
+                assert!(!discovery
                     .candidates
                     .iter()
-                    .find(|candidate| candidate.path == project.join(artifact))
-                    .unwrap_or_else(|| panic!("missing {}/{}", project.display(), artifact));
-                assert_eq!(candidate.project_marker, None);
+                    .any(|candidate| candidate.path == project.join(artifact)));
+                assert!(project.join(artifact).exists());
             }
         }
         let _ = fs::remove_dir_all(root);
@@ -2455,7 +2486,7 @@ mod tests {
     }
 
     #[test]
-    fn dotnet_nested_markers_own_artifacts_and_markerless_candidates_are_skipped() {
+    fn dotnet_nested_markers_own_artifacts_and_markerless_paths_are_pruned() {
         let root = temp_root("dotnet_nested_ownership");
         let outer = marker_project(&root, "outer", "App.csproj");
         let outer_bin = old_dotnet_artifact(&outer, "App.csproj", "bin", "App.dll");
@@ -2484,16 +2515,10 @@ mod tests {
         );
 
         let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
-        let markerless = report
+        assert!(!report
             .candidates
             .iter()
-            .find(|candidate| candidate.path == "markerless/bin")
-            .unwrap();
-        assert_eq!(markerless.status, CandidateStatus::Skipped);
-        assert_eq!(
-            markerless.reason,
-            Some(CandidateReason::ArtifactGuardFailed)
-        );
+            .any(|candidate| candidate.path == "markerless/bin"));
         assert_eq!(report.status, ProjectStatus::Ok);
         assert!(outer_bin.exists() && nested_obj.exists() && markerless_bin.exists());
         let _ = fs::remove_dir_all(root);
@@ -2545,22 +2570,16 @@ mod tests {
         let unowned_vendor = root.join("unowned/vendor");
         fs::create_dir_all(&unowned_vendor).unwrap();
         let discovery = discover(&root);
-        let candidate = discovery
+        assert!(!discovery
             .candidates
             .iter()
-            .find(|candidate| candidate.path == unowned_vendor)
-            .unwrap();
-        assert_eq!(candidate.family, COMPOSER_FAMILY);
-        assert_eq!(candidate.project_marker, None);
+            .any(|candidate| candidate.path == unowned_vendor));
 
         let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
-        let unowned = report
+        assert!(!report
             .candidates
             .iter()
-            .find(|candidate| candidate.path == "unowned/vendor")
-            .unwrap();
-        assert_eq!(unowned.status, CandidateStatus::Skipped);
-        assert_eq!(unowned.reason, Some(CandidateReason::ArtifactGuardFailed));
+            .any(|candidate| candidate.path == "unowned/vendor"));
         assert!(unowned_vendor.exists());
         let _ = fs::remove_dir_all(root);
     }
@@ -2772,13 +2791,13 @@ mod tests {
             "unowned/zig-out",
             "unowned/.build",
         ] {
-            let candidate = report
-                .candidates
-                .iter()
-                .find(|candidate| candidate.path == path)
-                .unwrap_or_else(|| panic!("missing candidate {path}"));
-            assert_eq!(candidate.status, CandidateStatus::Skipped);
-            assert_eq!(candidate.reason, Some(CandidateReason::ArtifactGuardFailed));
+            assert!(
+                !report
+                    .candidates
+                    .iter()
+                    .any(|candidate| candidate.path == path),
+                "unexpected candidate {path}"
+            );
             assert!(root.join(path).exists());
         }
         assert_eq!(
@@ -2900,16 +2919,13 @@ mod tests {
                 .iter()
                 .filter(|candidate| candidate.path == unowned_dist)
                 .count(),
-            1
+            0
         );
         let report = run_at(&ProjectsConfig::new(&root, 7, true), stale_now()).unwrap();
-        let unowned = report
+        assert!(!report
             .candidates
             .iter()
-            .find(|candidate| candidate.path == "dist")
-            .unwrap();
-        assert_eq!(unowned.status, CandidateStatus::Skipped);
-        assert_eq!(unowned.reason, Some(CandidateReason::ArtifactGuardFailed));
+            .any(|candidate| candidate.path == "dist"));
         assert!(unowned_dist.exists());
         let _ = fs::remove_dir_all(root);
     }
@@ -2978,6 +2994,68 @@ mod tests {
 
         let _ = fs::remove_dir_all(root);
         let _ = fs::remove_dir_all(outside);
+    }
+
+    #[test]
+    fn marker_lookup_uncertainty_is_not_hidden_by_a_symlink_exclusion() {
+        let root = temp_root("uncertain_link_marker");
+        let outside = temp_root("uncertain_link_target");
+        let link = root.join("target");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let mut warnings = Vec::new();
+        let candidate = evaluate_candidate(
+            DiscoveredCandidate {
+                path: link.clone(),
+                project_marker: None,
+                family: CARGO_FAMILY,
+                marker_error: Some(CandidateReason::Unreadable),
+            },
+            &root,
+            7,
+            Duration::from_secs(7 * 86400),
+            SystemTime::now(),
+            current_uid(),
+            &MountTable::load(),
+            &mut warnings,
+        );
+        assert_eq!(candidate.status, CandidateStatus::Skipped);
+        assert_eq!(candidate.reason, Some(CandidateReason::Unreadable));
+        assert_eq!(warnings.len(), 1);
+        assert_eq!(warnings[0].path, "target");
+        assert!(link.is_symlink() && outside.exists());
+        fs::remove_dir_all(root).unwrap();
+        fs::remove_dir_all(outside).unwrap();
+    }
+
+    #[test]
+    fn discovery_exclusions_do_not_hide_activity_inside_a_candidate() {
+        let root = temp_root("complete_activity");
+        let project = cargo_project(&root, "app");
+        let target = project.join("target");
+        let now = SystemTime::now();
+        let future = now + Duration::from_secs(86400);
+        for name in [
+            ".cache",
+            ".vscode-test",
+            "Pods",
+            "tmp/bun-cache",
+            ".tmp-go/gomodcache",
+        ] {
+            let directory = target.join(name);
+            fs::create_dir_all(&directory).unwrap();
+            let path = directory.join("recent");
+            fs::write(&path, b"recent").unwrap();
+            fs::File::open(path).unwrap().set_modified(future).unwrap();
+        }
+        let activity = assess_activity(&target);
+        assert!(
+            matches!(activity, FsState::Present(Activity { latest, bytes: 30 }) if latest == future)
+        );
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), now).unwrap();
+        assert_eq!(report.candidates.len(), 1);
+        assert_eq!(report.candidates[0].status, CandidateStatus::Recent);
+        assert!(target.join(".cache/recent").exists());
+        fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

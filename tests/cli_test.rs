@@ -528,6 +528,189 @@ fn test_skip_unknown_name_errors() {
 }
 
 #[test]
+fn test_projects_output_modes_summarize_non_actions_and_explain_symlinks() {
+    let root = temp_root("output_modes");
+    let project = cargo_project(&root, "app");
+    fs::create_dir(project.join("target")).unwrap();
+    let dotnet = marker_project(&root, "dotnet", "App.csproj");
+    fs::create_dir(dotnet.join("bin")).unwrap();
+    let linked = cargo_project(&root, "linked");
+    let outside = temp_root("linked_artifacts");
+    fs::write(outside.join("sentinel"), b"untouched").unwrap();
+    std::os::unix::fs::symlink(&outside, linked.join("target")).unwrap();
+
+    for mode in [None, Some("--quiet"), Some("--verbose"), Some("--json")] {
+        let mut command = oxiclean();
+        command.arg("--projects-root").arg(&root).arg("--dry-run");
+        if let Some(mode) = mode {
+            command.arg(mode);
+        }
+        let output = command.output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        match mode {
+            Some("--json") => {
+                let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+                assert_json_report_shape(&json);
+                let candidates = json["projects"]["candidates"].as_array().unwrap();
+                assert_eq!(candidates.len(), 3);
+                let linked = candidates
+                    .iter()
+                    .find(|c| c["path"] == "linked/target")
+                    .unwrap();
+                assert_eq!(linked["status"], "skipped");
+                assert_eq!(linked["reason"], "symlink");
+            }
+            Some("--verbose") => {
+                assert!(stdout.contains("app/target — retained"), "{stdout}");
+                assert!(stdout.contains("dotnet/bin — skipped"), "{stdout}");
+                assert!(
+                    stdout.contains("linked/target — skipped; reason=symlink"),
+                    "{stdout}"
+                );
+            }
+            _ => {
+                assert!(!stdout.contains("app/target"), "{stdout}");
+                assert!(!stdout.contains("dotnet/bin"), "{stdout}");
+                assert!(!stdout.contains("linked/target"), "{stdout}");
+                if mode.is_none() {
+                    assert!(
+                        stdout.contains("1 recent artifacts retained; 2 safely excluded"),
+                        "{stdout}"
+                    );
+                    assert!(stdout.contains("--verbose"), "{stdout}");
+                } else {
+                    assert!(!stdout.contains("safely excluded"), "{stdout}");
+                }
+            }
+        }
+    }
+    assert!(project.join("target").exists());
+    assert!(linked.join("target").is_symlink());
+    assert!(outside.join("sentinel").exists());
+    let output = oxiclean()
+        .arg("--projects-root")
+        .arg(&root)
+        .args(["--dry-run", "--quiet", "--verbose"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains("app/target"), "{stdout}");
+    assert!(!stdout.contains("linked/target"), "{stdout}");
+    fs::remove_dir_all(root).unwrap();
+    fs::remove_dir_all(outside).unwrap();
+}
+
+#[test]
+fn test_projects_prune_bundles_and_caches_but_keep_nested_and_hidden_projects() {
+    let root = temp_root("pruning");
+    let excluded = [
+        "app/.cache/android/gradle/caches/transforms/library",
+        "app/.vscode-test/Visual Studio Code.app/Contents/Resources/app",
+        "app/ios/Pods/hermes-engine/destroot",
+        "app/tmp/bun-cache/package@1.0.0",
+        "app/.tmp-go/gomodcache/package",
+    ];
+    for path in excluded {
+        let project = cargo_project(&root, path);
+        old_target(&project);
+    }
+    let kept = [
+        "app/nested",
+        "app/.hidden/project",
+        "app/.worktrees/feature",
+        "app/.references/project",
+        "app/tmp/project",
+        "app/storage/project",
+        "app/gomodcache/project",
+        "app/bun-cache/project",
+    ];
+    for path in kept {
+        old_target(&cargo_project(&root, path));
+    }
+    let source = cargo_project(&root, "source");
+    fs::create_dir_all(source.join("src/bin/nested/target")).unwrap();
+    fs::write(source.join("src/bin/nested/Cargo.toml"), "fixture").unwrap();
+    fs::write(source.join("build"), "source file").unwrap();
+
+    let output = oxiclean()
+        .arg("--projects-root")
+        .arg(&root)
+        .args(["--dry-run", "--json", "--verbose"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let candidates = json["projects"]["candidates"].as_array().unwrap();
+    assert_eq!(candidates.len(), kept.len());
+    for path in kept {
+        let expected = format!("{path}/target");
+        assert!(
+            candidates.iter().any(|c| c["path"] == expected),
+            "missing {expected}"
+        );
+        assert!(root.join(expected).exists());
+    }
+    for path in excluded {
+        assert!(root.join(path).join("target").exists());
+    }
+    assert!(source.join("src/bin/nested/target").exists());
+    assert!(source.join("build").exists());
+
+    // An explicitly selected cache directory is a traversal boundary, not an exclusion.
+    let output = oxiclean()
+        .arg("--projects-root")
+        .arg(root.join("app/.cache"))
+        .args(["--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(json["projects"]["candidates"].as_array().unwrap().len(), 1);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_projects_git_warnings_are_not_printed_twice() {
+    let root = temp_root("dedup_warnings");
+    let project = marker_project(&root, "app", "package.json");
+    old_artifact(&project, "dist");
+    old_artifact(&project, "node_modules");
+    for mode in [None, Some("--quiet"), Some("--verbose"), Some("--json")] {
+        let mut command = oxiclean();
+        command
+            .env("PATH", "/definitely-no-project-tools")
+            .arg("--projects-root")
+            .arg(&root)
+            .arg("--dry-run");
+        if let Some(mode) = mode {
+            command.arg(mode);
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.code(), Some(1));
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        if mode == Some("--json") {
+            let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            assert_eq!(json["projects"]["status"], "incomplete");
+            assert_eq!(json["projects"]["warnings"].as_array().unwrap().len(), 2);
+        } else if mode == Some("--verbose") {
+            assert_eq!(stdout.matches("git_check_failed").count(), 2, "{stdout}");
+            assert_eq!(stdout.matches("app/dist").count(), 1, "{stdout}");
+            assert_eq!(stdout.matches("app/node_modules").count(), 1, "{stdout}");
+        } else {
+            assert!(
+                stdout.contains("Projects scan incomplete: app; reason=git_check_failed; count=2"),
+                "{stdout}"
+            );
+            assert_eq!(stdout.matches("git_check_failed").count(), 1, "{stdout}");
+        }
+    }
+    assert!(project.join("dist").exists() && project.join("node_modules").exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn test_projects_dry_run_reports_nested_cargo_targets() {
     let root = temp_root("nested");
     let outer = cargo_project(&root, "outer");
@@ -766,14 +949,7 @@ fn test_projects_dotnet_markers_guards_json_dry_run_and_deletion() {
         assert_eq!(candidate["status"], "would_remove");
         assert!(candidate["reason"].is_null());
     }
-    for path in [
-        "invalid/bin",
-        "invalid/obj",
-        "solution/bin",
-        "solution/obj",
-        "markerless/bin",
-        "markerless/obj",
-    ] {
+    for path in ["invalid/bin", "invalid/obj"] {
         let candidate = candidates
             .iter()
             .find(|candidate| candidate["path"] == path)
@@ -781,7 +957,15 @@ fn test_projects_dotnet_markers_guards_json_dry_run_and_deletion() {
         assert_eq!(candidate["status"], "skipped");
         assert_eq!(candidate["reason"], "artifact_guard_failed");
     }
-    assert_eq!(candidates.len(), 12);
+    for path in [
+        "solution/bin",
+        "solution/obj",
+        "markerless/bin",
+        "markerless/obj",
+    ] {
+        assert!(!candidates.iter().any(|candidate| candidate["path"] == path));
+    }
+    assert_eq!(candidates.len(), 8);
     assert_eq!(
         json["operations"]["projects"],
         candidates
@@ -895,17 +1079,11 @@ fn test_projects_dotnet_nested_ownership_and_tracked_descendant() {
             .iter()
             .map(|candidate| candidate["path"].as_str().unwrap())
             .collect::<Vec<_>>(),
-        vec![
-            "markerless/bin",
-            "outer/bin",
-            "outer/nested/obj",
-            "tracked/bin",
-        ]
+        vec!["outer/bin", "outer/nested/obj", "tracked/bin",]
     );
-    assert_eq!(candidates[0]["reason"], "artifact_guard_failed");
+    assert_eq!(candidates[0]["status"], "would_remove");
     assert_eq!(candidates[1]["status"], "would_remove");
-    assert_eq!(candidates[2]["status"], "would_remove");
-    assert_eq!(candidates[3]["reason"], "tracked_by_git");
+    assert_eq!(candidates[2]["reason"], "tracked_by_git");
     assert!(outer_bin.exists() && nested_obj.exists() && markerless_bin.exists());
     let _ = fs::remove_dir_all(root);
 }
@@ -981,9 +1159,6 @@ fn test_projects_composer_gradle_terragrunt_json_order_and_deletion() {
         "mixed/nested-gradle/nested-terragrunt/.terragrunt-cache",
         "mixed/vendor",
         "terragrunt/.terragrunt-cache",
-        "unowned/.gradle",
-        "unowned/.terragrunt-cache",
-        "unowned/vendor",
     ];
     let output = oxiclean()
         .args([
@@ -1019,16 +1194,8 @@ fn test_projects_composer_gradle_terragrunt_json_order_and_deletion() {
     );
     for candidate in candidates.iter() {
         assert_candidate_shape(candidate);
-        if candidate["path"] == "unowned/.gradle"
-            || candidate["path"] == "unowned/.terragrunt-cache"
-            || candidate["path"] == "unowned/vendor"
-        {
-            assert_eq!(candidate["status"], "skipped");
-            assert_eq!(candidate["reason"], "artifact_guard_failed");
-        } else {
-            assert_eq!(candidate["status"], "would_remove");
-            assert!(candidate["reason"].is_null());
-        }
+        assert_eq!(candidate["status"], "would_remove");
+        assert!(candidate["reason"].is_null());
     }
     assert_eq!(
         json["operations"]["projects"],
@@ -1170,7 +1337,6 @@ fn test_projects_dart_zig_swift_nested_ownership_and_swift_only_build() {
     let nested_zig_out = old_artifact(&nested_zig, "zig-out");
     let expected_paths = [
         "outer/.dart_tool",
-        "outer/foreign/.build",
         "outer/nested/.dart_tool",
         "outer/nested/swift/.build",
         "outer/nested/zig/.zig-cache",
@@ -1197,17 +1363,12 @@ fn test_projects_dart_zig_swift_nested_ownership_and_swift_only_build() {
             .collect::<Vec<_>>(),
         expected_paths.to_vec()
     );
-    let foreign_candidate = candidates
+    assert!(!candidates
         .iter()
-        .find(|candidate| candidate["path"] == "outer/foreign/.build")
-        .unwrap();
-    assert_eq!(foreign_candidate["status"], "skipped");
-    assert_eq!(foreign_candidate["reason"], "artifact_guard_failed");
+        .any(|candidate| candidate["path"] == "outer/foreign/.build"));
     for candidate in candidates {
-        if candidate["path"] != "outer/foreign/.build" {
-            assert_eq!(candidate["status"], "would_remove");
-            assert!(candidate["reason"].is_null());
-        }
+        assert_eq!(candidate["status"], "would_remove");
+        assert!(candidate["reason"].is_null());
     }
     assert_eq!(
         json["operations"]["projects"],
@@ -1381,7 +1542,9 @@ fn test_projects_new_families_filesystem_uncertainty_is_quiet_and_preserved() {
             .unwrap()
             .to_string();
         assert!(
-            stdout.contains(&format!("{relative} — preserved; reason=unreadable")),
+            stdout.contains(&format!(
+                "Projects scan incomplete: {relative}; reason=unreadable"
+            )),
             "missing warning for {relative}. stdout was:\n{stdout}"
         );
         assert!(artifact.exists(), "dry-run must preserve {relative}");
@@ -1426,6 +1589,7 @@ fn test_projects_magic_path_is_literal() {
             root.to_str().unwrap(),
             "--projects-min-age",
             "7",
+            "--verbose",
         ])
         .output()
         .unwrap();
@@ -1692,7 +1856,6 @@ fn test_projects_cmake_meson_guarded_build_and_cxx_smoke() {
         ("cmake/.cxx", "would_remove"),
         ("cmake/build", "would_remove"),
         ("cmake/ordinary/build", "skipped"),
-        ("meson/.cxx", "skipped"),
         ("meson/build", "would_remove"),
     ] {
         let candidate = candidates
@@ -1706,7 +1869,10 @@ fn test_projects_cmake_meson_guarded_build_and_cxx_smoke() {
             assert!(candidate["reason"].is_null(), "{path}");
         }
     }
-    assert_eq!(candidates.len(), 5);
+    assert!(!candidates
+        .iter()
+        .any(|candidate| candidate["path"] == "meson/.cxx"));
+    assert_eq!(candidates.len(), 4);
     assert_eq!(
         json["operations"]["projects"],
         candidates
@@ -1862,24 +2028,8 @@ fn test_projects_mixed_monorepo_ownership_order_and_aggregate_contract() {
         "e-cmake/build",
         "e-cmake/meson/.cxx",
         "e-cmake/meson/build",
-        "f-meson/.cxx",
         "f-meson/build",
         "f-meson/unowned/build",
-        "g-preserved/solution-only/bin",
-        "g-preserved/solution-only/obj",
-        "g-preserved/unowned/.build",
-        "g-preserved/unowned/.dart_tool",
-        "g-preserved/unowned/.gradle",
-        "g-preserved/unowned/.terragrunt-cache",
-        "g-preserved/unowned/.zig-cache",
-        "g-preserved/unowned/bin",
-        "g-preserved/unowned/build",
-        "g-preserved/unowned/dist",
-        "g-preserved/unowned/node_modules",
-        "g-preserved/unowned/obj",
-        "g-preserved/unowned/target",
-        "g-preserved/unowned/vendor",
-        "g-preserved/unowned/zig-out",
         "h-after/target",
     ];
     let output = oxiclean()
@@ -1925,13 +2075,7 @@ fn test_projects_mixed_monorepo_ownership_order_and_aggregate_contract() {
     );
     for candidate in candidates {
         assert_candidate_shape(candidate);
-        if candidate["path"] == "f-meson/.cxx"
-            || candidate["path"] == "f-meson/unowned/build"
-            || candidate["path"]
-                .as_str()
-                .unwrap()
-                .starts_with("g-preserved/")
-        {
+        if candidate["path"] == "f-meson/unowned/build" {
             assert_eq!(candidate["status"], "skipped", "{}", candidate["path"]);
             assert_eq!(candidate["reason"], "artifact_guard_failed");
         } else {

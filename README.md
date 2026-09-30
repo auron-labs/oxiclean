@@ -134,6 +134,13 @@ $ oxiclean -A -y
   `zig-out`, and `.build` directories without their exact supporting marker are
   preserved; `.build` is Swift-only. Markerless `bin` and `obj` directories are
   also preserved.
+- Discovery leaves `.cache`, `.vscode-test`, and `Pods` subtrees untouched, along
+  with the exact local cache layouts `tmp/bun-cache` and `.tmp-go/gomodcache`.
+  These exclusions apply below the explicitly selected root, not to the root
+  itself. Other hidden directories, `.worktrees`, `.references`, `tmp`, and
+  `storage` remain traversable. Artifact-shaped directories without supporting
+  markers are preserved and pruned without becoming report candidates; ordinary
+  files with artifact names are ignored.
 - Only artifacts older than `--projects-min-age` are eligible; the default is 7
   complete days
 
@@ -445,6 +452,19 @@ Composer, Gradle, Terragrunt, Dart, Zig, and Swift use only their exact markers
 for their listed artifact families. In particular, `.build` is claimed only by
 `Package.swift`; unowned names are preserved. Uncertain descendants are
 preserved and reported instead of being forcefully removed.
+
+Project output lists actions and deletion failures by default, with counts for
+recent artifacts and safe exclusions. Repeated scan warnings are grouped by
+containing directory and reason, showing up to three example paths, and candidate
+failures are not printed twice. `--verbose` shows individual retained, skipped,
+and preserved candidates and every unique traversal warning. `--quiet` keeps
+actions, no-op results, and warning summaries but hides counts and hints.
+`--json` still emits exactly one object with all evaluated candidate and warning
+records; discovery-pruned paths are not candidates. Symlink artifacts with
+supporting markers use the deterministic `skipped` reason `symlink` and are never
+followed or deleted. Incomplete scans still exit 1 in every output mode.
+See [the project discovery and reporting policy](docs/projects-cleanup.md) for
+the exact boundaries and regression requirements.
 
 **HDD warning.** If your root filesystem lives on a spinning disk, you'll see a heads-up at startup that cleanup may take a while. Reading directory sizes on an HDD with millions of small files (looking at you, `~/.cargo/registry`) is genuinely slow. Not a bug, just physics.
 
