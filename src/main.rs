@@ -9,7 +9,7 @@ use clap::{CommandFactory, Parser};
 use clap_complete::aot::{generate, Shell};
 use colored::Colorize;
 use std::path::PathBuf;
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 use crate::detect::{AurHelper, DiskType, Distro, Privilege};
 
@@ -341,13 +341,13 @@ fn main() {
     };
 
     let projects_root = if ops.projects {
-        match projects::resolve_projects_root(
-            cli.projects_root
-                .as_deref()
-                .expect("projects operation requires a projects root"),
-        ) {
+        let requested_root = cli
+            .projects_root
+            .as_deref()
+            .expect("projects operation requires a projects root");
+        match projects::resolve_projects_root(requested_root) {
             Ok(root) => Some(root),
-            Err(error) => exit_user_error(&error.to_string(), cli.json),
+            Err(error) => exit_invalid_projects_root(&error, requested_root, &cli),
         }
     } else {
         None
@@ -589,7 +589,7 @@ fn main() {
     let elapsed = timer.elapsed();
     if cli.json {
         print_json_report(
-            &sys,
+            sys.distro.name(),
             cli.dry_run,
             cli.deep,
             total_freed,
@@ -642,6 +642,40 @@ fn exit_user_error(message: &str, json: bool) -> ! {
         println!("{{\"error\":{}}}", json_string(message));
     } else {
         utils::error(message);
+    }
+    std::process::exit(2);
+}
+
+fn exit_invalid_projects_root(
+    error: &projects::ProjectsError,
+    requested_root: &std::path::Path,
+    cli: &Cli,
+) -> ! {
+    if cli.json {
+        // A rejected root has no canonical value. Preserve the user-supplied
+        // context explicitly rather than presenting it as successfully
+        // validated, and use the existing incomplete-scan report vocabulary.
+        let report = projects::ProjectsReport {
+            root: requested_root.to_string_lossy().into_owned(),
+            min_age_days: cli.projects_min_age,
+            status: projects::ProjectStatus::Incomplete,
+            candidates: Vec::new(),
+            warnings: vec![projects::ProjectWarning {
+                path: ".".to_string(),
+                reason: projects::CandidateReason::IncompleteScan,
+            }],
+        };
+        print_json_report(
+            detect::distro().name(),
+            cli.dry_run,
+            cli.deep,
+            0,
+            Duration::ZERO,
+            &[("projects", 0)],
+            Some(&report),
+        );
+    } else {
+        utils::error(&error.to_string());
     }
     std::process::exit(2);
 }
@@ -803,7 +837,7 @@ fn json_string(s: &str) -> String {
 /// Emit the single machine-readable JSON object for `--json`. One line, valid
 /// JSON, nothing else on stdout — safe to pipe into `jq`.
 fn print_json_report(
-    sys: &SystemInfo,
+    distro: &str,
     dry_run: bool,
     deep: bool,
     total_freed: u64,
@@ -817,7 +851,7 @@ fn print_json_report(
         .collect::<std::collections::BTreeMap<_, _>>();
     let report = serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
-        "distro": sys.distro.name(),
+        "distro": distro,
         "dry_run": dry_run,
         "deep": deep,
         "operations": operations,

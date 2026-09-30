@@ -315,7 +315,10 @@ incomplete project scan or failed deletion; and 2 for invalid arguments or an
 invalid projects root. A project failure still produces the complete project
 object in `--json` before exit 1. Native Clap parse, dependency, value, and
 conflict errors happen before the JSON contract begins, use Clap's normal
-stderr output, and exit 2.
+stderr output, and exit 2. A parsed invalid projects root exits 2 with the full
+JSON report; its `projects.root` contains the requested input (lossily rendered
+if needed) rather than a canonical path, and its warning reports
+`incomplete_scan` because validation did not produce a canonical root.
 
 ### Cleaning dev tool caches
 

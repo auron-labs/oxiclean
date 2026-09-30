@@ -175,6 +175,51 @@ fn assert_warning_shape(warning: &serde_json::Value) {
     assert!(warning["reason"].is_string());
 }
 
+fn assert_invalid_projects_root_json(root: &Path, extra_args: &[&str], home: Option<&Path>) {
+    let mut command = oxiclean();
+    if let Some(home) = home {
+        command.env("HOME", home);
+    }
+    let output = command
+        .arg("--projects-root")
+        .arg(root)
+        .args(["--dry-run", "--json"])
+        .args(extra_args)
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(2));
+    assert!(
+        output.stderr.is_empty(),
+        "JSON mode must not emit diagnostics or helper chatter. stderr was:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
+    assert!(
+        !stdout.contains('\u{1b}'),
+        "JSON must not contain ANSI: {stdout}"
+    );
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("expected full JSON report ({error}):\n{stdout}"));
+    assert_json_report_shape(&json);
+    assert_eq!(json["dry_run"], true);
+    assert_eq!(json["total_freed_bytes"], 0);
+    assert_eq!(json["operations"], serde_json::json!({"projects": 0}));
+    assert_json_keys(&json["operations"], &["projects"]);
+
+    let projects = &json["projects"];
+    assert_projects_shape(projects);
+    assert_eq!(projects["root"], root.to_string_lossy().as_ref());
+    assert_eq!(projects["min_age_days"], 7);
+    assert_eq!(projects["status"], "incomplete");
+    assert!(projects["candidates"].as_array().unwrap().is_empty());
+    assert_eq!(projects["warnings"].as_array().unwrap().len(), 1);
+    assert_warning_shape(&projects["warnings"][0]);
+    assert_eq!(projects["warnings"][0]["path"], ".");
+    assert_eq!(projects["warnings"][0]["reason"], "incomplete_scan");
+}
+
 #[test]
 fn test_help_flag() {
     let output = oxiclean().arg("--help").output().unwrap();
@@ -1791,6 +1836,25 @@ fn test_projects_argument_and_root_validation_exit_two() {
         .unwrap();
     assert_eq!(invalid_root.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&invalid_root.stdout).contains("invalid projects root"));
+}
+
+#[test]
+fn test_invalid_projects_roots_emit_full_json_report_without_running_other_operations() {
+    let root = temp_root("invalid_root_json");
+    let missing = root.join("missing");
+    // Even a combined --all invocation must stop at root validation, before
+    // any system cleanup or privilege-acquisition path can run.
+    assert_invalid_projects_root_json(&missing, &["--all", "--verbose"], None);
+
+    let not_a_directory = root.join("not-a-directory");
+    fs::write(&not_a_directory, "fixture").unwrap();
+    assert_invalid_projects_root_json(&not_a_directory, &[], None);
+
+    let protected_home = root.join("protected-home");
+    fs::create_dir(&protected_home).unwrap();
+    assert_invalid_projects_root_json(&protected_home, &[], Some(&protected_home));
+
+    let _ = fs::remove_dir_all(root);
 }
 
 #[test]
