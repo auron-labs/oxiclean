@@ -83,9 +83,25 @@ $ oxiclean -A -y
 - Snap disabled revisions
 - Systemd journal logs
 - Trash
+- `/tmp` — regular files with an access time at least 24 hours old, and stale empty directories
 - Crash dumps — systemd-coredump and Apport reports (they can hold passwords/keys
   from the crashed process, so clearing them is a small privacy win too)
 - Nix garbage collection — works on any distro that has `/nix/store`, not just NixOS
+
+The `/tmp` cleaner removes regular files whose recorded access time is at least
+24 hours old. Afterward, it removes only empty directories, deepest first, when
+their access and modification times captured before scanning are both at least
+24 hours old. Directories with remaining or inaccessible/skipped contents stay,
+and `/tmp` itself is never removed. Dry runs report counts for selected files
+and eligible directories; directory details include those that would become
+empty after selected files are removed. Symlinks, sockets, and other special
+files are kept, and directories on another device are not traversed. It runs as
+the invoking account, without a helper or automatic privilege escalation;
+unreadable paths and deletion failures are reported. Reading directories during
+a scan, including `--dry-run`, can update their access times, so a later run may
+keep directories selected by an earlier preview. Access times depend on
+filesystem mount options such as `relatime` or `noatime` and may not reliably
+reflect actual recent use, so this is not a guarantee that a file is inactive.
 
 **Dev tool caches** (opt-in with `--dev`, not part of `--all`):
 - Node ecosystem: npm, yarn (classic + berry), pnpm, bun, deno
@@ -239,6 +255,7 @@ oxiclean --packages --orphans
 oxiclean --journal
 oxiclean --flatpak --snap
 oxiclean --coredumps           # just clear saved crash dumps
+oxiclean --tmp --dry-run       # preview stale files and eligible empty directories
 ```
 
 For project artifacts, pass a single projects root. The root must be an existing
@@ -292,6 +309,9 @@ alongside `--all`):
 oxiclean --all --skip packages         # everything but the package cache
 oxiclean --all --skip journal,orphans  # keep logs and orphaned packages
 ```
+
+Valid names are `cache`, `packages`, `orphans`, `aur`, `flatpak`, `snap`,
+`journal`, `trash`, `coredumps`, and `tmp`.
 
 For scripts and cron, `--json` prints a single machine-readable line instead of
 the human report — no banner, no colors, no prompts. `--verbose` cannot add
@@ -376,6 +396,7 @@ Options:
   -j, --journal                      Vacuum systemd journal logs
   -t, --trash                        Empty trash
   -C, --coredumps                    Clear crash dumps (systemd-coredump & Apport)
+      --tmp                          Clean stale files and empty directories in /tmp (24 hours)
   -D, --dev                          Clean dev-tool caches (npm, cargo, pip, ...)
   -T, --trim                         TRIM SSD/NVMe filesystems (not in --all)
    -A, --all                          Run all system cleanup operations (not projects/dev/trim)
@@ -579,9 +600,11 @@ they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
 `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never
 selecting a HuggingFace/torch model cache for deletion, and never claiming a
 model can be cleaned with `--dev` (it can't); `--all` never enabling
-`--dev`/`--trim` or project cleanup; project roots,
-CMake/Meson/Cargo/Node/Python/.NET/Composer/Gradle/Terragrunt/Dart/Zig/Swift
-ownership, exact artifact allowlists, shared `dist` mapping, guarded
+`--dev`/`--trim` or project cleanup; `/tmp` access-age, directory-age,
+empty-only cleanup, dry-run, symlink-preservation, and low-FD traversal tests;
+project roots and CMake/Meson/Cargo/Node/Python/
+.NET/Composer/Gradle/Terragrunt/Dart/Zig/Swift ownership, exact artifact allowlists,
+shared `dist` mapping, guarded
 .NET `bin`/`obj` and CMake/Meson `build`, CMake-only `.cxx`,
 solution-file exclusion, Swift-only `.build`, relative
 reports, dry-runs, recent artifacts, quiet output, JSON status, and no-privilege

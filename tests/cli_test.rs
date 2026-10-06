@@ -418,6 +418,29 @@ fn test_json_output_has_no_banner_or_color() {
 }
 
 #[test]
+fn test_tmp_dry_run_json_reports_only_tmp_without_chatter() {
+    let output = oxiclean()
+        .args(["--tmp", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        output.stderr.is_empty(),
+        "tmp JSON dry-run must not emit helper or prompt chatter: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|error| panic!("expected one JSON report ({error}):\n{stdout}"));
+    assert_json_report_shape(&report);
+    assert_eq!(report["dry_run"], true);
+    assert_eq!(report["operations"], serde_json::json!({"tmp": 0}));
+    assert_eq!(report["total_freed_bytes"], 0);
+}
+
+#[test]
 fn test_update_json_conflict_exits_two() {
     let output = oxiclean().args(["--update", "--json"]).output().unwrap();
     assert_eq!(output.status.code(), Some(2));
@@ -2100,7 +2123,7 @@ fn test_projects_mixed_monorepo_ownership_order_and_aggregate_contract() {
         .args([
             "--all",
             "--skip",
-            "cache,packages,orphans,aur,flatpak,snap,journal,trash,coredumps",
+            "cache,packages,orphans,aur,flatpak,snap,journal,trash,coredumps,tmp",
             "--projects-root",
             root.to_str().unwrap(),
             "--projects-min-age",

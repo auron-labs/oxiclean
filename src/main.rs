@@ -2,6 +2,7 @@ mod clean;
 mod detect;
 mod dev;
 pub mod projects;
+mod tmp;
 mod update;
 mod utils;
 
@@ -108,6 +109,10 @@ struct Cli {
     #[arg(short = 'C', long)]
     coredumps: bool,
 
+    /// Clean stale files and empty directories in /tmp (24 hours)
+    #[arg(long)]
+    tmp: bool,
+
     /// Clean dev-tool caches (npm, pnpm, yarn, bun, deno, pip, uv, poetry,
     /// cargo, go, gradle, maven, composer, gem). Safe by default — caches
     /// that trigger re-downloads need --deep.
@@ -125,7 +130,7 @@ struct Cli {
     all: bool,
 
     /// Skip specific operations when using --all (comma-separated). Valid names:
-    /// cache, packages, orphans, aur, flatpak, snap, journal, trash, coredumps.
+    /// cache, packages, orphans, aur, flatpak, snap, journal, trash, coredumps, tmp.
     /// Only meaningful together with --all; using it otherwise is an error.
     #[arg(long, value_name = "OPS", value_delimiter = ',')]
     skip: Vec<String>,
@@ -211,6 +216,7 @@ struct Ops {
     journal: bool,
     trash: bool,
     coredumps: bool,
+    tmp: bool,
     dev: bool,
     trim: bool,
     projects: bool,
@@ -229,6 +235,7 @@ const SKIPPABLE_OPS: &[&str] = &[
     "journal",
     "trash",
     "coredumps",
+    "tmp",
 ];
 
 impl Ops {
@@ -264,6 +271,7 @@ impl Ops {
             journal: (cli.all || cli.journal) && !skipped("journal"),
             trash: (cli.all || cli.trash) && !skipped("trash"),
             coredumps: (cli.all || cli.coredumps) && !skipped("coredumps"),
+            tmp: (cli.all || cli.tmp) && !skipped("tmp"),
             // --dev and --trim are opt-in ONLY: --all must never enable them.
             // Dev caches carry re-download/rebuild costs, and --trim is SSD
             // maintenance rather than cache cleanup.
@@ -284,6 +292,7 @@ impl Ops {
             || self.journal
             || self.trash
             || self.coredumps
+            || self.tmp
             || self.dev
             || self.trim
             || self.projects
@@ -553,6 +562,11 @@ fn main() {
     if ops.coredumps {
         let f = clean::coredumps(cli.dry_run);
         record("coredumps", f, &mut total_freed, &mut results);
+    }
+
+    if ops.tmp {
+        let f = tmp::run(cli.dry_run);
+        record("tmp", f, &mut total_freed, &mut results);
     }
 
     if ops.dev {
@@ -883,6 +897,7 @@ mod tests {
         assert!(ops.cache && ops.packages && ops.orphans && ops.aur);
         assert!(ops.flatpak && ops.snap && ops.journal && ops.trash);
         assert!(ops.coredumps, "--all must include crash-dump cleanup");
+        assert!(ops.tmp, "--all must include temporary-file cleanup");
         // The two opt-in-only operations must stay OFF. This is the guard that
         // stops a well-meaning `cli.all || cli.dev` regression from silently
         // wiping dev caches (and re-download-heavy model caches) on --all.
@@ -901,6 +916,18 @@ mod tests {
     }
 
     #[test]
+    fn test_tmp_is_explicit_and_needs_no_privileges() {
+        let ops = Ops::resolve(&parse(&["oxiclean", "--tmp"])).unwrap();
+        assert!(ops.tmp);
+        assert!(ops.any());
+        assert!(
+            !ops.needs_sudo(),
+            "temporary-file cleanup must not acquire privileges"
+        );
+        assert!(!ops.cache && !ops.packages && !ops.dev && !ops.trim);
+    }
+
+    #[test]
     fn test_no_flags_is_empty() {
         let ops = Ops::resolve(&parse(&["oxiclean"])).unwrap();
         assert!(!ops.any());
@@ -910,11 +937,17 @@ mod tests {
 
     #[test]
     fn test_skip_subtracts_from_all() {
-        let ops =
-            Ops::resolve(&parse(&["oxiclean", "--all", "--skip", "packages,journal"])).unwrap();
+        let ops = Ops::resolve(&parse(&[
+            "oxiclean",
+            "--all",
+            "--skip",
+            "packages,journal,tmp",
+        ]))
+        .unwrap();
         // Skipped ones are off...
         assert!(!ops.packages, "packages must be skipped");
         assert!(!ops.journal, "journal must be skipped");
+        assert!(!ops.tmp, "tmp must be skipped");
         // ...everything else --all provides stays on.
         assert!(ops.cache && ops.orphans && ops.trash && ops.coredumps);
     }
