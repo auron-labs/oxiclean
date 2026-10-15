@@ -1,12 +1,15 @@
 use colored::Colorize;
 use std::env;
+use std::ffi::OsStr;
 use std::fs;
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::detect::Privilege;
 
@@ -327,14 +330,161 @@ pub fn sudo(cmd: &str, args: &[&str]) -> bool {
     elevate(current_privilege(), cmd, args)
 }
 
-/// Capture stdout of a command (returns output regardless of exit code).
-///
-/// Not restricted to [`TRUSTED_BIN_DIRS`], because `--dev` drives tools that
-/// legitimately live in the user's home: rustup puts `cargo` in `~/.cargo/bin`,
-/// and the `uv`/`deno`/`pnpm`/`bun` installers default to `~/.local/bin`. Those
-/// run with the caller's own privileges against the caller's own cache, so a
-/// binary they control is not an escalation. Privileged callers use
-/// [`capture_trusted`].
+pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+pub const OWNER_TIMEOUT: Duration = Duration::from_secs(120);
+
+struct UserCommandOutput {
+    success: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+unsafe extern "C" {
+    fn kill(pid: i32, signal: i32) -> i32;
+}
+
+fn resolve_user(cmd: &str) -> Option<PathBuf> {
+    let executable = |path: &Path| {
+        fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    if cmd.starts_with('/') {
+        let path = PathBuf::from(cmd);
+        return executable(&path).then_some(path);
+    }
+    if cmd.contains('/') {
+        return None;
+    }
+    let paths = env::var_os("PATH")?;
+    let current_dir = env::current_dir().ok()?;
+    env::split_paths(&paths)
+        .map(|dir| dir.join(cmd))
+        .map(|path| {
+            if path.is_absolute() {
+                path
+            } else {
+                current_dir.join(path)
+            }
+        })
+        .find(|path| executable(path))
+}
+
+fn kill_user_process_group(child: &mut std::process::Child) {
+    // `process_group(0)` makes the child's pid its pgid; negative pid targets
+    // that entire group. Linux pids fit i32 and kill(2) accepts -pgid/SIGKILL.
+    unsafe {
+        let _ = kill(-(child.id() as i32), 9);
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
+fn run_user_command(
+    cmd: &str,
+    args: &[&str],
+    timeout: Duration,
+    envs: &[(&str, &Path)],
+) -> Option<UserCommandOutput> {
+    let target = resolve_user(cmd)?;
+    let inherited_path = env::var_os("PATH")?;
+    let mut command = Command::new(target);
+    command
+        .args(args)
+        .envs(envs.iter().copied())
+        .env("PATH", inherited_path)
+        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "0")
+        .current_dir("/")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .process_group(0);
+
+    let mut child = command.spawn().ok()?;
+    let mut stdout = child.stdout.take()?;
+    let mut stderr = child.stderr.take()?;
+    let (stdout_sender, stdout_receiver) = std::sync::mpsc::channel();
+    let (stderr_sender, stderr_receiver) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stdout_sender.send(stdout.read_to_end(&mut bytes).map(|_| bytes));
+    });
+    std::thread::spawn(move || {
+        let mut bytes = Vec::new();
+        let _ = stderr_sender.send(stderr.read_to_end(&mut bytes).map(|_| bytes));
+    });
+
+    let deadline = Instant::now() + timeout;
+    let mut status = None;
+    let mut stdout = None;
+    let mut stderr = None;
+    loop {
+        if status.is_none() {
+            match child.try_wait() {
+                Ok(result) => status = result,
+                Err(_) => {
+                    kill_user_process_group(&mut child);
+                    return None;
+                }
+            }
+        }
+        if stdout.is_none() {
+            match stdout_receiver.try_recv() {
+                Ok(Ok(bytes)) => stdout = Some(bytes),
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    kill_user_process_group(&mut child);
+                    return None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if stderr.is_none() {
+            match stderr_receiver.try_recv() {
+                Ok(Ok(bytes)) => stderr = Some(bytes),
+                Ok(Err(_)) | Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    kill_user_process_group(&mut child);
+                    return None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if status.is_some() && stdout.is_some() && stderr.is_some() {
+            return Some(UserCommandOutput {
+                success: status.take().expect("checked status").success(),
+                stdout: stdout.take().expect("checked stdout"),
+                stderr: stderr.take().expect("checked stderr"),
+            });
+        }
+        if Instant::now() >= deadline {
+            kill_user_process_group(&mut child);
+            return None;
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// Capture a bounded, unprivileged command found on the inherited user PATH.
+pub fn capture_user(cmd: &str, args: &[&str], timeout: Duration) -> Option<String> {
+    run_user_command(cmd, args, timeout, &[])
+        .filter(|output| output.success)
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
+}
+
+/// Run a bounded user command without allowing its normal chatter into reports.
+pub fn run_quiet_user(cmd: &str, args: &[&str], timeout: Duration, envs: &[(&str, &Path)]) -> bool {
+    let Some(output) = run_user_command(cmd, args, timeout, envs) else {
+        return false;
+    };
+    if is_verbose() && !is_json() {
+        let _ = io::stdout().write_all(&output.stdout);
+        let _ = io::stderr().write_all(&output.stderr);
+    } else if !output.success {
+        replay_stderr(&output.stderr);
+    }
+    output.success
+}
+
+/// Legacy capture helper with a hardened child PATH. Returns output regardless
+/// of exit status; user-installed dev tools use [`capture_user`] instead.
 pub fn capture(cmd: &str, args: &[&str]) -> Option<String> {
     harden_env(Command::new(cmd).args(args))
         .stderr(Stdio::null())
@@ -372,6 +522,114 @@ pub fn which(cmd: &str) -> bool {
 /// branch (e.g. a planted `dnf`) that then refuses to execute.
 pub fn which_trusted(cmd: &str) -> bool {
     resolve_trusted(cmd).is_some()
+}
+
+/// Exact process attributes that make a cache unsafe to clean. `under` roots
+/// must already have been validated by the caller.
+pub struct ProcessMatcher<'a> {
+    pub names: &'a [&'a str],
+    pub argv: &'a [&'a str],
+    pub under: &'a [PathBuf],
+}
+
+/// Check same-effective-uid processes without spawning `pgrep`.
+pub fn process_running(matcher: &ProcessMatcher<'_>) -> Option<bool> {
+    process_running_at(matcher, Path::new("/proc"))
+}
+
+fn process_running_at(matcher: &ProcessMatcher<'_>, proc_root: &Path) -> Option<bool> {
+    let processes = fs::read_dir(proc_root).ok()?;
+    let effective_uid = effective_uid_at(proc_root)?;
+
+    for process in processes {
+        let process = match process {
+            Ok(process) => process,
+            Err(error) if process_disappeared(&error) => continue,
+            Err(_) => return None,
+        };
+        if process
+            .file_name()
+            .as_bytes()
+            .iter()
+            .any(|byte| !byte.is_ascii_digit())
+        {
+            continue;
+        }
+        let process = process.path();
+        let status = match fs::read_to_string(process.join("status")) {
+            Ok(status) => status,
+            Err(error) if process_disappeared(&error) => continue,
+            Err(_) => return None,
+        };
+        let uid = uid_from_status(&status)?;
+        if uid != effective_uid {
+            continue;
+        }
+
+        let comm = match fs::read(process.join("comm")) {
+            Ok(comm) => comm,
+            Err(error) if process_disappeared(&error) => continue,
+            Err(_) => return None,
+        };
+        let comm_matches = {
+            let comm = comm.strip_suffix(b"\n").unwrap_or(&comm);
+            matcher.names.iter().any(|name| {
+                let name = name.as_bytes();
+                comm == &name[..name.len().min(15)]
+            })
+        };
+        if comm_matches {
+            return Some(true);
+        }
+
+        let cmdline = match fs::read(process.join("cmdline")) {
+            Ok(cmdline) => cmdline,
+            Err(error) if process_disappeared(&error) => continue,
+            Err(_) => return None,
+        };
+        let mut args: Vec<&[u8]> = cmdline.split(|byte| *byte == 0).collect();
+        if args.last() == Some(&&b""[..]) {
+            args.pop();
+        }
+        let basename_matches = args.iter().take(2).any(|arg| {
+            Path::new(OsStr::from_bytes(arg))
+                .file_name()
+                .is_some_and(|basename| {
+                    matcher
+                        .names
+                        .iter()
+                        .any(|name| basename.as_bytes() == name.as_bytes())
+                })
+        });
+        let argv_matches = args.iter().any(|arg| {
+            matcher
+                .argv
+                .iter()
+                .any(|expected| *arg == expected.as_bytes())
+        });
+        let token_under_root = args.iter().any(|arg| {
+            let path = Path::new(OsStr::from_bytes(arg));
+            matcher.under.iter().any(|root| path.starts_with(root))
+        });
+        if basename_matches || argv_matches || token_under_root {
+            return Some(true);
+        }
+        if !matcher.under.is_empty() {
+            match fs::read_link(process.join("cwd")) {
+                Ok(cwd) if matcher.under.iter().any(|root| cwd.starts_with(root)) => {
+                    return Some(true)
+                }
+                Ok(_) => {}
+                Err(error) if process_disappeared(&error) => continue,
+                Err(_) => return None,
+            }
+        }
+    }
+    Some(false)
+}
+
+fn process_disappeared(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::NotFound || error.raw_os_error() == Some(3)
 }
 
 /// Check if running as root (uid 0)
@@ -876,7 +1134,15 @@ fn inspect_path_without_symlinks(path: &Path) -> Result<bool, UserCacheRootReaso
 }
 
 fn effective_uid() -> Option<u32> {
-    let status = fs::read_to_string("/proc/self/status").ok()?;
+    effective_uid_at(Path::new("/proc"))
+}
+
+fn effective_uid_at(proc_root: &Path) -> Option<u32> {
+    let status = fs::read_to_string(proc_root.join("self/status")).ok()?;
+    uid_from_status(&status)
+}
+
+fn uid_from_status(status: &str) -> Option<u32> {
     status.lines().find_map(|line| {
         line.strip_prefix("Uid:")?
             .split_whitespace()
@@ -1038,10 +1304,13 @@ pub fn detail(msg: &str) {
 mod tests {
     use super::*;
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::Mutex;
 
     static NEXT_CACHE_ROOT: AtomicU64 = AtomicU64::new(0);
+    static USER_COMMAND_ENV: Mutex<()> = Mutex::new(());
 
     fn cache_root_fixture() -> (PathBuf, PathBuf, PathBuf) {
         let id = NEXT_CACHE_ROOT.fetch_add(1, Ordering::Relaxed);
@@ -1083,6 +1352,323 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_user_commands_use_path_environment_root_cwd_and_timeout() {
+        let _lock = USER_COMMAND_ENV.lock().unwrap();
+        let dir =
+            std::env::temp_dir().join(format!("oxiclean_user_command_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let tool = dir.join("oxiclean-fake-user-tool");
+        fs::write(
+            &tool,
+            r#"#!/bin/sh
+case "$1" in
+  env) printf '%s\n%s\n%s\n' "$PATH" "$PWD" "$COREPACK_ENABLE_DOWNLOAD_PROMPT" ;;
+  injected) printf '%s' "$CUSTOM_PATH" > "$OUTPUT_FILE" ;;
+  pinned) printf '%s\n%s\n' "$PATH" "$COREPACK_ENABLE_DOWNLOAD_PROMPT" > "$OUTPUT_FILE" ;;
+  large) i=0; while [ "$i" -lt 20000 ]; do printf '0123456789abcdef'; i=$((i + 1)); done ;;
+  timeout) sleep 5 & echo "$$ $!" > "$PID_FILE"; wait ;;
+  holdpipe) sleep 5 & ;;
+  fail) printf 'invalid probe output'; exit 7 ;;
+esac
+"#,
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&tool).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&tool, permissions).unwrap();
+
+        let old_path = std::env::var_os("PATH");
+        let mut relative_dir = PathBuf::new();
+        for _ in std::env::current_dir().unwrap().components().skip(1) {
+            relative_dir.push("..");
+        }
+        relative_dir.push(dir.strip_prefix("/").unwrap());
+        assert!(!relative_dir.is_absolute());
+        let mut paths = vec![relative_dir];
+        if let Some(old) = &old_path {
+            paths.extend(std::env::split_paths(old));
+        }
+        let inherited_path = std::env::join_paths(paths).unwrap();
+        std::env::set_var("PATH", &inherited_path);
+        let old_corepack = std::env::var_os("COREPACK_ENABLE_DOWNLOAD_PROMPT");
+        std::env::set_var("COREPACK_ENABLE_DOWNLOAD_PROMPT", "1");
+
+        let environment =
+            capture_user("oxiclean-fake-user-tool", &["env"], Duration::from_secs(1)).unwrap();
+        assert_eq!(
+            environment.lines().collect::<Vec<_>>(),
+            [inherited_path.to_str().unwrap(), "/", "0"]
+        );
+
+        let output_file = dir.join("injected");
+        assert!(run_quiet_user(
+            "oxiclean-fake-user-tool",
+            &["injected"],
+            Duration::from_secs(1),
+            &[
+                ("CUSTOM_PATH", dir.as_path()),
+                ("OUTPUT_FILE", output_file.as_path())
+            ],
+        ));
+        assert_eq!(
+            fs::read_to_string(&output_file).unwrap(),
+            dir.to_str().unwrap()
+        );
+
+        assert!(run_quiet_user(
+            "oxiclean-fake-user-tool",
+            &["pinned"],
+            Duration::from_secs(1),
+            &[
+                ("PATH", Path::new("/overridden")),
+                ("COREPACK_ENABLE_DOWNLOAD_PROMPT", Path::new("1")),
+                ("OUTPUT_FILE", output_file.as_path())
+            ],
+        ));
+        assert_eq!(
+            fs::read_to_string(&output_file).unwrap(),
+            format!("{}\n0\n", inherited_path.to_string_lossy())
+        );
+
+        let large = capture_user(
+            "oxiclean-fake-user-tool",
+            &["large"],
+            Duration::from_secs(2),
+        )
+        .unwrap();
+        assert_eq!(large.len(), 320_000);
+        assert_eq!(
+            capture_user("oxiclean-fake-user-tool", &["fail"], Duration::from_secs(1)),
+            None
+        );
+
+        let pid_file = dir.join("pid");
+        let started = Instant::now();
+        assert!(!run_quiet_user(
+            "oxiclean-fake-user-tool",
+            &["timeout"],
+            Duration::from_millis(100),
+            &[("PID_FILE", pid_file.as_path())],
+        ));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        let pids = fs::read_to_string(&pid_file).unwrap();
+        let mut pids = pids.split_whitespace();
+        let child_pid = pids.next().unwrap();
+        assert!(
+            !Path::new("/proc").join(child_pid).exists(),
+            "timed-out child was not reaped"
+        );
+
+        let started = Instant::now();
+        assert_eq!(
+            capture_user(
+                "oxiclean-fake-user-tool",
+                &["holdpipe"],
+                Duration::from_millis(100),
+            ),
+            None
+        );
+        assert!(started.elapsed() < Duration::from_secs(1));
+
+        match old_path {
+            Some(path) => std::env::set_var("PATH", path),
+            None => std::env::remove_var("PATH"),
+        }
+        match old_corepack {
+            Some(value) => std::env::set_var("COREPACK_ENABLE_DOWNLOAD_PROMPT", value),
+            None => std::env::remove_var("COREPACK_ENABLE_DOWNLOAD_PROMPT"),
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_process_running_matches_current_comm() {
+        let comm = fs::read_to_string("/proc/self/comm").unwrap();
+        let comm = comm.trim_end();
+        assert_eq!(
+            process_running(&ProcessMatcher {
+                names: &[comm],
+                argv: &[],
+                under: &[],
+            }),
+            Some(true)
+        );
+    }
+
+    #[test]
+    fn test_process_running_matches_exact_process_attributes_and_uid() {
+        let (base, _, _) = cache_root_fixture();
+        let proc_root = base.join("proc");
+        let uid = effective_uid().unwrap();
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(
+            proc_root.join("self/status"),
+            format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+
+        let process = proc_root.join("100");
+        fs::create_dir_all(&process).unwrap();
+        fs::write(
+            process.join("status"),
+            format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        fs::write(process.join("comm"), b"worker\n").unwrap();
+        fs::write(
+            process.join("cmdline"),
+            b"/usr/bin/node\0/tools/pnpm.cjs\0GradleDaemon\0/cache/root/tool\0",
+        )
+        .unwrap();
+        std::os::unix::fs::symlink("/workspace/project", process.join("cwd")).unwrap();
+
+        let foreign = proc_root.join("200");
+        fs::create_dir_all(&foreign).unwrap();
+        let foreign_uid = if uid == u32::MAX { uid - 1 } else { uid + 1 };
+        fs::write(
+            foreign.join("status"),
+            format!("Uid:\t{foreign_uid}\t{foreign_uid}\t{foreign_uid}\t{foreign_uid}\n"),
+        )
+        .unwrap();
+        fs::write(foreign.join("comm"), b"foreign\n").unwrap();
+
+        let matches = |names: &[&str], argv: &[&str], under: &[PathBuf]| {
+            process_running_at(&ProcessMatcher { names, argv, under }, &proc_root)
+        };
+        assert_eq!(matches(&["node"], &[], &[]), Some(true));
+        assert_eq!(matches(&["pnpm.cjs"], &[], &[]), Some(true));
+        assert_eq!(matches(&["pnpm"], &[], &[]), Some(false));
+        assert_eq!(matches(&[], &["GradleDaemon"], &[]), Some(true));
+        assert_eq!(matches(&[], &["Gradle"], &[]), Some(false));
+        assert_eq!(
+            matches(&[], &[], &[PathBuf::from("/cache/root")]),
+            Some(true)
+        );
+        assert_eq!(
+            matches(&[], &[], &[PathBuf::from("/workspace")]),
+            Some(true)
+        );
+        assert_eq!(matches(&["foreign"], &[], &[]), Some(false));
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_process_running_returns_none_when_proc_cannot_be_listed() {
+        let (base, _, _) = cache_root_fixture();
+        let missing = base.join("missing");
+        let not_a_directory = base.join("not-a-directory");
+        fs::write(&not_a_directory, b"not proc").unwrap();
+        let matcher = ProcessMatcher {
+            names: &["anything"],
+            argv: &[],
+            under: &[],
+        };
+        assert_eq!(process_running_at(&matcher, &missing), None);
+        assert_eq!(process_running_at(&matcher, &not_a_directory), None);
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_process_running_fails_closed_on_persistent_process_io_errors() {
+        for broken_leaf in ["status", "comm", "cmdline", "cwd"] {
+            let (base, _, _) = cache_root_fixture();
+            let proc_root = base.join("proc");
+            let process = proc_root.join("100");
+            let uid = effective_uid().unwrap();
+            fs::create_dir_all(proc_root.join("self")).unwrap();
+            fs::create_dir_all(&process).unwrap();
+            let status = format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+            fs::write(proc_root.join("self/status"), &status).unwrap();
+            fs::write(process.join("status"), &status).unwrap();
+            fs::write(process.join("comm"), b"worker\n").unwrap();
+            fs::write(process.join("cmdline"), b"").unwrap();
+            std::os::unix::fs::symlink("/workspace", process.join("cwd")).unwrap();
+
+            let broken = process.join(broken_leaf);
+            fs::remove_file(&broken).unwrap();
+            if broken_leaf == "cwd" {
+                fs::write(&broken, b"not a symlink").unwrap();
+            } else {
+                fs::create_dir(&broken).unwrap();
+            }
+            assert_eq!(
+                process_running_at(
+                    &ProcessMatcher {
+                        names: &["nomatch"],
+                        argv: &[],
+                        under: &[PathBuf::from("/cache")],
+                    },
+                    &proc_root,
+                ),
+                None,
+                "{broken_leaf} I/O failure must fail closed"
+            );
+            let _ = fs::remove_dir_all(base);
+        }
+
+        let (base, _, _) = cache_root_fixture();
+        let proc_root = base.join("proc");
+        let uid = effective_uid().unwrap();
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(
+            proc_root.join("self/status"),
+            format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        fs::write(proc_root.join("100"), b"not a process directory").unwrap();
+        assert_eq!(
+            process_running_at(
+                &ProcessMatcher {
+                    names: &["nomatch"],
+                    argv: &[],
+                    under: &[],
+                },
+                &proc_root,
+            ),
+            None
+        );
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_process_running_ignores_disappeared_processes_and_zombie_cwd() {
+        let (base, _, _) = cache_root_fixture();
+        let proc_root = base.join("proc");
+        let uid = effective_uid().unwrap();
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(
+            proc_root.join("self/status"),
+            format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        std::os::unix::fs::symlink(base.join("exited"), proc_root.join("100")).unwrap();
+
+        let zombie = proc_root.join("200");
+        fs::create_dir(&zombie).unwrap();
+        fs::write(
+            zombie.join("status"),
+            format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+        )
+        .unwrap();
+        fs::write(zombie.join("comm"), b"zombie\n").unwrap();
+        fs::write(zombie.join("cmdline"), b"").unwrap();
+
+        assert_eq!(
+            process_running_at(
+                &ProcessMatcher {
+                    names: &["nomatch"],
+                    argv: &[],
+                    under: &[PathBuf::from("/cache")],
+                },
+                &proc_root,
+            ),
+            Some(false)
+        );
+        let _ = fs::remove_dir_all(base);
     }
 
     #[test]

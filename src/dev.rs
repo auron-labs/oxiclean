@@ -201,7 +201,7 @@ fn parse_nuget_locals(output: &str) -> Option<NugetLocals> {
 
 fn pnpm_store_paths() -> Option<Vec<PathBuf>> {
     if utils::which("pnpm") {
-        return utils::capture("pnpm", &["store", "path"])
+        return utils::capture_user("pnpm", &["store", "path"], utils::PROBE_TIMEOUT)
             .and_then(|output| parse_single_path(&output))
             .map(|path| vec![path]);
     }
@@ -219,7 +219,7 @@ fn go_modcache_paths() -> Option<Vec<PathBuf>> {
         return Some(paths.into_iter().map(|path| path.join("pkg/mod")).collect());
     }
     if utils::which("go") {
-        return utils::capture("go", &["env", "GOMODCACHE"])
+        return utils::capture_user("go", &["env", "GOMODCACHE"], utils::PROBE_TIMEOUT)
             .and_then(|output| parse_single_path(&output))
             .map(|path| vec![path]);
     }
@@ -231,7 +231,7 @@ fn uv_cache_paths() -> Option<Vec<PathBuf>> {
         return Some(vec![path]);
     }
     if utils::which("uv") {
-        return utils::capture("uv", &["cache", "dir"])
+        return utils::capture_user("uv", &["cache", "dir"], utils::PROBE_TIMEOUT)
             .and_then(|output| parse_single_path(&output))
             .map(|path| vec![path]);
     }
@@ -243,7 +243,7 @@ fn deno_dir_paths() -> Option<Vec<PathBuf>> {
         return Some(vec![path]);
     }
     if utils::which("deno") {
-        return utils::capture("deno", &["info", "--json"])
+        return utils::capture_user("deno", &["info", "--json"], utils::PROBE_TIMEOUT)
             .and_then(|output| {
                 serde_json::from_str::<serde_json::Value>(&output)
                     .ok()?
@@ -259,7 +259,7 @@ fn deno_dir_paths() -> Option<Vec<PathBuf>> {
 
 fn conda_cache_paths() -> Option<Vec<PathBuf>> {
     if utils::which("conda") {
-        return utils::capture("conda", &["info", "--json"])
+        return utils::capture_user("conda", &["info", "--json"], utils::PROBE_TIMEOUT)
             .and_then(|output| parse_conda_pkgs_dirs(&output));
     }
     home_join(".conda/pkgs").map(|path| vec![path])
@@ -291,7 +291,7 @@ fn parse_ccache_cache_dir(output: &str) -> Option<PathBuf> {
 
 fn ccache_dir_paths() -> Option<Vec<PathBuf>> {
     if utils::which("ccache") {
-        return utils::capture("ccache", &["--show-config"])
+        return utils::capture_user("ccache", &["--show-config"], utils::PROBE_TIMEOUT)
             .and_then(|output| parse_ccache_cache_dir(&output))
             .map(|path| vec![path]);
     }
@@ -305,7 +305,7 @@ fn pip_cache_paths() -> Option<Vec<PathBuf>> {
         return Some(vec![path]);
     }
     if utils::which("pip") {
-        return utils::capture("pip", &["cache", "dir"])
+        return utils::capture_user("pip", &["cache", "dir"], utils::PROBE_TIMEOUT)
             .and_then(|output| parse_single_path(&output))
             .map(|path| vec![path]);
     }
@@ -376,13 +376,19 @@ fn composer_cache_paths() -> Option<Vec<PathBuf>> {
             "--no-interaction",
         ]
     };
-    let output = utils::capture("composer", &args);
+    let output = utils::capture_user("composer", &args, utils::PROBE_TIMEOUT);
     complete_composer_cache_paths(output.as_deref())
 }
 
 fn nuget_locals() -> Option<NugetLocals> {
     utils::which("dotnet")
-        .then(|| utils::capture("dotnet", &["nuget", "locals", "all", "--list"]))
+        .then(|| {
+            utils::capture_user(
+                "dotnet",
+                &["nuget", "locals", "all", "--list"],
+                utils::PROBE_TIMEOUT,
+            )
+        })
         .flatten()
         .and_then(|output| parse_nuget_locals(&output))
 }
@@ -398,7 +404,8 @@ fn gem_cache_paths() -> Option<Vec<PathBuf>> {
     {
         return Some(paths);
     }
-    utils::capture("gem", &["env", "path"]).and_then(|output| parse_path_list(&output))
+    utils::capture_user("gem", &["env", "path"], utils::PROBE_TIMEOUT)
+        .and_then(|output| parse_path_list(&output))
 }
 
 // ─── Scanners (read-only) ────────────────────────────
@@ -852,11 +859,12 @@ fn scope_matches_scan(c: &DevCache, paths: Option<Vec<PathBuf>>) -> bool {
     current.is_some_and(|roots| scope_matches_recorded(&c.roots, &c.action_roots, &roots))
 }
 
-fn run_scoped_command(
+fn run_scoped_command_user(
     c: &DevCache,
     resolve_paths: fn() -> Option<Vec<PathBuf>>,
     command: &str,
     args: &[&str],
+    envs: &[(&str, &Path)],
     warnings: &mut ScopeWarnings,
 ) -> bool {
     if !scope_matches_scan(c, resolve_paths()) {
@@ -864,7 +872,7 @@ fn run_scoped_command(
         return false;
     }
     // Keep helper chatter out of JSON output; verbose mode still exposes it.
-    utils::run_quiet(command, args)
+    utils::run_quiet_user(command, args, utils::OWNER_TIMEOUT, envs)
 }
 
 /// Validate the complete scope once before a group of commands that together
@@ -882,10 +890,11 @@ fn run_preflighted_commands(
         warnings.report(c.name);
         return false;
     }
-    // The commands target independent roots from the preflighted set. Continue
-    // after a helper failure and measure the actual bytes remaining afterward.
+    // A failed or timed-out owner command makes the cleanup result unknown.
     for args in commands {
-        utils::run_quiet(command, args);
+        if !utils::run_quiet_user(command, args, utils::OWNER_TIMEOUT, &[]) {
+            return false;
+        }
     }
     true
 }
@@ -996,9 +1005,43 @@ fn clean_dir_contents_except(path: &Path, keep: &[&str]) -> u64 {
     freed
 }
 
+fn busy_processes(name: &str) -> Option<utils::ProcessMatcher<'static>> {
+    let (names, argv): (&[&str], &[&str]) = match name {
+        "npm" => (&["npm", "npx"], &[]),
+        "pnpm" => (&["pnpm", "pn", "pnpm.cjs", "pnpm.mjs"], &[]),
+        "cargo registry/src" | "cargo git/checkouts" | "cargo registry/cache" | "cargo git/db" => (
+            &[
+                "cargo",
+                "rustc",
+                "rustdoc",
+                "rust-analyzer",
+                "clippy-driver",
+                "cargo-nextest",
+            ],
+            &[],
+        ),
+        "gradle" => (
+            &["gradle"],
+            &["org.gradle.launcher.daemon.bootstrap.GradleDaemon"],
+        ),
+        _ => return None,
+    };
+    Some(utils::ProcessMatcher {
+        names,
+        argv,
+        under: &[],
+    })
+}
+
 fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnings) -> u64 {
     if c.roots.is_empty() || (c.needs_redownload && !deep) || dry_run {
         return 0;
+    }
+    if let Some(matcher) = busy_processes(c.name) {
+        if utils::process_running(&matcher) != Some(false) {
+            utils::skip(&format!("{} is in use — skipped", c.name));
+            return 0;
+        }
     }
 
     match c.name {
@@ -1018,65 +1061,82 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
         // pnpm's store is hard-linked; never delete it directly.
         "pnpm" => bytes_freed_if_command_ran(
             c,
-            run_scoped_command(c, pnpm_store_paths, "pnpm", &["store", "prune"], warnings),
+            run_scoped_command_user(
+                c,
+                pnpm_store_paths,
+                "pnpm",
+                &["store", "prune"],
+                &[],
+                warnings,
+            ),
         ),
         "deno" if utils::which("deno") => bytes_freed_if_command_ran(
             c,
-            run_scoped_command(c, deno_dir_paths, "deno", &["clean"], warnings),
+            run_scoped_command_user(c, deno_dir_paths, "deno", &["clean"], &[], warnings),
         ),
         "deno" => clean_scanned(c, warnings),
 
         "pip" if utils::which("pip") => bytes_freed_if_command_ran(
             c,
-            run_scoped_command(c, pip_cache_paths, "pip", &["cache", "purge"], warnings),
+            run_scoped_command_user(
+                c,
+                pip_cache_paths,
+                "pip",
+                &["cache", "purge"],
+                &[],
+                warnings,
+            ),
         ),
         "pip" => clean_scanned(c, warnings),
         "uv" if utils::which("uv") => bytes_freed_if_command_ran(
             c,
-            run_scoped_command(c, uv_cache_paths, "uv", &["cache", "clean"], warnings),
+            run_scoped_command_user(c, uv_cache_paths, "uv", &["cache", "clean"], &[], warnings),
         ),
         "uv" => clean_scanned(c, warnings),
 
         "go modules" if utils::which("go") => bytes_freed_if_command_ran(
             c,
-            run_scoped_command(
+            run_scoped_command_user(
                 c,
                 go_modcache_paths,
                 "go",
                 &["clean", "-modcache"],
+                &[],
                 warnings,
             ),
         ),
         "go modules" => 0,
         "ruby gems (old versions)" => {
-            run_scoped_command(c, gem_cache_paths, "gem", &["cleanup"], warnings);
+            run_scoped_command_user(c, gem_cache_paths, "gem", &["cleanup"], &[], warnings);
             0
         }
         "composer" if utils::which("composer") => bytes_freed_if_command_ran(
             c,
-            run_scoped_command(
+            run_scoped_command_user(
                 c,
                 composer_cache_paths,
                 "composer",
                 &["clear-cache", "--no-interaction"],
+                &[],
                 warnings,
             ),
         ),
         "composer" => clean_scanned(c, warnings),
         "conda" if utils::which("conda") => bytes_freed_if_command_ran(
             c,
-            run_scoped_command(
+            run_scoped_command_user(
                 c,
                 conda_cache_paths,
                 "conda",
                 &["clean", "--all", "--yes"],
+                &[],
                 warnings,
             ),
         ),
         "conda" => 0,
         "ccache" if utils::which("ccache") => bytes_freed_if_command_ran(
             c,
-            run_scoped_command(c, ccache_dir_paths, "ccache", &["-C"], warnings),
+            run_scoped_command_user(c, ccache_dir_paths, "ccache", &["-C"], &[], warnings),
         ),
         "ccache" => 0,
 
@@ -1189,6 +1249,17 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::Mutex;
+
+    static PREFLIGHT_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+    fn preflight_fixture_paths() -> Option<Vec<PathBuf>> {
+        PREFLIGHT_ROOT
+            .lock()
+            .unwrap()
+            .clone()
+            .map(|path| vec![path])
+    }
 
     // ── scan helpers behaviour ──────────────────────────
 
@@ -1285,9 +1356,9 @@ mod tests {
             "oxiclean_dev_protected_neighbor_{}",
             std::process::id()
         ));
-        let cache = root.join(".cargo/registry/cache");
-        let cached_file = cache.join("crate");
-        let installed_binary = root.join(".cargo/bin/cargo-watch");
+        let cache = root.join(".m2/repository");
+        let cached_file = cache.join("artifact");
+        let installed_binary = root.join(".m2/settings.xml");
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(cached_file.parent().unwrap()).unwrap();
         fs::create_dir_all(installed_binary.parent().unwrap()).unwrap();
@@ -1295,7 +1366,7 @@ mod tests {
         fs::write(&installed_binary, b"installed binary").unwrap();
 
         let mut cache_entry = scan_redownload(
-            "cargo registry/cache",
+            "maven (.m2)",
             Some(cache),
             "test",
             &mut ScopeWarnings::new(true),
@@ -1323,17 +1394,46 @@ mod tests {
     }
 
     #[test]
+    fn test_busy_process_keeps_cache_fixture_intact() {
+        use std::os::unix::process::CommandExt;
+
+        let root =
+            std::env::temp_dir().join(format!("oxiclean_dev_busy_process_{}", std::process::id()));
+        let cache = root.join(".npm/_cacache");
+        let cached_file = cache.join("entry");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(&cached_file, b"cache bytes").unwrap();
+        let mut scanned =
+            scan_simple("npm", Some(cache), "safe", &mut ScopeWarnings::new(false)).unwrap();
+
+        let shell = utils::resolve_trusted("sh").expect("sh is installed");
+        let mut busy = std::process::Command::new(shell)
+            .arg0("npm")
+            .args(["-c", "read value"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let freed = clean_one(&mut scanned, false, false, &mut ScopeWarnings::new(false));
+        let contents = fs::read(&cached_file);
+        let _ = busy.kill();
+        busy.wait().unwrap();
+        assert_eq!(freed, 0);
+        assert_eq!(contents.unwrap(), b"cache bytes");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn test_real_dispatch_preserves_protected_neighbors() {
         let root =
             std::env::temp_dir().join(format!("oxiclean_dev_dispatch_{}", std::process::id()));
         let cases = [
-            ("npm", ".npm/_cacache", ".npm/lib/node_modules/tool"),
+            ("bun", ".bun/install/cache", ".bun/bin/bun"),
             (
                 "poetry",
                 ".cache/pypoetry/cache",
                 ".cache/pypoetry/virtualenvs/env",
             ),
-            ("gradle", ".gradle/caches", ".gradle/wrapper/distribution"),
         ];
         let _ = fs::remove_dir_all(&root);
         for (name, cache_suffix, neighbor_suffix) in cases {
@@ -1783,6 +1883,55 @@ mod tests {
             nuget_clear_plan(false, true),
             vec![&["nuget", "locals", "global-packages", "--clear"][..]]
         );
+    }
+
+    #[test]
+    fn test_preflighted_commands_stop_after_owner_failure() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root =
+            std::env::temp_dir().join(format!("oxiclean_preflight_failure_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cache = root.join("cache");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(cache.join("entry"), b"cache").unwrap();
+        let cache = fs::canonicalize(cache).unwrap();
+        *PREFLIGHT_ROOT.lock().unwrap() = Some(cache.clone());
+
+        let tool = root.join("fake-owner");
+        fs::write(
+            &tool,
+            "#!/bin/sh\ncase \"$1\" in fail) exit 7 ;; mutate) : > \"$2\" ;; esac\n",
+        )
+        .unwrap();
+        let mut permissions = fs::metadata(&tool).unwrap().permissions();
+        permissions.set_mode(0o755);
+        fs::set_permissions(&tool, permissions).unwrap();
+        let marker = root.join("later-command-ran");
+        let fail = ["fail"];
+        let mutate = ["mutate", marker.to_str().unwrap()];
+        let commands: [&[&str]; 2] = [&fail, &mutate];
+        let cache_entry = DevCache {
+            name: "fixture",
+            size: 5,
+            needs_redownload: false,
+            note: "",
+            roots: vec![cache.clone()],
+            action_roots: vec![cache],
+            measured: None,
+        };
+
+        assert!(!run_preflighted_commands(
+            &cache_entry,
+            preflight_fixture_paths,
+            tool.to_str().unwrap(),
+            &commands,
+            &mut ScopeWarnings::new(false),
+        ));
+        assert!(!marker.exists(), "later command ran after owner failure");
+
+        *PREFLIGHT_ROOT.lock().unwrap() = None;
+        let _ = fs::remove_dir_all(root);
     }
 
     #[test]

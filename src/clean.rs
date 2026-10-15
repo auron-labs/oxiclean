@@ -294,7 +294,7 @@ fn pkg_cache_dir(distro: &Distro) -> Option<PathBuf> {
 // ══════════════════════════════════════════════════
 
 // Caches under the user cache dir that a blanket `--cache`/`--all` wipe must
-// never touch. Split into two kinds because they're reported differently:
+// never touch. Split into three kinds because they're reported differently:
 //
 //   * `PROTECTED_MODEL_DIRS` — model weights. Protected **silently**: they are
 //     never cleaned by `--cache` *or* `--dev`, so mentioning them (let alone
@@ -303,7 +303,7 @@ fn pkg_cache_dir(distro: &Distro) -> Option<PathBuf> {
 //     the correct per-tool command. When one of these is present we skip it
 //     here and print a single hint pointing the user at `--dev`.
 //
-// Both lists together are what `partition_cache_entries` protects from
+// All three lists together are what `partition_cache_entries` protects from
 // deletion; only the dev list drives the printed hint.
 
 /// Model-weight caches: multi-GB downloads a user grabbed on purpose (nobody
@@ -314,13 +314,35 @@ const PROTECTED_MODEL_DIRS: &[&str] = &["huggingface", "torch"];
 /// Dev-tool caches that live under `~/.cache` but are owned by `--dev`. Wiping
 /// them from `--cache` would contradict `--dev`'s per-tool handling, so they're
 /// spared here and their presence prints a "use --dev" hint.
-const PROTECTED_DEV_DIRS: &[&str] = &["uv", "pip", "pipenv", "pypoetry", "deno", "ccache", "yarn"];
+const PROTECTED_DEV_DIRS: &[&str] = &[
+    "uv", "pip", "pipenv", "pypoetry", "deno", "ccache", "yarn", "gh", "mise", "node", "opencode",
+];
 
-/// Every top-level name protected from a `--cache` wipe (models + dev caches).
+/// Cache-adjacent state that no cleaner owns. Keep it silently rather than
+/// suggesting `--dev`, which cannot clean the whole tree safely.
+const PROTECTED_STATE_DIRS: &[&str] = &["codex-runtimes"];
+
+const RELOCATED_PROTECTED_ENV: &[&str] = &[
+    "HF_HOME",
+    "HF_HUB_CACHE",
+    "AWS_LOGIN_CACHE_DIRECTORY",
+    "CODEX_HOME",
+    "CODEX_SQLITE_HOME",
+    "npm_config_cache",
+    "NPM_CONFIG_CACHE",
+    "COREPACK_HOME",
+    "BUN_INSTALL_CACHE_DIR",
+    "MISE_CACHE_DIR",
+    "GRADLE_USER_HOME",
+    "CARGO_HOME",
+];
+
+/// Every top-level name protected from a `--cache` wipe.
 fn all_protected_dirs() -> Vec<&'static str> {
     PROTECTED_MODEL_DIRS
         .iter()
         .chain(PROTECTED_DEV_DIRS.iter())
+        .chain(PROTECTED_STATE_DIRS.iter())
         .copied()
         .collect()
 }
@@ -352,8 +374,8 @@ fn user_cache_base_from_environment() -> utils::UserCacheRoot {
 
 /// The set of top-level entry names to protect inside `cache_base`: the static
 /// list, the cache dirs of any AUR helper the AUR section is going to clean,
-/// plus HuggingFace's location if it's been redirected *inside* the cache base
-/// via `HF_HOME`/`HF_HUB_CACHE` (so a non-default model dir is still spared).
+/// plus protected cache/state locations redirected *inside* the cache base via
+/// their supported environment variables.
 /// A relocation outside the cache base needs no entry — user_cache only ever
 /// touches things under the cache base to begin with.
 ///
@@ -383,7 +405,7 @@ fn protected_cache_names(
             .filter(|h| aur_running || h.clean.is_none())
             .map(|h| h.bin.to_string()),
     );
-    for var in ["HF_HOME", "HF_HUB_CACHE"] {
+    for var in RELOCATED_PROTECTED_ENV {
         if let Ok(val) = std::env::var(var) {
             if val.is_empty() {
                 continue;
@@ -2446,7 +2468,7 @@ mod tests {
     // ── Expensive-cache protection: the core safety guarantee of --cache ──
 
     #[test]
-    fn test_protected_list_covers_models_and_dev_caches() {
+    fn test_protected_list_covers_models_dev_caches_and_state() {
         // The two model caches whose loss is catastrophic must stay in the model
         // list; representative dev caches must stay in the dev list. This guards
         // against anyone quietly dropping an entry from either.
@@ -2456,11 +2478,19 @@ mod tests {
                 "{must} must stay in the protected model list"
             );
         }
-        for must in ["uv", "pip", "ccache"] {
+        for must in [
+            "uv", "pip", "pipenv", "pypoetry", "deno", "ccache", "yarn", "gh", "mise", "node",
+            "opencode",
+        ] {
             assert!(
                 PROTECTED_DEV_DIRS.contains(&must),
                 "{must} must stay in the protected dev-cache list"
             );
+        }
+        assert!(PROTECTED_STATE_DIRS.contains(&"codex-runtimes"));
+        let all = all_protected_dirs();
+        for must in ["gh", "mise", "node", "opencode", "codex-runtimes"] {
+            assert!(all.contains(&must), "{must} must be protected by --cache");
         }
         // The two lists must not overlap — a name is either a silently-kept
         // model or a dev cache that drives the hint, never both.
@@ -2478,6 +2508,7 @@ mod tests {
         // models, so hinting at it would mislead.
         assert!(!skipped_has_dev_cache(&["huggingface".to_string()]));
         assert!(!skipped_has_dev_cache(&["torch".to_string()]));
+        assert!(!skipped_has_dev_cache(&["codex-runtimes".to_string()]));
         // A dev cache present → hint fires.
         assert!(skipped_has_dev_cache(&["pip".to_string()]));
         // Mixed → still fires (there IS a dev cache to point at).
@@ -2525,22 +2556,29 @@ mod tests {
     }
 
     #[test]
-    fn test_hf_home_relocation_inside_cache_base_is_protected() {
-        // If HF_HOME points at a non-default directory *inside* the cache base,
-        // that top-level entry must be protected too. We drive protected_cache_names
-        // with a synthesized value rather than mutating global env in a test.
-        let base = PathBuf::from("/home/u/.cache");
-        let relocated = base.join("my-models/hub");
-        // Simulate the strip_prefix logic protected_cache_names uses.
-        let rel = relocated.strip_prefix(&base).unwrap();
-        let first = rel
-            .components()
-            .next()
-            .unwrap()
-            .as_os_str()
-            .to_str()
-            .unwrap();
-        assert_eq!(first, "my-models");
+    fn test_relocated_protected_env_inside_cache_base_is_protected() {
+        let base =
+            std::env::temp_dir().join(format!("oxiclean_relocated_cache_{}", std::process::id()));
+        let relocated = base.join("relocated/nested");
+        let disposable = base.join("disposable");
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&relocated).unwrap();
+        std::fs::create_dir_all(&disposable).unwrap();
+
+        let previous = std::env::var_os("AWS_LOGIN_CACHE_DIRECTORY");
+        std::env::set_var("AWS_LOGIN_CACHE_DIRECTORY", &relocated);
+        let protected = protected_cache_names(&base, &[], false);
+        match previous {
+            Some(value) => std::env::set_var("AWS_LOGIN_CACHE_DIRECTORY", value),
+            None => std::env::remove_var("AWS_LOGIN_CACHE_DIRECTORY"),
+        }
+        let (to_clean, skipped) = partition_cache_entries(&base, &protected);
+
+        assert!(skipped.contains(&"relocated".to_string()));
+        assert!(!to_clean.iter().any(|path| path == &base.join("relocated")));
+        assert!(to_clean.contains(&disposable));
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

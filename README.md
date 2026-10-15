@@ -466,6 +466,11 @@ inside your chosen tree; use `--dry-run` to inspect candidates first.
 
 **Privileged commands are resolved to absolute system paths**, never through `$PATH` — a binary you didn't install can't be run as root through this tool. See [DETAILS.md](DETAILS.md#security).
 
+Dev-tool owner commands run without privilege, have bounded runtimes, and use
+the invoking user's tool path. Busy guarded caches are left intact. Generic
+`--cache` cleanup also preserves known dev caches, relocated tool roots, model
+weights, and cache-adjacent state instead of wiping those trees wholesale.
+
 **Project cleanup is deliberately separate.** `--projects-root` is opt-in and
 is not enabled by `--all`. It never escalates privileges. The canonical root is
 the containment boundary, and the filesystem root, your home directory, and
@@ -596,10 +601,13 @@ these five fresh-container cases; failed runs upload only the scenario log.
 These guarded container cases do not cover immutable/atomic-system VM paths.
 
 The interesting tests aren't the trivial "does this format correctly" checks —
-they're the regression guards: the dev cleaner never targeting `~/.cargo/bin`,
+they're the regression guards: user-installed owner commands retaining their
+path, timing out without pipe deadlocks or zombies, and guarded caches staying
+intact while matching processes run; the dev cleaner never targeting `~/.cargo/bin`,
 `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never
-selecting a HuggingFace/torch model cache for deletion, and never claiming a
-model can be cleaned with `--dev` (it can't); `--all` never enabling
+selecting protected dev, model, relocated, or cache-adjacent state trees for
+deletion, and never claiming silently protected state can be cleaned with
+`--dev`; `--all` never enabling
 `--dev`/`--trim` or project cleanup; `/tmp` access-age, directory-age,
 empty-only cleanup, dry-run, symlink-preservation, and low-FD traversal tests;
 project roots and CMake/Meson/Cargo/Node/Python/
