@@ -125,6 +125,9 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
   is removed while Codex is idle; superseded app-server daemon releases are
   pruned while holding Codex's installer lock, with current, recorded, and running
   releases kept
+- OpenCode: provider-package cache contents under `$XDG_CACHE_HOME/opencode`
+  (or `~/.cache/opencode`) require `--deep` and an idle OpenCode process; the
+  cache root, credentials, configuration, and data are preserved
 
 **Docker unused data** (opt-in with `--docker`, not part of `--all`):
 - Images not used by any container and Docker build cache, removed through
@@ -659,7 +662,8 @@ failure, and preserving its installed binaries and orphaned default cache;
 Corepack cache precedence, deep gate, scoped owner command, failure preservation,
 and generic-cache protection; npm configured cache/log discovery, fail-closed
 probes, shallow verify, deep isolation, dry-run behavior, and active npm/npx
-guards; the
+guards; OpenCode default/custom XDG cache isolation, deep and dry-run gates,
+busy/unknown process guards, and state preservation; the
 dev cleaner never targeting `~/.cargo/bin`,
 `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never
 selecting protected dev, model, relocated, or cache-adjacent state trees for

@@ -1111,6 +1111,14 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     ) {
         out.push(c);
     }
+    if let Some(c) = scan_redownload(
+        "opencode",
+        xdg_cache_join("opencode"),
+        "re-download provider packages",
+        warnings,
+    ) {
+        out.push(c);
+    }
 
     if let Some(c) = scan_paths_with_measure("gh", gh_cache_paths(), "safe", false, false, warnings)
     {
@@ -1591,6 +1599,7 @@ fn busy_processes(c: &DevCache) -> Option<utils::ProcessMatcher<'_>> {
         ),
         "codex logs" => (&["codex"], &[]),
         "codex marketplace staging" => (&["codex"], &[]),
+        "opencode" => (&["opencode"], &[]),
         "gh" => (&["gh"], &[]),
         "mise" => (&["mise"], &[]),
         _ => return None,
@@ -1645,6 +1654,7 @@ fn clean_one_with_process_check(
         | "gradle build cache"
         | "gradle dependencies"
         | "codex logs"
+        | "opencode"
         | "mise"
         | "maven (.m2)" => clean_scanned(c, warnings),
 
@@ -2156,6 +2166,141 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn opencode_deterministic_child() {
+        let Some(root) = std::env::var_os("OPENCODE_UNIT_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let home = root.join("home");
+        let default_cache = home.join(".cache/opencode");
+        let custom_cache = root.join("custom-cache/opencode");
+        let cache = if std::env::var_os("XDG_CACHE_HOME").is_some() {
+            &custom_cache
+        } else {
+            &default_cache
+        };
+        let other_cache = if cache == &custom_cache {
+            &default_cache
+        } else {
+            &custom_cache
+        };
+        let cached_file = cache.join("npm/provider/package");
+        let sibling = cache.parent().unwrap().join("sibling/keep");
+        let other_cached_file = other_cache.join("keep");
+        let data = root.join("data/opencode/opencode.db");
+        let credentials = root.join("data/opencode/auth.json");
+        let config = home.join(".config/opencode/config.json");
+        for (path, contents) in [
+            (&cached_file, b"provider".as_slice()),
+            (&sibling, b"sibling".as_slice()),
+            (&other_cached_file, b"other cache".as_slice()),
+            (&data, b"database".as_slice()),
+            (&credentials, b"credentials".as_slice()),
+            (&config, b"config".as_slice()),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+
+        let mut caches = scan_all_with_warnings(false, &mut ScopeWarnings::new(false));
+        let cache_entry = caches
+            .iter_mut()
+            .find(|entry| entry.name == "opencode")
+            .expect("OpenCode cache row");
+        assert_eq!(cache_entry.roots, [cache.clone()]);
+        assert!(cache_entry.needs_redownload);
+
+        assert_eq!(
+            clean_one_with_process_check(
+                cache_entry,
+                false,
+                false,
+                |_| panic!("shallow cleanup must not check processes"),
+                &mut ScopeWarnings::new(false),
+            ),
+            0
+        );
+        assert_eq!(
+            clean_one_with_process_check(
+                cache_entry,
+                true,
+                true,
+                |_| panic!("dry run must not check processes"),
+                &mut ScopeWarnings::new(true),
+            ),
+            0
+        );
+        for process_state in [Some(true), None] {
+            assert_eq!(
+                clean_one_with_process_check(
+                    cache_entry,
+                    true,
+                    false,
+                    |matcher| {
+                        assert_eq!(matcher.names, ["opencode"]);
+                        process_state
+                    },
+                    &mut ScopeWarnings::new(true),
+                ),
+                0
+            );
+            assert!(cached_file.exists());
+        }
+
+        assert_eq!(
+            clean_one_with_process_check(
+                cache_entry,
+                true,
+                false,
+                |_| Some(false),
+                &mut ScopeWarnings::new(true),
+            ),
+            8
+        );
+        assert!(cache.is_dir());
+        assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
+        for preserved in [&sibling, &other_cached_file, &data, &credentials, &config] {
+            assert!(preserved.exists(), "removed {}", preserved.display());
+        }
+    }
+
+    #[test]
+    fn test_opencode_default_and_custom_xdg_cache_are_isolated() {
+        for custom_xdg in [false, true] {
+            let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+            let root = PathBuf::from("/tmp/opencode").join(format!(
+                "oxiclean_opencode_cache_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(root.join("home")).unwrap();
+
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "dev::tests::opencode_deterministic_child",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", root.join("home"))
+                .env("XDG_DATA_HOME", root.join("data"))
+                .env("OPENCODE_UNIT_ROOT", &root);
+            if custom_xdg {
+                command.env("XDG_CACHE_HOME", root.join("custom-cache"));
+            }
+            let output = command.output().unwrap();
+            let _ = fs::remove_dir_all(&root);
+            assert!(
+                output.status.success(),
+                "custom_xdg={custom_xdg}\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     // ── scan helpers behaviour ──────────────────────────

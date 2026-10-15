@@ -2581,10 +2581,13 @@ mod tests {
         let _ = fs::remove_dir_all(&base);
         fs::create_dir_all(&base).unwrap();
 
-        // A protected model cache with a "huge" file, and a disposable browser
-        // cache. Only the browser cache may be selected for cleaning.
+        // Protected model and dev caches, plus a disposable browser cache.
+        // Only the browser cache may be selected for cleaning.
         fs::create_dir_all(base.join("huggingface/hub")).unwrap();
         fs::write(base.join("huggingface/hub/model.bin"), vec![0u8; 4096]).unwrap();
+        let opencode_package = base.join("opencode/npm/provider/package");
+        fs::create_dir_all(opencode_package.parent().unwrap()).unwrap();
+        fs::write(&opencode_package, b"provider").unwrap();
         fs::create_dir_all(base.join("mozilla")).unwrap();
         fs::write(base.join("mozilla/thumb.png"), b"junk").unwrap();
 
@@ -2605,6 +2608,10 @@ mod tests {
             "huggingface model cache must NEVER be selected for deletion"
         );
         assert!(skipped.contains(&"huggingface".to_string()));
+        assert!(!clean_names.contains(&"opencode".to_string()));
+        assert!(skipped.contains(&"opencode".to_string()));
+        assert!(skipped_has_dev_cache(&skipped));
+        assert_eq!(fs::read(&opencode_package).unwrap(), b"provider");
 
         let _ = fs::remove_dir_all(&base);
     }
