@@ -385,6 +385,8 @@ fn user_cache_base_from_environment() -> utils::UserCacheRoot {
 /// their supported environment variables.
 /// A relocation outside the cache base needs no entry — user_cache only ever
 /// touches things under the cache base to begin with.
+/// Returns `None` when pnpm is installed but its store cannot be identified;
+/// callers must then preserve the complete cache rather than raw-delete it.
 ///
 /// AUR helper cache dirs are held back for two different reasons, deliberately
 /// kept apart:
@@ -404,7 +406,7 @@ fn protected_cache_names(
     cache_base: &Path,
     helpers: &[AurHelper],
     aur_running: bool,
-) -> Vec<String> {
+) -> Option<Vec<String>> {
     let mut names: Vec<String> = all_protected_dirs().iter().map(|s| s.to_string()).collect();
     names.extend(
         helpers
@@ -428,7 +430,18 @@ fn protected_cache_names(
             }
         }
     }
-    names
+    if utils::which("pnpm") {
+        let store = utils::capture_user("pnpm", &["store", "path"], utils::PROBE_TIMEOUT)
+            .and_then(|output| utils::parse_single_path(&output))
+            .and_then(|path| std::fs::canonicalize(path).ok())?;
+        if let Ok(relative) = store.strip_prefix(cache_base) {
+            let first = relative.components().next()?.as_os_str().to_str()?;
+            if !names.iter().any(|name| name == first) {
+                names.push(first.to_string());
+            }
+        }
+    }
+    Some(names)
 }
 
 /// Split the top-level entries of `cache_dir` into `(to_clean, protected)`,
@@ -594,7 +607,10 @@ pub fn user_cache(dry_run: bool, helpers: &[AurHelper], aur_running: bool) -> u6
     // torch) and dev-tool caches that `--dev` manages deliberately with the
     // right per-tool commands. A blanket wipe here would silently destroy a
     // 40 GB model download — those belong to `--dev`, not `--cache`.
-    let protected = protected_cache_names(&cache, helpers, aur_running);
+    let Some(protected) = protected_cache_names(&cache, helpers, aur_running) else {
+        utils::skip("pnpm store location unknown — user cache skipped");
+        return 0;
+    };
     let mut browser_running = |names: &[&str]| {
         utils::process_running(&utils::ProcessMatcher {
             names,
@@ -2328,7 +2344,7 @@ mod tests {
         let helpers = [paru, aura];
 
         // AUR section running → paru's dir is deferred to it, not deleted here.
-        let names = protected_cache_names(&base, &helpers, true);
+        let names = protected_cache_names(&base, &helpers, true).unwrap();
         let (to_clean, skipped) = partition_cache_entries(&base, &names, &mut |_| Some(false));
         assert!(skipped.iter().any(|n| n == "paru"));
         assert!(!to_clean.iter().any(|p| p.ends_with("paru")));
@@ -2336,7 +2352,7 @@ mod tests {
         // AUR section NOT running (--cache alone, or --all --skip aur) → nobody
         // else would ever clean paru's dir, so user_cache must still take it.
         // This is the half that makes deferral safe rather than a silent leak.
-        let names = protected_cache_names(&base, &helpers, false);
+        let names = protected_cache_names(&base, &helpers, false).unwrap();
         let (to_clean, skipped) = partition_cache_entries(&base, &names, &mut |_| Some(false));
         assert!(!skipped.iter().any(|n| n == "paru"));
         assert!(to_clean.iter().any(|p| p.ends_with("paru")));
@@ -2347,7 +2363,7 @@ mod tests {
         // the AUR section is not running and nothing else will clean it.
         // Cleaning less is the right trade against deleting restore points.
         for aur_running in [true, false] {
-            let names = protected_cache_names(&base, &helpers, aur_running);
+            let names = protected_cache_names(&base, &helpers, aur_running).unwrap();
             let (to_clean, skipped) = partition_cache_entries(&base, &names, &mut |_| Some(false));
             assert!(
                 skipped.iter().any(|n| n == "aura"),
@@ -2591,7 +2607,7 @@ mod tests {
         fs::create_dir_all(base.join("mozilla")).unwrap();
         fs::write(base.join("mozilla/thumb.png"), b"junk").unwrap();
 
-        let protected = protected_cache_names(&base, &[], false);
+        let protected = protected_cache_names(&base, &[], false).unwrap();
         let (to_clean, skipped) = partition_cache_entries(&base, &protected, &mut |_| Some(false));
 
         let clean_names: Vec<String> = to_clean
@@ -2633,7 +2649,7 @@ mod tests {
         ] {
             let previous = std::env::var_os(var);
             std::env::set_var(var, &relocated);
-            let protected = protected_cache_names(&base, &[], false);
+            let protected = protected_cache_names(&base, &[], false).unwrap();
             match previous {
                 Some(value) => std::env::set_var(var, value),
                 None => std::env::remove_var(var),
@@ -2650,6 +2666,75 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pnpm_cache_protection_child() {
+        let Some(base) = std::env::var_os("PNPM_CACHE_UNIT_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let cache = base.join("home/.cache");
+        let store_entry = cache.join("relocated-pnpm");
+        let unrelated = cache.join("unrelated");
+        fs::create_dir_all(store_entry.join("store")).unwrap();
+        fs::create_dir_all(&unrelated).unwrap();
+
+        if std::env::var("PNPM_CACHE_UNIT_MODE").unwrap() != "success" {
+            assert_eq!(user_cache(false, &[], false), 0);
+            assert!(store_entry.is_dir() && unrelated.is_dir());
+            return;
+        }
+        let protected = protected_cache_names(&cache, &[], false).unwrap();
+        let (to_clean, skipped) = partition_cache_entries(&cache, &protected, &mut |_| Some(false));
+        assert!(skipped.contains(&"relocated-pnpm".to_string()));
+        assert!(!to_clean.contains(&store_entry));
+        assert!(to_clean.contains(&unrelated));
+    }
+
+    #[test]
+    fn test_pnpm_store_under_user_cache_is_protected() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in ["success", "malformed", "multiline", "failed"] {
+            let (base, home) = user_cache_base_fixture();
+            let bin = base.join("bin");
+            let pnpm = bin.join("pnpm");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(
+                &pnpm,
+                r###"#!/bin/sh
+case "$PNPM_CACHE_UNIT_MODE" in
+  success) printf '%s\n' "$PNPM_CACHE_UNIT_ROOT/home/.cache/relocated-pnpm/store" ;;
+  malformed) printf '\n' ;;
+  multiline) printf '%s\n%s\n' "$PNPM_CACHE_UNIT_ROOT/home/.cache/relocated-pnpm/store" warning ;;
+  failed) exit 9 ;;
+esac
+"###,
+            )
+            .unwrap();
+            fs::set_permissions(&pnpm, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "clean::tests::pnpm_cache_protection_child",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", home)
+                .env("PATH", &bin)
+                .env("PNPM_CACHE_UNIT_ROOT", &base)
+                .env("PNPM_CACHE_UNIT_MODE", mode)
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&base);
+            assert!(
+                output.status.success(),
+                "{mode} stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]

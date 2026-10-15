@@ -333,6 +333,19 @@ pub fn sudo(cmd: &str, args: &[&str]) -> bool {
 pub const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 pub const OWNER_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// Parse a command which reports exactly one filesystem path on stdout.
+pub(crate) fn parse_single_path(output: &str) -> Option<PathBuf> {
+    let mut lines = output
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty());
+    let path = lines.next()?;
+    if lines.next().is_some() {
+        return None;
+    }
+    Some(PathBuf::from(path))
+}
+
 struct UserCommandOutput {
     success: bool,
     stdout: Vec<u8>,

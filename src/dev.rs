@@ -26,7 +26,7 @@ use colored::Colorize;
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -119,7 +119,7 @@ fn mise_cache_paths() -> Option<Vec<PathBuf>> {
     }
     if utils::which("mise") {
         return utils::capture_user("mise", &["cache", "path"], utils::PROBE_TIMEOUT)
-            .and_then(|output| parse_single_path(&output))
+            .and_then(|output| utils::parse_single_path(&output))
             .map(|path| vec![path]);
     }
     xdg_cache_join("mise").map(|path| vec![path])
@@ -203,19 +203,6 @@ fn stale_codex_marketplace_upgrade(name: &OsStr, metadata: &Metadata, now: Syste
             .is_some_and(|age| age > CODEX_MARKETPLACE_STAGING_RETENTION)
 }
 
-/// Parse a command which reports exactly one cache directory on stdout.
-fn parse_single_path(output: &str) -> Option<PathBuf> {
-    let mut lines = output
-        .lines()
-        .map(str::trim)
-        .filter(|line| !line.is_empty());
-    let path = lines.next()?;
-    if lines.next().is_some() {
-        return None;
-    }
-    Some(PathBuf::from(path))
-}
-
 /// Parse an OS path list, rejecting empty entries which would otherwise imply
 /// the current working directory.
 fn parse_path_list(output: &str) -> Option<Vec<PathBuf>> {
@@ -297,19 +284,82 @@ fn parse_nuget_locals(output: &str) -> Option<NugetLocals> {
     })
 }
 
-fn pnpm_store_paths() -> Option<Vec<PathBuf>> {
-    if utils::which("pnpm") {
-        return utils::capture_user("pnpm", &["store", "path"], utils::PROBE_TIMEOUT)
-            .and_then(|output| parse_single_path(&output))
-            .map(|path| vec![path]);
+fn pnpm_binaries() -> Vec<PathBuf> {
+    let executable = |path: &Path| {
+        std::fs::metadata(path)
+            .is_ok_and(|metadata| metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+    };
+    let mut binaries = Vec::new();
+    if let (Some(path), Ok(current_dir)) = (std::env::var_os("PATH"), std::env::current_dir()) {
+        if let Some(binary) = std::env::split_paths(&path)
+            .map(|dir| {
+                let binary = dir.join("pnpm");
+                if binary.is_absolute() {
+                    binary
+                } else {
+                    current_dir.join(binary)
+                }
+            })
+            .find(|path| executable(path))
+        {
+            binaries.push(binary);
+        }
     }
-    xdg_data_join("pnpm/store").map(|path| vec![path])
+
+    let mise_data = configured_path("MISE_DATA_DIR").or_else(|| xdg_data_join("mise"));
+    if let Some(installs) = mise_data.map(|path| path.join("installs/pnpm")) {
+        if let Ok(entries) = std::fs::read_dir(installs) {
+            let mut installed: Vec<_> = entries
+                .flatten()
+                .map(|entry| entry.path().join("bin/pnpm"))
+                .filter(|path| executable(path))
+                .collect();
+            installed.sort();
+            for binary in installed {
+                if !binaries.contains(&binary) {
+                    binaries.push(binary);
+                }
+            }
+        }
+    }
+    binaries
+}
+
+fn pnpm_store_plans() -> Option<Vec<(PathBuf, PathBuf)>> {
+    let mut plans: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut stores = Vec::new();
+    for binary in pnpm_binaries() {
+        let command = binary.to_str()?;
+        let store = utils::capture_user(command, &["store", "path"], utils::PROBE_TIMEOUT)
+            .and_then(|output| utils::parse_single_path(&output))?;
+        let Ok(canonical) = std::fs::canonicalize(&store) else {
+            continue;
+        };
+        if let Some(index) = stores.iter().position(|known| known == &canonical) {
+            if plans[index].1 != canonical && store == canonical {
+                plans[index] = (binary, store);
+            }
+        } else {
+            stores.push(canonical);
+            plans.push((binary, store));
+        }
+    }
+    (!plans.is_empty()).then_some(plans)
+}
+
+fn pnpm_store_paths() -> Option<Vec<PathBuf>> {
+    Some(
+        pnpm_store_plans()?
+            .into_iter()
+            .map(|(_, store)| store)
+            .collect(),
+    )
 }
 
 fn npm_cache_root() -> Option<PathBuf> {
     if utils::which("npm") {
         return utils::capture_user("npm", &["config", "get", "cache"], utils::PROBE_TIMEOUT)
-            .and_then(|output| parse_single_path(&output));
+            .and_then(|output| utils::parse_single_path(&output));
     }
     home_join(".npm")
 }
@@ -325,7 +375,7 @@ fn npx_cache_paths() -> Option<Vec<PathBuf>> {
 fn npm_logs_paths() -> Option<Vec<PathBuf>> {
     if utils::which("npm") {
         return utils::capture_user("npm", &["config", "get", "logs-dir"], utils::PROBE_TIMEOUT)
-            .and_then(|output| parse_single_path(&output))
+            .and_then(|output| utils::parse_single_path(&output))
             .map(|path| vec![path]);
     }
     home_join(".npm/_logs").map(|path| vec![path])
@@ -334,7 +384,7 @@ fn npm_logs_paths() -> Option<Vec<PathBuf>> {
 fn bun_cache_paths() -> Option<Vec<PathBuf>> {
     if utils::which("bun") {
         return utils::capture_user("bun", &["pm", "cache"], utils::PROBE_TIMEOUT)
-            .and_then(|output| parse_single_path(&output))
+            .and_then(|output| utils::parse_single_path(&output))
             .map(|path| vec![path]);
     }
     configured_path("BUN_INSTALL_CACHE_DIR")
@@ -354,7 +404,7 @@ fn go_modcache_paths() -> Option<Vec<PathBuf>> {
     }
     if utils::which("go") {
         return utils::capture_user("go", &["env", "GOMODCACHE"], utils::PROBE_TIMEOUT)
-            .and_then(|output| parse_single_path(&output))
+            .and_then(|output| utils::parse_single_path(&output))
             .map(|path| vec![path]);
     }
     home_join("go/pkg/mod").map(|path| vec![path])
@@ -366,7 +416,7 @@ fn uv_cache_paths() -> Option<Vec<PathBuf>> {
     }
     if utils::which("uv") {
         return utils::capture_user("uv", &["cache", "dir"], utils::PROBE_TIMEOUT)
-            .and_then(|output| parse_single_path(&output))
+            .and_then(|output| utils::parse_single_path(&output))
             .map(|path| vec![path]);
     }
     xdg_cache_join("uv").map(|path| vec![path])
@@ -446,7 +496,7 @@ fn pip_cache_paths() -> Option<Vec<PathBuf>> {
     }
     if let Some(pip) = pip_command() {
         return utils::capture_user(pip, &["cache", "dir"], utils::PROBE_TIMEOUT)
-            .and_then(|output| parse_single_path(&output))
+            .and_then(|output| utils::parse_single_path(&output))
             .map(|path| vec![path]);
     }
     xdg_cache_join("pip").map(|path| vec![path])
@@ -1410,6 +1460,30 @@ fn run_preflighted_commands(
     true
 }
 
+fn clean_pnpm(c: &DevCache, warnings: &mut ScopeWarnings) -> bool {
+    let Some(plans) = pnpm_store_plans() else {
+        warnings.report(c.name);
+        return false;
+    };
+    let paths = plans
+        .iter()
+        .map(|(_, store)| store.clone())
+        .collect::<Vec<_>>();
+    if !scope_matches_scan(c, Some(paths)) {
+        warnings.report(c.name);
+        return false;
+    }
+    for (binary, _) in plans {
+        let Some(command) = binary.to_str() else {
+            return false;
+        };
+        if !utils::run_quiet_user(command, &["store", "prune"], utils::OWNER_TIMEOUT, &[]) {
+            return false;
+        }
+    }
+    true
+}
+
 fn clean_scanned_selected(
     c: &mut DevCache,
     warnings: &mut ScopeWarnings,
@@ -1739,17 +1813,7 @@ fn clean_one_with_process_check(
         "gh" => 0,
 
         // pnpm's store is hard-linked; never delete it directly.
-        "pnpm" => bytes_freed_if_command_ran(
-            c,
-            run_scoped_command_user(
-                c,
-                pnpm_store_paths,
-                "pnpm",
-                &["store", "prune"],
-                &[],
-                warnings,
-            ),
-        ),
+        "pnpm" => bytes_freed_if_command_ran(c, clean_pnpm(c, warnings)),
         "deno" if utils::which("deno") => bytes_freed_if_command_ran(
             c,
             run_scoped_command_user(c, deno_dir_paths, "deno", &["clean"], &[], warnings),
@@ -2010,6 +2074,216 @@ mod tests {
             .unwrap()
             .clone()
             .map(|path| vec![path])
+    }
+
+    #[test]
+    fn pnpm_deterministic_child() {
+        use std::os::unix::fs::symlink;
+
+        let Some(root) = std::env::var_os("PNPM_UNIT_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let mode = std::env::var("PNPM_UNIT_MODE").unwrap();
+        let store = root.join("home/store");
+        let orphan = store.join("files/orphan");
+        let project_link = root.join("project/node_modules/package");
+        let other_store = root.join("home/other-store");
+        let other_orphan = other_store.join("files/orphan");
+        let other_project_link = root.join("other-project/node_modules/package");
+        for (cached, linked) in [
+            (&orphan, &project_link),
+            (&other_orphan, &other_project_link),
+        ] {
+            fs::create_dir_all(cached.parent().unwrap()).unwrap();
+            fs::create_dir_all(linked.parent().unwrap()).unwrap();
+            fs::write(cached, b"package").unwrap();
+            fs::hard_link(cached, linked).unwrap();
+        }
+        symlink(&store, root.join("home/store-alias")).unwrap();
+
+        if matches!(mode.as_str(), "malformed" | "multiline" | "failed") {
+            assert!(pnpm_store_paths().is_none());
+            assert!(scan_paths(
+                "pnpm",
+                pnpm_store_paths(),
+                "store prune",
+                false,
+                &mut ScopeWarnings::new(false),
+            )
+            .is_none());
+            assert!(orphan.exists() && other_orphan.exists());
+            assert!(project_link.exists() && other_project_link.exists());
+            return;
+        }
+
+        let mut cache = scan_paths(
+            "pnpm",
+            pnpm_store_paths(),
+            "store prune",
+            false,
+            &mut ScopeWarnings::new(false),
+        )
+        .expect("pnpm store was scanned");
+        let expected_roots = if matches!(mode.as_str(), "changed" | "alias") {
+            vec![fs::canonicalize(&store).unwrap()]
+        } else {
+            vec![
+                fs::canonicalize(&store).unwrap(),
+                fs::canonicalize(&other_store).unwrap(),
+            ]
+        };
+        assert_eq!(cache.roots, expected_roots);
+
+        assert_eq!(
+            clean_one_with_process_check(
+                &mut cache,
+                false,
+                true,
+                |_| panic!("dry run checked processes"),
+                &mut ScopeWarnings::new(false),
+            ),
+            0
+        );
+        assert_eq!(
+            clean_one_with_process_check(
+                &mut cache,
+                false,
+                false,
+                |_| Some(true),
+                &mut ScopeWarnings::new(false),
+            ),
+            0
+        );
+        assert!(orphan.exists(), "refused clean mutated the store");
+
+        let freed = clean_one_with_process_check(
+            &mut cache,
+            false,
+            false,
+            |_| Some(false),
+            &mut ScopeWarnings::new(false),
+        );
+        if mode == "changed" {
+            assert_eq!(freed, 0);
+            assert!(
+                orphan.exists() && other_orphan.exists(),
+                "changed scope was pruned"
+            );
+        } else if mode == "alias" {
+            assert_eq!(freed, 7);
+            assert!(!orphan.exists());
+            assert!(other_orphan.exists());
+            assert_eq!(fs::read(&project_link).unwrap(), b"package");
+            assert_eq!(
+                fs::read_to_string(root.join("prune.log"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                1,
+                "canonical store aliases were pruned more than once"
+            );
+        } else {
+            assert_eq!(freed, 14);
+            assert!(!orphan.exists() && !other_orphan.exists());
+            assert_eq!(fs::read(&project_link).unwrap(), b"package");
+            assert_eq!(fs::read(&other_project_link).unwrap(), b"package");
+            assert_eq!(
+                fs::read_to_string(root.join("prune.log"))
+                    .unwrap()
+                    .lines()
+                    .count(),
+                2,
+                "duplicate store was pruned more than once"
+            );
+        }
+    }
+
+    #[test]
+    fn test_pnpm_owner_cleanup_is_deduplicated_and_fails_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        for mode in [
+            "success",
+            "alias",
+            "changed",
+            "malformed",
+            "multiline",
+            "failed",
+        ] {
+            let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+            let root = PathBuf::from("/tmp/opencode").join(format!(
+                "oxiclean_dev_pnpm_{}_{}_{}",
+                std::process::id(),
+                id,
+                mode
+            ));
+            let bin = root.join("bin");
+            let pnpm = bin.join("pnpm");
+            let installed = root.join("mise/installs/pnpm/9.0.0/bin/pnpm");
+            let other_installed = root.join("mise/installs/pnpm/10.0.0/bin/pnpm");
+            let _ = fs::remove_dir_all(&root);
+            fs::create_dir_all(&bin).unwrap();
+            fs::create_dir_all(installed.parent().unwrap()).unwrap();
+            fs::create_dir_all(other_installed.parent().unwrap()).unwrap();
+            let script = r###"#!/bin/sh
+if [ "$*" = "store path" ]; then
+  case "$PNPM_UNIT_MODE" in
+    failed) exit 9 ;;
+    malformed) printf '\n' ;;
+    multiline) printf '%s\n%s\n' "$PNPM_UNIT_ROOT/home/store" warning ;;
+    changed)
+      if [ -e "$PNPM_UNIT_ROOT/probed" ]; then
+        printf '%s\n' "$PNPM_UNIT_ROOT/home/changed-store"
+      else
+        : > "$PNPM_UNIT_ROOT/probed"
+        printf '%s\n' "$PNPM_UNIT_ROOT/home/store"
+      fi ;;
+    *)
+      case "$PNPM_UNIT_MODE:$0" in
+        alias:*/10.0.0/*) printf '%s\n' "$PNPM_UNIT_ROOT/home/store-alias" ;;
+        */10.0.0/*) printf '%s\n' "$PNPM_UNIT_ROOT/home/other-store" ;;
+        *) printf '%s\n' "$PNPM_UNIT_ROOT/home/store" ;;
+      esac ;;
+  esac
+elif [ "$*" = "store prune" ]; then
+  printf '%s\n' prune >> "$PNPM_UNIT_ROOT/prune.log"
+  case "$0" in
+    */10.0.0/*) /bin/rm -f -- "$PNPM_UNIT_ROOT/home/other-store/files/orphan" ;;
+    *) /bin/rm -f -- "$PNPM_UNIT_ROOT/home/store/files/orphan" ;;
+  esac
+else
+  exit 8
+fi
+"###;
+            fs::write(&pnpm, script).unwrap();
+            fs::write(&installed, script).unwrap();
+            fs::write(&other_installed, script).unwrap();
+            fs::set_permissions(&pnpm, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&installed, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&other_installed, fs::Permissions::from_mode(0o755)).unwrap();
+
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dev::tests::pnpm_deterministic_child",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", root.join("home"))
+                .env("PATH", &bin)
+                .env("MISE_DATA_DIR", root.join("mise"))
+                .env("PNPM_UNIT_ROOT", &root)
+                .env("PNPM_UNIT_MODE", mode)
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&root);
+            assert!(
+                output.status.success(),
+                "{mode} stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 
     #[test]
@@ -3641,7 +3915,7 @@ mod tests {
         );
         assert_eq!(parse_path_list("/home/u/.gem/ruby:"), None);
         assert_eq!(parse_path_list("/home/u/.gem/ruby\n/opt/gems"), None);
-        assert_eq!(parse_single_path("/cache\nwarning"), None);
+        assert_eq!(utils::parse_single_path("/cache\nwarning"), None);
     }
 
     #[test]

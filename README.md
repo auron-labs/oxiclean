@@ -403,7 +403,9 @@ It looks like this:
 A few things it explicitly *won't* do — the ones that bite people:
 - `~/.cargo/bin` is never touched (your installed binaries, not a cache)
 - pnpm's store is hardlinked into every `node_modules` on the disk, so wiping it
-  breaks every project — it runs `pnpm store prune` instead
+  breaks every project — it runs bounded `pnpm store prune` commands for the
+  installed PATH/mise versions instead, only while pnpm is idle. Relocated stores
+  under the user cache remain protected from `--cache`
 - npm's configured cache and log paths are honored independently. Ordinary
   `--dev` runs `npm cache verify` to collect unreferenced content and clears
   diagnostic logs; full `_cacache` and `_npx` clearing requires `--dev --deep`.
@@ -661,7 +663,9 @@ Bun cache cleanup requiring `--deep`, using
 its authoritative custom root and owner command without falling back after a
 failure, and preserving its installed binaries and orphaned default cache;
 Corepack cache precedence, deep gate, scoped owner command, failure preservation,
-and generic-cache protection; npm configured cache/log discovery, fail-closed
+and generic-cache protection; pnpm multi-version store discovery, bounded probes
+and owner commands, active-process guards, canonical store deduplication, and
+relocated-store protection from generic cleanup; npm configured cache/log discovery, fail-closed
 probes, shallow verify, deep isolation, dry-run behavior, and active npm/npx
 guards; OpenCode default/custom XDG cache isolation, deep and dry-run gates,
 busy/unknown process guards, and state preservation; the
