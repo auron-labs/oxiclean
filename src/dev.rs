@@ -208,6 +208,17 @@ fn pnpm_store_paths() -> Option<Vec<PathBuf>> {
     xdg_data_join("pnpm/store").map(|path| vec![path])
 }
 
+fn bun_cache_paths() -> Option<Vec<PathBuf>> {
+    if utils::which("bun") {
+        return utils::capture_user("bun", &["pm", "cache"], utils::PROBE_TIMEOUT)
+            .and_then(|output| parse_single_path(&output))
+            .map(|path| vec![path]);
+    }
+    configured_path("BUN_INSTALL_CACHE_DIR")
+        .or_else(|| home_join(".bun/install/cache"))
+        .map(|path| vec![path])
+}
+
 fn go_modcache_paths() -> Option<Vec<PathBuf>> {
     if let Some(path) = configured_path("GOMODCACHE") {
         return Some(vec![path]);
@@ -638,7 +649,14 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
     ) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("bun", home_join(".bun/install/cache"), "safe", warnings) {
+    if let Some(c) = scan_paths_with_measure(
+        "bun",
+        bun_cache_paths(),
+        "re-download on next install",
+        true,
+        !utils::which("bun"),
+        warnings,
+    ) {
         out.push(c);
     }
     if let Some(c) = scan_paths("pnpm", pnpm_store_paths(), "store prune", false, warnings) {
@@ -1048,7 +1066,6 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
         "npm"
         | "yarn (classic)"
         | "yarn (berry)"
-        | "bun"
         | "pipenv"
         | "poetry"
         | "cargo registry/src"
@@ -1057,6 +1074,22 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
         | "cargo git/db"
         | "gradle"
         | "maven (.m2)" => clean_scanned(c, warnings),
+
+        "bun" if utils::which("bun") => {
+            let root = c.roots.first().expect("checked non-empty roots");
+            bytes_freed_if_command_ran(
+                c,
+                run_scoped_command_user(
+                    c,
+                    bun_cache_paths,
+                    "bun",
+                    &["pm", "cache", "rm"],
+                    &[("BUN_INSTALL_CACHE_DIR", root)],
+                    warnings,
+                ),
+            )
+        }
+        "bun" => clean_scanned(c, warnings),
 
         // pnpm's store is hard-linked; never delete it directly.
         "pnpm" => bytes_freed_if_command_ran(
@@ -1424,17 +1457,14 @@ mod tests {
     }
 
     #[test]
-    fn test_real_dispatch_preserves_protected_neighbors() {
+    fn test_real_dispatch_preserves_poetry_virtualenvs() {
         let root =
             std::env::temp_dir().join(format!("oxiclean_dev_dispatch_{}", std::process::id()));
-        let cases = [
-            ("bun", ".bun/install/cache", ".bun/bin/bun"),
-            (
-                "poetry",
-                ".cache/pypoetry/cache",
-                ".cache/pypoetry/virtualenvs/env",
-            ),
-        ];
+        let cases = [(
+            "poetry",
+            ".cache/pypoetry/cache",
+            ".cache/pypoetry/virtualenvs/env",
+        )];
         let _ = fs::remove_dir_all(&root);
         for (name, cache_suffix, neighbor_suffix) in cases {
             let cache = root.join(cache_suffix);

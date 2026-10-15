@@ -2565,18 +2565,23 @@ mod tests {
         std::fs::create_dir_all(&relocated).unwrap();
         std::fs::create_dir_all(&disposable).unwrap();
 
-        let previous = std::env::var_os("AWS_LOGIN_CACHE_DIRECTORY");
-        std::env::set_var("AWS_LOGIN_CACHE_DIRECTORY", &relocated);
-        let protected = protected_cache_names(&base, &[], false);
-        match previous {
-            Some(value) => std::env::set_var("AWS_LOGIN_CACHE_DIRECTORY", value),
-            None => std::env::remove_var("AWS_LOGIN_CACHE_DIRECTORY"),
-        }
-        let (to_clean, skipped) = partition_cache_entries(&base, &protected);
+        for var in ["AWS_LOGIN_CACHE_DIRECTORY", "BUN_INSTALL_CACHE_DIR"] {
+            let previous = std::env::var_os(var);
+            std::env::set_var(var, &relocated);
+            let protected = protected_cache_names(&base, &[], false);
+            match previous {
+                Some(value) => std::env::set_var(var, value),
+                None => std::env::remove_var(var),
+            }
+            let (to_clean, skipped) = partition_cache_entries(&base, &protected);
 
-        assert!(skipped.contains(&"relocated".to_string()));
-        assert!(!to_clean.iter().any(|path| path == &base.join("relocated")));
-        assert!(to_clean.contains(&disposable));
+            assert!(skipped.contains(&"relocated".to_string()), "{var}");
+            assert!(
+                !to_clean.iter().any(|path| path == &base.join("relocated")),
+                "{var}"
+            );
+            assert!(to_clean.contains(&disposable), "{var}");
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

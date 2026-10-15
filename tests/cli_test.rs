@@ -1,4 +1,5 @@
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -469,6 +470,191 @@ fn dev_dry_run(root: &Path, mode: &str) -> std::process::Output {
         .args(["--dev", "--dry-run", mode])
         .output()
         .unwrap()
+}
+
+fn fake_bun(root: &Path, script: &str) -> PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let bun = bin.join("bun");
+    fs::write(&bun, script).unwrap();
+    fs::set_permissions(&bun, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn bun_dev_command(root: &Path, path: &Path) -> Command {
+    let home = root.join("home");
+    let mut command = oxiclean();
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"));
+    command
+}
+
+#[test]
+fn test_bun_default_cache_is_measured_and_cleaned_only_with_deep() {
+    let root = temp_root("bun_default");
+    let cache_entry = root.join("home/.bun/install/cache/package");
+    let empty_path = root.join("empty-bin");
+    fs::create_dir_all(cache_entry.parent().unwrap()).unwrap();
+    fs::create_dir_all(&empty_path).unwrap();
+    fs::write(&cache_entry, b"cached package").unwrap();
+
+    let shallow = bun_dev_command(&root, &empty_path)
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+    assert!(shallow.status.success(), "{shallow:?}");
+    assert!(
+        cache_entry.exists(),
+        "shallow dev cleanup removed Bun cache"
+    );
+
+    let deep = bun_dev_command(&root, &empty_path)
+        .args(["--dev", "--deep", "--yes"])
+        .output()
+        .unwrap();
+    assert!(deep.status.success(), "{deep:?}");
+    assert!(
+        !cache_entry.exists(),
+        "deep cleanup left Bun cache contents"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_bun_owner_uses_authoritative_custom_root_and_dry_run_does_not_clear() {
+    let root = temp_root("bun_owner");
+    let custom = root.join("custom-cache");
+    let custom_entry = custom.join("package");
+    let default_entry = root.join("home/.bun/install/cache/old-package");
+    let installed_bun = root.join("home/.bun/bin/bun");
+    let log = root.join("bun.log");
+    fs::create_dir_all(&custom).unwrap();
+    fs::create_dir_all(default_entry.parent().unwrap()).unwrap();
+    fs::create_dir_all(installed_bun.parent().unwrap()).unwrap();
+    fs::write(&custom_entry, b"custom package").unwrap();
+    fs::write(&default_entry, b"old default").unwrap();
+    fs::write(&installed_bun, b"installed binary").unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\ncase \"$*\" in\n  'pm cache') printf '%s\\n' '{custom}' ;;\n  'pm cache rm') [ \"$BUN_INSTALL_CACHE_DIR\" = '{custom}' ] || exit 9; /bin/rm -f '{entry}' ;;\n  *) exit 2 ;;\nesac\n",
+        log = log.display(),
+        custom = custom.display(),
+        entry = custom_entry.display(),
+    );
+    let bin = fake_bun(&root, &script);
+
+    let dry_run = bun_dev_command(&root, &bin)
+        .args(["--dev", "--deep", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    let stdout = String::from_utf8_lossy(&dry_run.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let report: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(report["operations"]["dev"], 0);
+    assert!(
+        custom_entry.exists(),
+        "dry-run called Bun's mutating command"
+    );
+    assert_eq!(fs::read_to_string(&log).unwrap(), "pm cache\n");
+
+    fs::write(&log, b"").unwrap();
+    let clean = bun_dev_command(&root, &bin)
+        .args(["--dev", "--deep", "--yes"])
+        .output()
+        .unwrap();
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(
+        !custom_entry.exists(),
+        "Bun owner did not clear its custom root"
+    );
+    assert!(
+        default_entry.exists(),
+        "custom Bun cleanup removed the old default"
+    );
+    assert!(
+        installed_bun.exists(),
+        "custom Bun cleanup removed an installed binary"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "pm cache\npm cache\npm cache rm\n"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_bun_invalid_discovery_warns_without_default_fallback() {
+    for (label, output) in [
+        ("empty", ""),
+        ("multiline", "/cache/one\\n/cache/two\\n"),
+        ("relative", "relative/cache\\n"),
+    ] {
+        let root = temp_root(&format!("bun_invalid_{label}"));
+        let default_entry = root.join("home/.bun/install/cache/package");
+        let log = root.join("bun.log");
+        fs::create_dir_all(default_entry.parent().unwrap()).unwrap();
+        fs::write(&default_entry, b"keep default").unwrap();
+        let script = format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n[ \"$*\" = 'pm cache' ] || exit 8\nprintf '{output}'\n",
+            log = log.display(),
+        );
+        let bin = fake_bun(&root, &script);
+
+        let result = bun_dev_command(&root, &bin)
+            .args(["--dev", "--deep", "--yes"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{result:?}");
+        let stdout = String::from_utf8_lossy(&result.stdout);
+        assert!(
+            stdout.contains("Skipped bun dev-cache scope"),
+            "{label}: {stdout}"
+        );
+        assert!(
+            default_entry.exists(),
+            "{label} output fell back to the default"
+        );
+        assert_eq!(fs::read_to_string(&log).unwrap(), "pm cache\n");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn test_bun_owner_failure_frees_nothing_and_never_deletes_directly() {
+    let root = temp_root("bun_owner_failure");
+    let custom = root.join("custom-cache");
+    let custom_entry = custom.join("package");
+    let log = root.join("bun.log");
+    fs::create_dir_all(&custom).unwrap();
+    fs::create_dir_all(root.join("home")).unwrap();
+    fs::write(&custom_entry, b"keep after failure").unwrap();
+    let script = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{log}'\n[ \"$*\" = 'pm cache' ] && printf '%s\\n' '{custom}' && exit 0\nexit 7\n",
+        log = log.display(),
+        custom = custom.display(),
+    );
+    let bin = fake_bun(&root, &script);
+
+    let result = bun_dev_command(&root, &bin)
+        .args(["--dev", "--deep", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(result.status.success(), "{result:?}");
+    let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
+    assert_eq!(report["operations"]["dev"], 0);
+    assert!(
+        custom_entry.exists(),
+        "failed owner command fell back to deletion"
+    );
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "pm cache\npm cache\npm cache rm\n"
+    );
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

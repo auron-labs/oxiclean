@@ -374,6 +374,8 @@ A few things it explicitly *won't* do — the ones that bite people:
 - `~/.cargo/bin` is never touched (your installed binaries, not a cache)
 - pnpm's store is hardlinked into every `node_modules` on the disk, so wiping it
   breaks every project — it runs `pnpm store prune` instead
+- Bun's global package cache is only cleared with `--dev --deep`; when Bun is
+  installed, its own cache command resolves and clears the active cache root
 - poetry's `virtualenvs/`, gradle's `wrapper/`, npm globals and aura's restore
   points are all preserved
 
@@ -603,7 +605,10 @@ These guarded container cases do not cover immutable/atomic-system VM paths.
 The interesting tests aren't the trivial "does this format correctly" checks —
 they're the regression guards: user-installed owner commands retaining their
 path, timing out without pipe deadlocks or zombies, and guarded caches staying
-intact while matching processes run; the dev cleaner never targeting `~/.cargo/bin`,
+intact while matching processes run; Bun cache cleanup requiring `--deep`, using
+its authoritative custom root and owner command without falling back after a
+failure, and preserving its installed binaries and orphaned default cache; the
+dev cleaner never targeting `~/.cargo/bin`,
 `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never
 selecting protected dev, model, relocated, or cache-adjacent state trees for
 deletion, and never claiming silently protected state can be cleaned with
@@ -687,7 +692,7 @@ If it's based on any supported family (Arch, Debian, Fedora, openSUSE, Void, Alp
 <details>
 <summary>Will <code>--dev</code> break my Rust/Node/Python projects?</summary>
 
-No. Without `--deep` it only removes things rebuilt locally with no network (cargo's extracted sources, pip's wheel cache, npm's download cache). With `--deep` it also clears caches that *will* re-download, so don't run that on a metered connection.
+No. Without `--deep` it only removes things rebuilt locally with no network (cargo's extracted sources, pip's wheel cache, npm's download cache). With `--deep` it also clears caches that *will* re-download, including Bun's global package cache, so don't run that on a metered connection.
 
 What it explicitly *cannot* break is your installed binaries — `~/.cargo/bin`, npm globals, poetry virtualenvs and gradle's wrapper are preserved by design, with tests that fail loudly if anyone changes that.
 </details>
