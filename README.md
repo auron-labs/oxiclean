@@ -382,7 +382,8 @@ It looks like this:
 ```
   ━━▶ Dev Cache
     ℹ Scanning...
-      • npm                    542.56 MB   ✓ safe
+      • npm                    542.56 MB   ⚠ re-download on next install
+      • npm cache verify          --      ✓ gc unreferenced
       • pnpm                     5.74 KB   ✓ store prune
       • pip                      9.83 MB   ✓ safe
       • uv                     305.98 MB   ✓ safe
@@ -399,6 +400,10 @@ A few things it explicitly *won't* do — the ones that bite people:
 - `~/.cargo/bin` is never touched (your installed binaries, not a cache)
 - pnpm's store is hardlinked into every `node_modules` on the disk, so wiping it
   breaks every project — it runs `pnpm store prune` instead
+- npm's configured cache and log paths are honored independently. Ordinary
+  `--dev` runs `npm cache verify` to collect unreferenced content and clears
+  diagnostic logs; full `_cacache` and `_npx` clearing requires `--dev --deep`.
+  Active npm/npx work, including tools executing from `_npx`, blocks deletion
 - Bun's global package cache is only cleared with `--dev --deep`; when Bun is
   installed, its own cache command resolves and clears the active cache root
 - Corepack's package-manager cache is only cleared with `--dev --deep`, using
@@ -652,7 +657,9 @@ Bun cache cleanup requiring `--deep`, using
 its authoritative custom root and owner command without falling back after a
 failure, and preserving its installed binaries and orphaned default cache;
 Corepack cache precedence, deep gate, scoped owner command, failure preservation,
-and generic-cache protection; the
+and generic-cache protection; npm configured cache/log discovery, fail-closed
+probes, shallow verify, deep isolation, dry-run behavior, and active npm/npx
+guards; the
 dev cleaner never targeting `~/.cargo/bin`,
 `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never
 selecting protected dev, model, relocated, or cache-adjacent state trees for
@@ -737,7 +744,10 @@ If it's based on any supported family (Arch, Debian, Fedora, openSUSE, Void, Alp
 <details>
 <summary>Will <code>--dev</code> break my Rust/Node/Python projects?</summary>
 
-No. Without `--deep` it only removes things rebuilt locally with no network (cargo's extracted sources, pip's wheel cache, npm's download cache). With `--deep` it also clears caches that *will* re-download, including Bun's and Corepack's global caches, so don't run that on a metered connection.
+No. Without `--deep` it only removes things rebuilt locally with no network and
+runs npm's supported cache verification/garbage collection. With `--deep` it
+also clears caches that *will* re-download, including npm/npx, Bun, and
+Corepack caches, so don't run that on a metered connection.
 
 What it explicitly *cannot* break is your installed binaries — `~/.cargo/bin`, npm globals, poetry virtualenvs and gradle's wrapper are preserved by design, with tests that fail loudly if anyone changes that.
 </details>

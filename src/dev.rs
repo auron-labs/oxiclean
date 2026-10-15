@@ -306,6 +306,31 @@ fn pnpm_store_paths() -> Option<Vec<PathBuf>> {
     xdg_data_join("pnpm/store").map(|path| vec![path])
 }
 
+fn npm_cache_root() -> Option<PathBuf> {
+    if utils::which("npm") {
+        return utils::capture_user("npm", &["config", "get", "cache"], utils::PROBE_TIMEOUT)
+            .and_then(|output| parse_single_path(&output));
+    }
+    home_join(".npm")
+}
+
+fn npm_cacache_paths() -> Option<Vec<PathBuf>> {
+    npm_cache_root().map(|root| vec![root.join("_cacache")])
+}
+
+fn npx_cache_paths() -> Option<Vec<PathBuf>> {
+    npm_cache_root().map(|root| vec![root.join("_npx")])
+}
+
+fn npm_logs_paths() -> Option<Vec<PathBuf>> {
+    if utils::which("npm") {
+        return utils::capture_user("npm", &["config", "get", "logs-dir"], utils::PROBE_TIMEOUT)
+            .and_then(|output| parse_single_path(&output))
+            .map(|path| vec![path]);
+    }
+    home_join(".npm/_logs").map(|path| vec![path])
+}
+
 fn bun_cache_paths() -> Option<Vec<PathBuf>> {
     if utils::which("bun") {
         return utils::capture_user("bun", &["pm", "cache"], utils::PROBE_TIMEOUT)
@@ -969,11 +994,58 @@ fn scan_codex_daemon_at(
 /// Build the full list of dev-tool caches present on this system.
 /// Tools that aren't installed (or whose cache doesn't exist yet)
 /// are silently omitted.
-fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
+fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCache> {
     let mut out: Vec<DevCache> = Vec::new();
 
     // ── Node ecosystem ──
-    if let Some(c) = scan_simple("npm", home_join(".npm/_cacache"), "safe", warnings) {
+    if let Some(c) = scan_paths_with_measure(
+        "npm",
+        npm_cacache_paths(),
+        "re-download on next install",
+        true,
+        true,
+        warnings,
+    ) {
+        out.push(c);
+    }
+    if !deep && utils::which("npm") {
+        if let Some(roots) = npm_cacache_paths().and_then(|paths| {
+            validate_cache_roots(paths, utils::home_dir().as_deref().map(Path::new))
+        }) {
+            if !roots.is_empty() {
+                out.push(DevCache {
+                    name: "npm cache verify",
+                    size: 0,
+                    needs_redownload: false,
+                    note: "gc unreferenced",
+                    action_roots: roots.clone(),
+                    roots,
+                    measured: None,
+                    codex_daemon: None,
+                });
+            }
+        } else {
+            warnings.report("npm cache verify");
+        }
+    }
+    if let Some(c) = scan_paths_with_measure(
+        "npm logs",
+        npm_logs_paths(),
+        "diagnostics",
+        false,
+        true,
+        warnings,
+    ) {
+        out.push(c);
+    }
+    if let Some(c) = scan_paths_with_measure(
+        "npx",
+        npx_cache_paths(),
+        "re-download on next run",
+        true,
+        true,
+        warnings,
+    ) {
         out.push(c);
     }
     if let Some(c) = scan_simple("yarn (classic)", home_join(".cache/yarn"), "safe", warnings) {
@@ -1500,7 +1572,7 @@ fn clean_dir_contents_except(path: &Path, keep: &[&str]) -> u64 {
 
 fn busy_processes(c: &DevCache) -> Option<utils::ProcessMatcher<'_>> {
     let (names, argv): (&[&str], &[&str]) = match c.name {
-        "npm" => (&["npm", "npx"], &[]),
+        "npm" | "npm cache verify" | "npm logs" | "npx" => (&["npm", "npx"], &[]),
         "pnpm" => (&["pnpm", "pn", "pnpm.cjs", "pnpm.mjs"], &[]),
         "cargo registry/src" | "cargo git/checkouts" | "cargo registry/cache" | "cargo git/db" => (
             &[
@@ -1526,7 +1598,7 @@ fn busy_processes(c: &DevCache) -> Option<utils::ProcessMatcher<'_>> {
     Some(utils::ProcessMatcher {
         names,
         argv,
-        under: if c.name == "codex marketplace staging" {
+        under: if matches!(c.name, "codex marketplace staging" | "npx") {
             &c.action_roots
         } else {
             &[]
@@ -1534,12 +1606,18 @@ fn busy_processes(c: &DevCache) -> Option<utils::ProcessMatcher<'_>> {
     })
 }
 
-fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnings) -> u64 {
+fn clean_one_with_process_check(
+    c: &mut DevCache,
+    deep: bool,
+    dry_run: bool,
+    process_running: impl Fn(&utils::ProcessMatcher<'_>) -> Option<bool>,
+    warnings: &mut ScopeWarnings,
+) -> u64 {
     if c.roots.is_empty() || (c.needs_redownload && !deep) || dry_run {
         return 0;
     }
     if let Some(matcher) = busy_processes(c) {
-        if utils::process_running(&matcher) != Some(false) {
+        if process_running(&matcher) != Some(false) {
             utils::skip(&format!("{} is in use — skipped", c.name));
             return 0;
         }
@@ -1554,6 +1632,8 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
             warnings,
         ),
         "npm"
+        | "npm logs"
+        | "npx"
         | "yarn (classic)"
         | "yarn (berry)"
         | "pipenv"
@@ -1567,6 +1647,22 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
         | "codex logs"
         | "mise"
         | "maven (.m2)" => clean_scanned(c, warnings),
+
+        "npm cache verify" => {
+            let before = bytes_remaining(c);
+            if run_scoped_command_user(
+                c,
+                npm_cacache_paths,
+                "npm",
+                &["cache", "verify"],
+                &[],
+                warnings,
+            ) {
+                before.saturating_sub(bytes_remaining(c))
+            } else {
+                0
+            }
+        }
 
         "bun" if utils::which("bun") => {
             let root = c.roots.first().expect("checked non-empty roots");
@@ -1703,6 +1799,10 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
     }
 }
 
+fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWarnings) -> u64 {
+    clean_one_with_process_check(c, deep, dry_run, utils::process_running, warnings)
+}
+
 /// Clear all selected NuGet locals after one scope preflight. The individual
 /// NuGet commands can remove their own directories, so the transient and deep
 /// global entries must share this single action rather than revalidate between
@@ -1742,7 +1842,7 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
 
     utils::info("Scanning...");
     let mut scope_warnings = ScopeWarnings::new(deep);
-    let mut caches = scan_all_with_warnings(&mut scope_warnings);
+    let mut caches = scan_all_with_warnings(deep, &mut scope_warnings);
     if caches.is_empty() {
         utils::info("No dev-tool caches detected");
         return 0;
@@ -1751,7 +1851,11 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
     print_summary(&caches, deep);
 
     let to_clean = cleanable_size(&caches, deep);
-    if to_clean == 0 && !caches.iter().any(|c| c.name == "ruby gems (old versions)") {
+    if to_clean == 0
+        && !caches
+            .iter()
+            .any(|c| matches!(c.name, "ruby gems (old versions)" | "npm cache verify"))
+    {
         utils::success("Nothing to clean");
         return 0;
     }
@@ -1878,6 +1982,180 @@ mod tests {
             .unwrap()
             .clone()
             .map(|path| vec![path])
+    }
+
+    #[test]
+    fn npm_deterministic_child() {
+        let Some(root) = std::env::var_os("NPM_UNIT_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let home = root.join("home");
+        let cache = home.join("custom-cache");
+        let logs = home.join("custom-logs");
+        let referenced = cache.join("_cacache/content/referenced");
+        let orphan = cache.join("_cacache/content/orphan");
+        let npx = cache.join("_npx/run/package");
+        let log = logs.join("debug.log");
+        let sibling = cache.join("keep/sibling");
+        let config = home.join(".npmrc");
+        let default_cache = home.join(".npm/_cacache/default");
+        for (path, contents) in [
+            (&referenced, b"reference".as_slice()),
+            (&orphan, b"orphan".as_slice()),
+            (&npx, b"npx-data".as_slice()),
+            (&log, b"log!".as_slice()),
+            (&sibling, b"sibling".as_slice()),
+            (&config, b"config".as_slice()),
+            (&default_cache, b"default".as_slice()),
+        ] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, contents).unwrap();
+        }
+
+        let mut shallow = scan_all_with_warnings(false, &mut ScopeWarnings::new(false));
+        let shallow_freed: Vec<_> = shallow
+            .iter_mut()
+            .map(|cache| {
+                (
+                    cache.name,
+                    clean_one_with_process_check(
+                        cache,
+                        false,
+                        false,
+                        |_| Some(false),
+                        &mut ScopeWarnings::new(false),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shallow_freed,
+            [
+                ("npm", 0),
+                ("npm cache verify", 6),
+                ("npm logs", 4),
+                ("npx", 0),
+            ]
+        );
+        assert!(referenced.exists() && npx.exists());
+        assert!(!orphan.exists() && !log.exists());
+        assert_eq!(
+            fs::read_to_string(root.join("npm.log"))
+                .unwrap()
+                .lines()
+                .filter(|line| *line == "cache verify")
+                .count(),
+            1
+        );
+
+        fs::write(&orphan, b"orphan").unwrap();
+        fs::write(&log, b"log!").unwrap();
+        let mut deep = scan_all_with_warnings(true, &mut ScopeWarnings::new(true));
+        let deep_freed: Vec<_> = deep
+            .iter_mut()
+            .map(|cache| {
+                (
+                    cache.name,
+                    clean_one_with_process_check(
+                        cache,
+                        true,
+                        false,
+                        |_| Some(false),
+                        &mut ScopeWarnings::new(true),
+                    ),
+                )
+            })
+            .collect();
+        assert_eq!(deep_freed, [("npm", 15), ("npm logs", 4), ("npx", 8)]);
+        assert_eq!(fs::read_dir(cache.join("_cacache")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(cache.join("_npx")).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&logs).unwrap().count(), 0);
+        assert!(sibling.exists() && config.exists() && default_cache.exists());
+
+        for path in [&referenced, &npx, &log] {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"x").unwrap();
+        }
+        fs::write(&orphan, b"x").unwrap();
+        fs::write(root.join("npm.log"), b"").unwrap();
+        let mut blocked = scan_all_with_warnings(false, &mut ScopeWarnings::new(false));
+        assert_eq!(
+            blocked.iter().map(|cache| cache.name).collect::<Vec<_>>(),
+            ["npm", "npm cache verify", "npm logs", "npx"]
+        );
+        assert_eq!(
+            blocked
+                .iter_mut()
+                .map(|cache| clean_one_with_process_check(
+                    cache,
+                    cache.needs_redownload,
+                    false,
+                    |_| Some(true),
+                    &mut ScopeWarnings::new(false),
+                ))
+                .sum::<u64>(),
+            0
+        );
+        assert_eq!(
+            blocked
+                .iter_mut()
+                .map(|cache| clean_one_with_process_check(
+                    cache,
+                    cache.needs_redownload,
+                    false,
+                    |_| None,
+                    &mut ScopeWarnings::new(false),
+                ))
+                .sum::<u64>(),
+            0
+        );
+        assert!(referenced.exists() && orphan.exists() && npx.exists() && log.exists());
+        assert!(!fs::read_to_string(root.join("npm.log"))
+            .unwrap()
+            .lines()
+            .any(|line| line == "cache verify"));
+    }
+
+    #[test]
+    fn test_npm_cleanup_success_and_process_guards_are_deterministic() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from("/tmp/opencode").join(format!(
+            "oxiclean_dev_npm_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let bin = root.join("bin");
+        let npm = bin.join("npm");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&bin).unwrap();
+        fs::write(
+            &npm,
+            "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NPM_UNIT_ROOT/npm.log\"\ncase \"$*\" in\n  'config get cache') printf '%s\\n' \"$NPM_UNIT_ROOT/home/custom-cache\" ;;\n  'config get logs-dir') printf '%s\\n' \"$NPM_UNIT_ROOT/home/custom-logs\" ;;\n  'cache verify') /bin/rm -f -- \"$NPM_UNIT_ROOT/home/custom-cache/_cacache/content/orphan\" ;;\n  *) exit 8 ;;\nesac\n",
+        )
+        .unwrap();
+        fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "dev::tests::npm_deterministic_child",
+                "--nocapture",
+            ])
+            .env_clear()
+            .env("HOME", root.join("home"))
+            .env("PATH", &bin)
+            .env("NPM_UNIT_ROOT", &root)
+            .output()
+            .unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert!(
+            output.status.success(),
+            "stdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     // ── scan helpers behaviour ──────────────────────────
@@ -2382,7 +2660,7 @@ mod tests {
         let cmdline = (0..100)
             .find_map(|_| {
                 let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-                if cmdline.is_empty() {
+                if cmdline.split(|byte| *byte == 0).next() != Some(argv0.as_os_str().as_bytes()) {
                     std::thread::sleep(Duration::from_millis(1));
                     None
                 } else {
@@ -2871,7 +3149,7 @@ mod tests {
         }
 
         let scan_gradle = || {
-            scan_all_with_warnings(&mut ScopeWarnings::new(false))
+            scan_all_with_warnings(false, &mut ScopeWarnings::new(false))
                 .into_iter()
                 .filter(|cache| cache.name.starts_with("gradle "))
                 .collect::<Vec<_>>()

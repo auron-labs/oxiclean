@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
 static MISE_TEST: Mutex<()> = Mutex::new(());
+static NPM_TEST: Mutex<()> = Mutex::new(());
 
 fn oxiclean() -> Command {
     Command::new(env!("CARGO_BIN_EXE_oxiclean"))
@@ -627,6 +628,256 @@ fn mise_dev_command(root: &Path, path: &Path) -> Command {
         .env("XDG_DATA_HOME", home.join(".local/share"))
         .env("MISE_LOG", root.join("mise.log"));
     command
+}
+
+fn fake_npm(root: &Path) -> PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let npm = bin.join("npm");
+    fs::write(
+        &npm,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$NPM_LOG\"\ncase \"$*\" in\n  'config get cache')\n    [ \"${NPM_SLEEP_CACHE:-0}\" = 1 ] && /bin/sleep 3\n    printf '%b' \"$NPM_CACHE_OUTPUT\"\n    ;;\n  'config get logs-dir') printf '%b' \"$NPM_LOGS_OUTPUT\" ;;\n  'cache verify') [ -n \"${NPM_VERIFY_REMOVE:-}\" ] && /bin/rm -f -- \"$NPM_VERIFY_REMOVE\" ;;\n  *) exit 8 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&npm, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn npm_dev_command(root: &Path, path: &Path) -> Command {
+    let home = root.join("home");
+    let mut command = oxiclean();
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("NPM_LOG", root.join("npm.log"));
+    command
+}
+
+fn wait_for_process_token(pid: u32, token: &[u8]) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !fs::read(format!("/proc/{pid}/cmdline"))
+        .is_ok_and(|cmdline| cmdline.split(|byte| *byte == 0).any(|arg| arg == token))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "fixture process did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+}
+
+#[test]
+fn test_npm_absent_uses_home_cache_and_logs() {
+    let _lock = NPM_TEST.lock().unwrap_or_else(|error| error.into_inner());
+    let root = temp_root("npm_absent");
+    let cache_entry = root.join("home/.npm/_cacache/package");
+    let npx_entry = root.join("home/.npm/_npx/package");
+    let log_entry = root.join("home/.npm/_logs/debug.log");
+    let empty_bin = root.join("empty-bin");
+    fs::create_dir_all(&empty_bin).unwrap();
+    for entry in [&cache_entry, &npx_entry, &log_entry] {
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(entry, b"fixture").unwrap();
+    }
+
+    let output = npm_dev_command(&root, &empty_bin)
+        .args(["--dev", "--dry-run"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("npm") && stdout.contains("npx"), "{stdout}");
+    assert!(cache_entry.exists(), "shallow cleanup removed npm packages");
+    assert!(npx_entry.exists(), "shallow cleanup removed npx packages");
+    assert!(log_entry.exists(), "dry-run removed HOME fallback logs");
+    assert!(!root.join("npm.log").exists(), "missing npm was invoked");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_npm_configured_dry_run_is_safe_json() {
+    let _lock = NPM_TEST.lock().unwrap_or_else(|error| error.into_inner());
+    let root = temp_root("npm_configured");
+    let home = root.join("home");
+    let cache = home.join("custom-cache");
+    let logs = home.join("custom-logs");
+    let referenced = cache.join("_cacache/content/referenced");
+    let orphan = cache.join("_cacache/content/orphan");
+    let npx = cache.join("_npx/run/package");
+    let log = logs.join("debug.log");
+    let sibling = cache.join("keep/sibling");
+    let config = home.join(".npmrc");
+    let default_cache = home.join(".npm/_cacache/default");
+    for entry in [
+        &referenced,
+        &orphan,
+        &npx,
+        &log,
+        &sibling,
+        &config,
+        &default_cache,
+    ] {
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(entry, b"fixture").unwrap();
+    }
+    let bin = fake_npm(&root);
+    let configured = |command: &mut Command| {
+        command
+            .env("NPM_CACHE_OUTPUT", format!("{}\n", cache.display()))
+            .env("NPM_LOGS_OUTPUT", format!("{}\n", logs.display()))
+            .env("NPM_VERIFY_REMOVE", &orphan);
+    };
+
+    let mut dry_command = npm_dev_command(&root, &bin);
+    configured(&mut dry_command);
+    let dry_run = dry_command
+        .args(["--dev", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    let stdout = String::from_utf8_lossy(&dry_run.stdout);
+    assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
+    let report: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(report["operations"]["dev"], 0);
+    assert!(referenced.exists() && orphan.exists() && npx.exists() && log.exists());
+    assert!(!fs::read_to_string(root.join("npm.log"))
+        .unwrap()
+        .lines()
+        .any(|line| line == "cache verify"));
+
+    let probes = fs::read_to_string(root.join("npm.log")).unwrap();
+    assert!(probes.lines().any(|line| line == "config get cache"));
+    assert!(probes.lines().any(|line| line == "config get logs-dir"));
+    assert!(!probes.lines().any(|line| line == "cache verify"));
+    assert!(sibling.exists() && config.exists() && default_cache.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_npm_invalid_probes_warn_and_never_fall_back() {
+    let _lock = NPM_TEST.lock().unwrap_or_else(|error| error.into_inner());
+    for (label, cache_output, logs_output, timeout, survivor) in [
+        (
+            "relative_cache",
+            "relative/cache\n",
+            "{logs}\n",
+            false,
+            "home/.npm/_cacache/default",
+        ),
+        (
+            "multiline_logs",
+            "{cache}\n",
+            "/logs/one\n/logs/two\n",
+            false,
+            "home/.npm/_logs/default",
+        ),
+        (
+            "timeout_cache",
+            "{cache}\n",
+            "{logs}\n",
+            true,
+            "home/.npm/_cacache/default",
+        ),
+    ] {
+        let root = temp_root(&format!("npm_invalid_{label}"));
+        let cache = root.join("home/custom-cache");
+        let logs = root.join("home/custom-logs");
+        let survivor = root.join(survivor);
+        fs::create_dir_all(survivor.parent().unwrap()).unwrap();
+        fs::write(&survivor, b"must survive").unwrap();
+        let bin = fake_npm(&root);
+        let output = npm_dev_command(&root, &bin)
+            .env(
+                "NPM_CACHE_OUTPUT",
+                cache_output.replace("{cache}", &cache.to_string_lossy()),
+            )
+            .env(
+                "NPM_LOGS_OUTPUT",
+                logs_output.replace("{logs}", &logs.to_string_lossy()),
+            )
+            .env("NPM_SLEEP_CACHE", if timeout { "1" } else { "0" })
+            .args(["--dev", "--deep", "--yes"])
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{label}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Skipped npm"), "{label}: {stdout}");
+        assert!(survivor.exists(), "{label}: invalid probe used a fallback");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn test_active_npm_and_npx_cache_processes_block_cleanup() {
+    let _lock = NPM_TEST.lock().unwrap_or_else(|error| error.into_inner());
+    let root = temp_root("npm_busy");
+    let cache = root.join("home/cache");
+    let logs = root.join("home/logs");
+    let cacache_entry = cache.join("_cacache/package");
+    let npx_entry = cache.join("_npx/run/package");
+    let log_entry = logs.join("debug.log");
+    for entry in [&cacache_entry, &npx_entry, &log_entry] {
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(entry, b"fixture").unwrap();
+    }
+    let bin = fake_npm(&root);
+    let run = |command: &mut Command| {
+        command
+            .env("NPM_CACHE_OUTPUT", format!("{}\n", cache.display()))
+            .env("NPM_LOGS_OUTPUT", format!("{}\n", logs.display()));
+    };
+
+    let mut active_npm = Command::new("/bin/sh")
+        .arg0("npm")
+        .args(["-c", "read value"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_process_token(active_npm.id(), b"npm");
+    let mut command = npm_dev_command(&root, &bin);
+    run(&mut command);
+    let blocked = command.args(["--dev", "--yes"]).output().unwrap();
+    let _ = active_npm.kill();
+    active_npm.wait().unwrap();
+    assert!(blocked.status.success(), "{blocked:?}");
+    assert!(log_entry.exists(), "active npm did not protect npm logs");
+    assert!(String::from_utf8_lossy(&blocked.stdout).contains("is in use"));
+    assert!(!fs::read_to_string(root.join("npm.log"))
+        .unwrap()
+        .lines()
+        .any(|line| line == "cache verify"));
+
+    let mut npx_tool = Command::new("/bin/sh")
+        .arg0("fixture-worker")
+        .args([
+            "-c",
+            "read value",
+            cache.join("_npx/run/tool").to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    wait_for_process_token(
+        npx_tool.id(),
+        cache.join("_npx/run/tool").to_str().unwrap().as_bytes(),
+    );
+    let mut command = npm_dev_command(&root, &bin);
+    run(&mut command);
+    let blocked = command.args(["--dev", "--deep", "--yes"]).output().unwrap();
+    let _ = npx_tool.kill();
+    npx_tool.wait().unwrap();
+    assert!(blocked.status.success(), "{blocked:?}");
+    assert!(
+        npx_entry.exists(),
+        "process executing from _npx did not protect it"
+    );
+    assert!(String::from_utf8_lossy(&blocked.stdout).contains("npx is in use"));
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]
