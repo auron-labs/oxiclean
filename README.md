@@ -112,7 +112,8 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
 - Python: uv, pipenv, poetry (cache only — your virtualenvs stay), conda (`conda clean`, never your envs)
 - pip cache (needs `--deep`; purged through `pip`, or `pip3` when `pip` is unavailable)
 - Rust: Cargo registry archives/sources and git databases/checkouts (all require
-  `--dev --deep`; honors `CARGO_HOME`)
+  `--dev --deep`; honors `CARGO_HOME`); when multiple rustup toolchains are
+  installed, `--dev` prints a review-only hint without removing or counting them
 - Go modules (needs `--deep` since it re-downloads)
 - Ruby gems (old versions), PHP composer, Maven, and Gradle's local build cache;
   Gradle's downloaded dependencies require `--deep`

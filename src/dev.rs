@@ -219,6 +219,13 @@ fn parse_path_list(output: &str) -> Option<Vec<PathBuf>> {
     (!paths.is_empty() && paths.iter().all(|path| !path.as_os_str().is_empty())).then_some(paths)
 }
 
+fn toolchain_count(output: &str) -> usize {
+    output
+        .lines()
+        .filter(|line| !line.trim().is_empty())
+        .count()
+}
+
 /// Parse all Conda package directories; `conda clean` can affect each one.
 fn parse_conda_pkgs_dirs(json: &str) -> Option<Vec<PathBuf>> {
     let info = serde_json::from_str::<serde_json::Value>(json).ok()?;
@@ -1941,12 +1948,22 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
     utils::info("Scanning...");
     let mut scope_warnings = ScopeWarnings::new(deep);
     let mut caches = scan_all_with_warnings(deep, &mut scope_warnings);
+    print_summary(&caches, deep);
+    if utils::which("rustup") {
+        if let Some(output) =
+            utils::capture_user("rustup", &["toolchain", "list"], utils::PROBE_TIMEOUT)
+        {
+            let count = toolchain_count(&output);
+            if count > 1 {
+                utils::info(&format!(
+                    "{count} Rust toolchains installed — review with `rustup toolchain list`"
+                ));
+            }
+        }
+    }
     if caches.is_empty() {
-        utils::info("No dev-tool caches detected");
         return 0;
     }
-
-    print_summary(&caches, deep);
 
     let to_clean = cleanable_size(&caches, deep);
     if to_clean == 0
@@ -2080,6 +2097,22 @@ mod tests {
             .unwrap()
             .clone()
             .map(|path| vec![path])
+    }
+
+    #[test]
+    fn counts_rustup_toolchains() {
+        assert_eq!(toolchain_count(""), 0);
+        assert_eq!(toolchain_count(" \n\t\n"), 0);
+        assert_eq!(
+            toolchain_count("stable-x86_64-unknown-linux-gnu (active, default)"),
+            1
+        );
+        assert_eq!(
+            toolchain_count(
+                "stable-x86_64-unknown-linux-gnu (active, default)\n\nnightly-x86_64-unknown-linux-gnu"
+            ),
+            2
+        );
     }
 
     #[test]

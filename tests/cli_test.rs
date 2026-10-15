@@ -540,6 +540,34 @@ fn fake_bun(root: &Path, script: &str) -> PathBuf {
     bin
 }
 
+fn fake_rustup(root: &Path) -> PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let rustup = bin.join("rustup");
+    fs::write(
+        &rustup,
+        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$*\" \"$RUSTUP_HOME\" >> \"$RUSTUP_LOG\"\n[ \"$*\" = 'toolchain list' ] || exit 8\n[ \"${RUSTUP_FAIL:-0}\" = 1 ] && exit 7\nprintf '%b' \"$RUSTUP_OUTPUT\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&rustup, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn rustup_dev_command(root: &Path, path: &Path) -> Command {
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mut command = oxiclean();
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("RUSTUP_HOME", root.join("custom-rustup"))
+        .env("RUSTUP_LOG", root.join("rustup.log"));
+    command
+}
+
 fn bun_dev_command(root: &Path, path: &Path) -> Command {
     let home = root.join("home");
     let mut command = oxiclean();
@@ -1645,6 +1673,85 @@ fn test_dev_json() {
         assert_eq!(report["dry_run"], true);
         assert!(root.join("home/.npm/_cacache/entry").exists());
     }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_rustup_toolchain_hint_is_review_only_and_suppressed_when_inapplicable() {
+    let root = temp_root("rustup_hint");
+    let bin = fake_rustup(&root);
+    let output = rustup_dev_command(&root, &bin)
+        .env(
+            "RUSTUP_OUTPUT",
+            "stable-x86_64-unknown-linux-gnu (default)\nnightly-x86_64-unknown-linux-gnu\n",
+        )
+        .args(["--dev", "--dry-run"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("No dev-tool caches detected"), "{stdout}");
+    assert!(
+        stdout.contains("2 Rust toolchains installed — review with `rustup toolchain list`"),
+        "{stdout}"
+    );
+    assert_eq!(
+        fs::read_to_string(root.join("rustup.log")).unwrap(),
+        format!("toolchain list\n{}\n", root.join("custom-rustup").display())
+    );
+
+    for (label, output, fail, mode) in [
+        (
+            "one",
+            "stable-x86_64-unknown-linux-gnu (active, default)\n",
+            "0",
+            "--verbose",
+        ),
+        ("failed", "stable\nnightly\n", "1", "--verbose"),
+        ("quiet", "stable\nnightly\n", "0", "--quiet"),
+    ] {
+        fs::write(root.join("rustup.log"), b"").unwrap();
+        let result = rustup_dev_command(&root, &bin)
+            .env("RUSTUP_OUTPUT", output)
+            .env("RUSTUP_FAIL", fail)
+            .args(["--dev", "--dry-run", mode])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{label}: {result:?}");
+        assert!(
+            !String::from_utf8_lossy(&result.stdout).contains("Rust toolchains installed"),
+            "{label}: {}",
+            String::from_utf8_lossy(&result.stdout)
+        );
+        assert_eq!(
+            fs::read_to_string(root.join("rustup.log")).unwrap(),
+            format!("toolchain list\n{}\n", root.join("custom-rustup").display()),
+            "{label}"
+        );
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_rustup_toolchain_hint_does_not_change_json_or_accounting() {
+    let root = temp_root("rustup_json");
+    let bin = fake_rustup(&root);
+    let output = rustup_dev_command(&root, &bin)
+        .env("RUSTUP_OUTPUT", "stable\nnightly\n")
+        .args(["--dev", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert_eq!(stdout.trim().lines().count(), 1, "{stdout}");
+    assert!(!stdout.contains("Rust toolchains installed"), "{stdout}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_json_report_shape(&report);
+    assert_eq!(report["operations"], serde_json::json!({"dev": 0}));
+    assert_eq!(report["total_freed_bytes"], 0);
     fs::remove_dir_all(root).unwrap();
 }
 
