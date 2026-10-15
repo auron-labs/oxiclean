@@ -114,6 +114,8 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
 - Go modules (needs `--deep` since it re-downloads)
 - Ruby gems (old versions), PHP composer, Gradle caches, Maven
 - C/C++: ccache, and .NET: NuGet global packages
+- GitHub CLI: its local response cache through `gh config clear-cache` while `gh`
+  is idle (never remote GitHub Actions caches)
 - Codex: direct regular files in `$CODEX_HOME/log` (or `~/.codex/log`) older
   than 30 days, while Codex is idle; SQLite diagnostics and all other Codex
   state are preserved; abandoned marketplace upgrade staging older than 24 hours

@@ -575,6 +575,140 @@ fn corepack_dev_command(root: &Path, path: &Path) -> Command {
     command
 }
 
+fn fake_gh(root: &Path) -> PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let gh = bin.join("gh");
+    fs::write(
+        &gh,
+        "#!/bin/sh\nprintf '%s\\n%s\\n' \"$*\" \"$XDG_CACHE_HOME\" >> \"$GH_LOG\"\n[ \"$*\" = 'config clear-cache' ] || exit 8\n[ \"${GH_FAIL:-0}\" = 1 ] && exit 7\n/bin/rm -f \"$XDG_CACHE_HOME/gh/entry\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&gh, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn gh_dev_command(root: &Path, path: &Path) -> Command {
+    let home = root.join("home");
+    fs::create_dir_all(&home).unwrap();
+    let mut command = oxiclean();
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("GH_LOG", root.join("gh.log"));
+    command
+}
+
+#[test]
+fn test_gh_cache_cleanup_is_scoped_guarded_and_failure_safe() {
+    for (label, custom_xdg) in [("default", false), ("custom", true)] {
+        let root = temp_root(&format!("gh_{label}"));
+        let home = root.join("home");
+        let cache_home = if custom_xdg {
+            root.join("xdg-cache")
+        } else {
+            home.join(".cache")
+        };
+        let entry = cache_home.join("gh/entry");
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(&entry, b"GitHub CLI response cache").unwrap();
+        let bin = fake_gh(&root);
+        let mut command = gh_dev_command(&root, &bin);
+        if custom_xdg {
+            command.env("XDG_CACHE_HOME", &cache_home);
+        }
+        let output = command.args(["--dev", "--yes"]).output().unwrap();
+
+        assert!(output.status.success(), "{label}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("gh"),
+            "{label}: gh was not shown as an ordinary shallow row"
+        );
+        assert!(!entry.exists(), "{label}: owner did not clear the cache");
+        assert_eq!(
+            fs::read_to_string(root.join("gh.log")).unwrap(),
+            format!("config clear-cache\n{}\n", cache_home.display()),
+            "{label}: owner command or scoped XDG_CACHE_HOME differed"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    for (label, fake_owner) in [("missing", false), ("unsupported", true)] {
+        let root = temp_root(&format!("gh_{label}"));
+        let cache = root.join("home/.cache/gh");
+        let entry = cache.join("entry");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(&entry, b"keep on owner failure").unwrap();
+        let path = if fake_owner {
+            fake_gh(&root)
+        } else {
+            let path = root.join("empty-bin");
+            fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let output = gh_dev_command(&root, &path)
+            .env("GH_FAIL", "1")
+            .args(["--dev", "--yes", "--json"])
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{label}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["operations"]["dev"], 0, "{label}");
+        assert!(entry.exists(), "{label}: cache was deleted directly");
+        if fake_owner {
+            assert_eq!(
+                fs::read_to_string(root.join("gh.log")).unwrap(),
+                format!(
+                    "config clear-cache\n{}\n",
+                    cache.parent().unwrap().display()
+                )
+            );
+        } else {
+            assert!(!root.join("gh.log").exists());
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    let root = temp_root("gh_dry_run");
+    let cache = root.join("home/.cache/gh");
+    let entry = cache.join("entry");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&entry, b"keep in dry run").unwrap();
+    let bin = fake_gh(&root);
+    let output = gh_dev_command(&root, &bin)
+        .args(["--dev", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(entry.exists());
+    assert!(!root.join("gh.log").exists(), "dry-run invoked gh");
+
+    let shell = Path::new("/bin/sh");
+    let mut busy = Command::new(shell)
+        .arg0("gh")
+        .args(["-c", "read value"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = gh_dev_command(&root, &bin)
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+    let _ = busy.kill();
+    busy.wait().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(entry.exists(), "active gh did not guard its cache");
+    assert!(
+        !root.join("gh.log").exists(),
+        "active gh did not block owner command"
+    );
+    assert!(String::from_utf8_lossy(&output.stdout).contains("gh is in use"));
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn test_bun_default_cache_is_measured_and_cleaned_only_with_deep() {
     let root = temp_root("bun_default");

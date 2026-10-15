@@ -109,6 +109,10 @@ fn xdg_cache_join(suffix: &str) -> Option<PathBuf> {
         .or_else(|| home_join(&format!(".cache/{suffix}")))
 }
 
+fn gh_cache_paths() -> Option<Vec<PathBuf>> {
+    xdg_cache_join("gh").map(|path| vec![path])
+}
+
 fn xdg_data_join(suffix: &str) -> Option<PathBuf> {
     std::env::var_os("XDG_DATA_HOME")
         .filter(|path| !path.is_empty())
@@ -1018,6 +1022,11 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
         out.push(c);
     }
 
+    if let Some(c) = scan_paths_with_measure("gh", gh_cache_paths(), "safe", false, false, warnings)
+    {
+        out.push(c);
+    }
+
     // ── Python ecosystem ──
     if let Some(c) = scan_paths("pip", pip_cache_paths(), "safe", false, warnings) {
         out.push(c);
@@ -1475,6 +1484,7 @@ fn busy_processes(c: &DevCache) -> Option<utils::ProcessMatcher<'_>> {
         ),
         "codex logs" => (&["codex"], &[]),
         "codex marketplace staging" => (&["codex"], &[]),
+        "gh" => (&["gh"], &[]),
         _ => return None,
     };
     Some(utils::ProcessMatcher {
@@ -1551,6 +1561,22 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
             )
         }
         "corepack" => 0,
+
+        "gh" if utils::which("gh") => {
+            let cache_home = c.roots[0].parent().expect("gh cache has a parent");
+            bytes_freed_if_command_ran(
+                c,
+                run_scoped_command_user(
+                    c,
+                    gh_cache_paths,
+                    "gh",
+                    &["config", "clear-cache"],
+                    &[("XDG_CACHE_HOME", cache_home)],
+                    warnings,
+                ),
+            )
+        }
+        "gh" => 0,
 
         // pnpm's store is hard-linked; never delete it directly.
         "pnpm" => bytes_freed_if_command_ran(
