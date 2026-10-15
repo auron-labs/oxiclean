@@ -4,9 +4,11 @@ use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+static MISE_TEST: Mutex<()> = Mutex::new(());
 
 fn oxiclean() -> Command {
     Command::new(env!("CARGO_BIN_EXE_oxiclean"))
@@ -601,6 +603,202 @@ fn gh_dev_command(root: &Path, path: &Path) -> Command {
     command
 }
 
+fn fake_mise(root: &Path) -> PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let mise = bin.join("mise");
+    fs::write(
+        &mise,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MISE_LOG\"\n[ \"$*\" = 'cache path' ] || exit 8\n[ \"${MISE_FAKE_FAIL:-0}\" = 1 ] && exit 7\nprintf '%s' \"$MISE_FAKE_OUTPUT\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn mise_dev_command(root: &Path, path: &Path) -> Command {
+    let home = root.join("home");
+    let mut command = oxiclean();
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("MISE_LOG", root.join("mise.log"));
+    command
+}
+
+#[test]
+fn test_mise_cache_precedence_and_shallow_cleanup_preserve_state() {
+    let _lock = MISE_TEST.lock().unwrap();
+    let root = temp_root("mise_configured");
+    let configured = root.join("home/configured-mise-cache");
+    let configured_entry = configured.join("downloads/tool.tar.gz");
+    let probed_entry = root.join("home/probed-mise-cache/download");
+    let xdg_entry = root.join("home/.cache/mise/download");
+    let preserved = [
+        root.join("home/.local/share/mise/installs/node/bin/node"),
+        root.join("home/.local/share/mise/plugins/node/plugin.toml"),
+        root.join("home/.config/mise/config.toml"),
+        root.join("home/.local/state/mise/state.json"),
+    ];
+    for file in [&configured_entry, &probed_entry, &xdg_entry]
+        .into_iter()
+        .chain(preserved.iter())
+    {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"fixture").unwrap();
+    }
+    let bin = fake_mise(&root);
+
+    let dry_run = mise_dev_command(&root, &bin)
+        .env("MISE_CACHE_DIR", &configured)
+        .env("MISE_FAKE_OUTPUT", probed_entry.parent().unwrap())
+        .args(["--dev", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    assert!(configured_entry.exists(), "dry-run removed mise cache data");
+    assert!(
+        !root.join("mise.log").exists(),
+        "MISE_CACHE_DIR must bypass mise cache path"
+    );
+
+    let clean = mise_dev_command(&root, &bin)
+        .env("MISE_CACHE_DIR", &configured)
+        .env("MISE_FAKE_OUTPUT", probed_entry.parent().unwrap())
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(
+        !configured_entry.exists(),
+        "configured cache was not emptied"
+    );
+    assert!(configured.exists(), "mise cache root itself was removed");
+    assert!(probed_entry.exists(), "probe overrode MISE_CACHE_DIR");
+    assert!(xdg_entry.exists(), "XDG cache overrode MISE_CACHE_DIR");
+    for file in preserved {
+        assert!(file.exists(), "mise state was removed: {}", file.display());
+    }
+    assert!(!root.join("mise.log").exists());
+    fs::remove_dir_all(root).unwrap();
+
+    let root = temp_root("mise_probed");
+    let probed = root.join("home/probed-mise-cache");
+    let probed_entry = probed.join("download");
+    let xdg_entry = root.join("home/.cache/mise/download");
+    for file in [&probed_entry, &xdg_entry] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"fixture").unwrap();
+    }
+    let bin = fake_mise(&root);
+    let output = mise_dev_command(&root, &bin)
+        .env("MISE_FAKE_OUTPUT", format!("{}\n", probed.display()))
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !probed_entry.exists(),
+        "mise-reported cache was not emptied"
+    );
+    assert!(probed.exists(), "mise-reported cache root was removed");
+    assert!(xdg_entry.exists(), "XDG fallback overrode mise cache path");
+    assert_eq!(
+        fs::read_to_string(root.join("mise.log")).unwrap(),
+        "cache path\n"
+    );
+    fs::remove_dir_all(root).unwrap();
+
+    let root = temp_root("mise_xdg");
+    let xdg_cache = root.join("home/.cache/mise");
+    let xdg_entry = xdg_cache.join("download");
+    let empty_bin = root.join("empty-bin");
+    fs::create_dir_all(&xdg_cache).unwrap();
+    fs::create_dir_all(&empty_bin).unwrap();
+    fs::write(&xdg_entry, b"fixture").unwrap();
+    let output = mise_dev_command(&root, &empty_bin)
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(!xdg_entry.exists(), "missing mise did not use XDG fallback");
+    assert!(xdg_cache.exists(), "XDG mise cache root was removed");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_mise_failed_or_malformed_probe_never_falls_back_to_xdg() {
+    let _lock = MISE_TEST.lock().unwrap();
+    for (label, output, fail) in [
+        ("failed", "", true),
+        ("multiline", "/cache/one\n/cache/two\n", false),
+    ] {
+        let root = temp_root(&format!("mise_{label}"));
+        let xdg_entry = root.join("home/.cache/mise/download");
+        fs::create_dir_all(xdg_entry.parent().unwrap()).unwrap();
+        fs::write(&xdg_entry, b"must survive").unwrap();
+        let bin = fake_mise(&root);
+        let result = mise_dev_command(&root, &bin)
+            .env("MISE_FAKE_OUTPUT", output)
+            .env("MISE_FAKE_FAIL", if fail { "1" } else { "0" })
+            .args(["--dev", "--yes"])
+            .output()
+            .unwrap();
+
+        assert!(result.status.success(), "{label}: {result:?}");
+        assert!(xdg_entry.exists(), "{label}: probe fell back to XDG");
+        assert_eq!(
+            fs::read_to_string(root.join("mise.log")).unwrap(),
+            "cache path\n"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn test_running_mise_blocks_measured_cleanup() {
+    let _lock = MISE_TEST.lock().unwrap();
+    let root = temp_root("mise_busy");
+    let cache = root.join("home/mise-cache");
+    let entry = cache.join("download");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&entry, b"must survive").unwrap();
+    let bin = fake_mise(&root);
+
+    let mut busy = Command::new("/bin/sh")
+        .arg0("mise")
+        .args(["-c", "read value"])
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !fs::read(format!("/proc/{}/cmdline", busy.id()))
+        .is_ok_and(|cmdline| cmdline.split(|byte| *byte == 0).any(|arg| arg == b"mise"))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "mise fixture did not start"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+
+    let output = mise_dev_command(&root, &bin)
+        .env("MISE_FAKE_OUTPUT", format!("{}\n", cache.display()))
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+    let _ = busy.kill();
+    busy.wait().unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(entry.exists(), "running mise did not guard its cache");
+    assert!(String::from_utf8_lossy(&output.stdout).contains("mise is in use"));
+    fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn test_gh_cache_cleanup_is_scoped_guarded_and_failure_safe() {
     for (label, custom_xdg) in [("default", false), ("custom", true)] {
@@ -1022,14 +1220,22 @@ fn test_corepack_invalid_roots_are_rejected_without_fallback() {
 }
 
 #[test]
-fn test_cache_keeps_default_and_relocated_corepack_data() {
+fn test_cache_keeps_default_and_relocated_dev_cache_data() {
     let root = temp_root("cache_corepack_protection");
     let home = root.join("home");
     let cache = home.join(".cache");
     let default_entry = cache.join("node/corepack/package");
     let relocated_entry = cache.join("relocated-corepack/package");
+    let default_mise_entry = cache.join("mise/package");
+    let relocated_mise_entry = cache.join("relocated-mise/package");
     let disposable = cache.join("disposable/entry");
-    for entry in [&default_entry, &relocated_entry, &disposable] {
+    for entry in [
+        &default_entry,
+        &relocated_entry,
+        &default_mise_entry,
+        &relocated_mise_entry,
+        &disposable,
+    ] {
         fs::create_dir_all(entry.parent().unwrap()).unwrap();
         fs::write(entry, b"fixture").unwrap();
     }
@@ -1038,6 +1244,7 @@ fn test_cache_keeps_default_and_relocated_corepack_data() {
 
     let output = corepack_dev_command(&root, &empty_path)
         .env("COREPACK_HOME", relocated_entry.parent().unwrap())
+        .env("MISE_CACHE_DIR", relocated_mise_entry.parent().unwrap())
         .args(["--cache", "--yes"])
         .output()
         .unwrap();
@@ -1046,6 +1253,14 @@ fn test_cache_keeps_default_and_relocated_corepack_data() {
     assert!(
         relocated_entry.exists(),
         "relocated Corepack cache was removed"
+    );
+    assert!(
+        default_mise_entry.exists(),
+        "default mise cache was removed"
+    );
+    assert!(
+        relocated_mise_entry.exists(),
+        "relocated mise cache was removed"
     );
     assert!(!disposable.exists(), "ordinary cache entry was not removed");
     fs::remove_dir_all(root).unwrap();

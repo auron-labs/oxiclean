@@ -113,6 +113,18 @@ fn gh_cache_paths() -> Option<Vec<PathBuf>> {
     xdg_cache_join("gh").map(|path| vec![path])
 }
 
+fn mise_cache_paths() -> Option<Vec<PathBuf>> {
+    if let Some(path) = configured_path("MISE_CACHE_DIR") {
+        return Some(vec![path]);
+    }
+    if utils::which("mise") {
+        return utils::capture_user("mise", &["cache", "path"], utils::PROBE_TIMEOUT)
+            .and_then(|output| parse_single_path(&output))
+            .map(|path| vec![path]);
+    }
+    xdg_cache_join("mise").map(|path| vec![path])
+}
+
 fn xdg_data_join(suffix: &str) -> Option<PathBuf> {
     std::env::var_os("XDG_DATA_HOME")
         .filter(|path| !path.is_empty())
@@ -1032,6 +1044,11 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
     {
         out.push(c);
     }
+    if let Some(c) =
+        scan_paths_with_measure("mise", mise_cache_paths(), "safe", false, true, warnings)
+    {
+        out.push(c);
+    }
 
     // ── Python ecosystem ──
     if let Some(c) = scan_paths("pip", pip_cache_paths(), "safe", false, warnings) {
@@ -1503,6 +1520,7 @@ fn busy_processes(c: &DevCache) -> Option<utils::ProcessMatcher<'_>> {
         "codex logs" => (&["codex"], &[]),
         "codex marketplace staging" => (&["codex"], &[]),
         "gh" => (&["gh"], &[]),
+        "mise" => (&["mise"], &[]),
         _ => return None,
     };
     Some(utils::ProcessMatcher {
@@ -1547,6 +1565,7 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
         | "gradle build cache"
         | "gradle dependencies"
         | "codex logs"
+        | "mise"
         | "maven (.m2)" => clean_scanned(c, warnings),
 
         "bun" if utils::which("bun") => {
