@@ -121,6 +121,15 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
   pruned while holding Codex's installer lock, with current, recorded, and running
   releases kept
 
+**Docker unused data** (opt-in with `--docker`, not part of `--all`):
+- Images not used by any container and Docker build cache, removed through
+  Docker's own `image prune` and `builder prune` commands
+- Containers (including stopped containers), networks, and volumes are never
+  removed
+- Remote targets are skipped unless explicitly selected with `DOCKER_CONTEXT`
+  or `DOCKER_HOST`. Remote reclaimed bytes are reported but never counted as
+  local disk savings
+
 **Project artifacts** (opt-in with `--projects-root`, not part of `--all`):
 - Node artifacts `node_modules`, `dist`, `.next`, `.nuxt`, `.output`, `.turbo`,
   `.parcel-cache`, `.angular`, `.svelte-kit`, `.astro`, `coverage`, and `.expo`
@@ -266,6 +275,7 @@ oxiclean --journal
 oxiclean --flatpak --snap
 oxiclean --coredumps           # just clear saved crash dumps
 oxiclean --tmp --dry-run       # preview stale files and eligible empty directories
+oxiclean --docker --dry-run    # preview unused Docker images and build cache
 ```
 
 For project artifacts, pass a single projects root. The root must be an existing
@@ -402,9 +412,9 @@ A few things it explicitly *won't* do — the ones that bite people:
 
 Each of those is enforced by a test. [Full list and rationale →](DETAILS.md#what-it-spares-and-why)
 
-`--all` does *not* include `--dev` on purpose. Dev caches have very different
-tradeoffs (some trigger gigabyte-scale re-downloads) and should be an explicit
-choice.
+`--all` does *not* include `--dev`, `--docker`, project cleanup, or filesystem
+TRIM. These operations have different scope or tradeoffs and must be selected
+explicitly.
 
 ### All flags
 
@@ -421,8 +431,9 @@ Options:
   -C, --coredumps                    Clear crash dumps (systemd-coredump & Apport)
       --tmp                          Clean stale files and empty directories in /tmp (24 hours)
   -D, --dev                          Clean dev-tool caches (npm, cargo, pip, ...)
+      --docker                       Remove Docker images unused by any container and Docker build cache (opt-in; never removes containers, networks, or volumes)
   -T, --trim                         TRIM SSD/NVMe filesystems (not in --all)
-   -A, --all                          Run all system cleanup operations (not projects/dev/trim)
+   -A, --all                          Run all system cleanup operations (not projects/dev/Docker/trim)
        --skip <OPS>                   Skip operations when using --all (comma-separated)
        --projects-root <DIR>          Scan and clean stale project artifacts below DIR (opt-in; not included in --all)
        --projects-min-age <DAYS>      Minimum age in whole days for project artifacts (requires --projects-root) [default: 7]
@@ -485,7 +496,7 @@ inside your chosen tree; use `--dry-run` to inspect candidates first.
 
 **`--deep` is more aggressive.** `pacman -Scc`, `flatpak repair`, cached packages that'll re-download. Run `--dry-run --deep` first if unsure.
 
-**It needs sudo or doas for some things** — package cache, orphan removal, journal. Detected at startup; on Alpine and Void where `doas` is the default, no configuration needed. User-level operations (`--cache`, `--trash`, `--dev`) never ask.
+**It needs sudo or doas for some things** — package cache, orphan removal, journal. Detected at startup; on Alpine and Void where `doas` is the default, no configuration needed. User-level operations (`--cache`, `--trash`, `--dev`, `--docker`) never ask.
 
 **Privileged commands are resolved to absolute system paths**, never through `$PATH` — a binary you didn't install can't be run as root through this tool. See [DETAILS.md](DETAILS.md#security).
 
@@ -571,6 +582,7 @@ oxiclean/
     ├── detect.rs   # Distro detection, privilege/disk detection
     ├── clean.rs    # System cleaning operations
     ├── dev.rs      # Dev-tool cache cleanup (npm, cargo, pip, ...)
+    ├── docker.rs   # Opt-in Docker image/build-cache cleanup
     ├── projects.rs # Opt-in project artifact cleanup (--projects-root)
     ├── update.rs   # Self-update: asset selection, verification, safe replacement
     └── utils.rs    # Trusted execution, output modes, root validation, measured deletion
@@ -588,10 +600,11 @@ cargo fmt -- --check
 ```
 
 Unit tests live in `src/*.rs`; compiled-binary CLI regression tests live in
-`tests/cli_test.rs`. They cover validated roots and scan-manifest binding for
+`tests/*.rs`. They cover validated roots and scan-manifest binding for
 dev caches and trash, changed-entry accounting, project marker/shape and
 eligibility checks, Codex daemon lock/retention/activity guards, and JSON stdout
-ownership including the `--update --json`
+ownership including fake-Docker target pinning, remote safeguards, prune scope,
+accounting, and the `--update --json`
 conflict. Self-update tests cover private staging and identity-safe cleanup,
 target-parent owner/mode policy, atomic replacement, ownership, verification
 and privileged replacement without escalation. See [DETAILS.md](DETAILS.md#testing)
@@ -640,7 +653,7 @@ dev cleaner never targeting `~/.cargo/bin`,
 selecting protected dev, model, relocated, or cache-adjacent state trees for
 deletion, and never claiming silently protected state can be cleaned with
 `--dev`; `--all` never enabling
-`--dev`/`--trim` or project cleanup; `/tmp` access-age, directory-age,
+`--dev`/`--docker`/`--trim` or project cleanup; `/tmp` access-age, directory-age,
 empty-only cleanup, dry-run, symlink-preservation, and low-FD traversal tests;
 project roots and CMake/Meson/Cargo/Node/Python/
 .NET/Composer/Gradle/Terragrunt/Dart/Zig/Swift ownership, exact artifact allowlists,

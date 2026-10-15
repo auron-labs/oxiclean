@@ -1,6 +1,7 @@
 mod clean;
 mod detect;
 mod dev;
+mod docker;
 pub mod projects;
 mod tmp;
 mod update;
@@ -119,13 +120,18 @@ struct Cli {
     #[arg(short = 'D', long)]
     dev: bool,
 
+    /// Remove Docker images unused by any container and Docker build cache
+    /// (opt-in; never removes containers, networks, or volumes)
+    #[arg(long)]
+    docker: bool,
+
     /// TRIM SSD/NVMe filesystems (fstrim). Filesystem maintenance, not cache
     /// cleanup, so it is NOT included in --all. Trims only fstab-listed mounts
     /// (removable/USB drives are skipped). Needs root.
     #[arg(short = 'T', long)]
     trim: bool,
 
-    /// Run all system cleanup operations (not projects, dev, or trim)
+    /// Run all system cleanup operations (not projects, dev, Docker, or trim)
     #[arg(short = 'A', long)]
     all: bool,
 
@@ -201,8 +207,8 @@ struct Cli {
 /// Extracted from `main()` into a pure, testable value so the two safety-
 /// critical invariants are guarded by unit tests rather than living as inline
 /// `let do_x = ...` lines nobody can assert on:
-///   1. `--all` enables the system operations but **never** `--dev` or `--trim`
-///      (those have very different trade-offs and must be opt-in).
+///   1. `--all` enables the system operations but **never** projects, `--dev`,
+///      `--docker`, or `--trim` (those have different trade-offs and are opt-in).
 ///   2. `--skip` only *subtracts* from `--all`, and only the recognised system
 ///      operations can be skipped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -218,6 +224,7 @@ struct Ops {
     coredumps: bool,
     tmp: bool,
     dev: bool,
+    docker: bool,
     trim: bool,
     projects: bool,
 }
@@ -272,10 +279,11 @@ impl Ops {
             trash: (cli.all || cli.trash) && !skipped("trash"),
             coredumps: (cli.all || cli.coredumps) && !skipped("coredumps"),
             tmp: (cli.all || cli.tmp) && !skipped("tmp"),
-            // --dev and --trim are opt-in ONLY: --all must never enable them.
+            // --dev, --docker, and --trim are opt-in ONLY: --all must never enable them.
             // Dev caches carry re-download/rebuild costs, and --trim is SSD
             // maintenance rather than cache cleanup.
             dev: cli.dev,
+            docker: cli.docker,
             trim: cli.trim,
             projects: cli.projects_root.is_some(),
         })
@@ -294,6 +302,7 @@ impl Ops {
             || self.coredumps
             || self.tmp
             || self.dev
+            || self.docker
             || self.trim
             || self.projects
     }
@@ -460,7 +469,7 @@ fn main() {
                 utils::error("No privilege-escalation tool found (need root, sudo, or doas).");
                 utils::info("Install sudo or doas, or re-run as root, for system-level cleanup.");
                 utils::info(
-                    "User-level operations (--cache, --trash, --dev) work without privileges.",
+                    "User-level operations (--cache, --trash, --dev, --docker) work without privileges.",
                 );
             }
             std::process::exit(1);
@@ -572,6 +581,11 @@ fn main() {
     if ops.dev {
         let f = dev::run(cli.deep, cli.dry_run, yes);
         record("dev", f, &mut total_freed, &mut results);
+    }
+
+    if ops.docker {
+        let f = docker::run(cli.dry_run, yes);
+        record("docker", f, &mut total_freed, &mut results);
     }
 
     if ops.trim {
@@ -902,6 +916,7 @@ mod tests {
         // stops a well-meaning `cli.all || cli.dev` regression from silently
         // wiping dev caches (and re-download-heavy model caches) on --all.
         assert!(!ops.dev, "--all must NEVER enable --dev");
+        assert!(!ops.docker, "--all must NEVER enable --docker");
         assert!(!ops.trim, "--all must NEVER enable --trim");
         assert!(!ops.projects, "--all must NEVER enable projects");
     }
@@ -913,6 +928,16 @@ mod tests {
         // Nothing else got turned on.
         assert!(!ops.cache && !ops.packages && !ops.coredumps);
         assert!(ops.any());
+    }
+
+    #[test]
+    fn test_docker_is_opt_in_and_needs_no_privileges() {
+        let ops = Ops::resolve(&parse(&["oxiclean", "--docker"])).unwrap();
+        assert!(ops.docker);
+        assert!(ops.any());
+        assert!(!ops.needs_sudo());
+        assert!(!ops.cache && !ops.dev && !ops.trim);
+        assert!(Ops::resolve(&parse(&["oxiclean", "--all", "--skip", "docker"])).is_err());
     }
 
     #[test]
