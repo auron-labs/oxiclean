@@ -684,6 +684,32 @@ fn npm_dev_command(root: &Path, path: &Path) -> Command {
     command
 }
 
+fn fake_yarn(root: &Path) -> PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let yarn = bin.join("yarn");
+    fs::write(
+        &yarn,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$YARN_LOG\"\ncase \"$*\" in\n  '--version') [ \"${YARN_VERSION_FAIL:-0}\" = 1 ] && exit 7; printf '%b' \"$YARN_VERSION_OUTPUT\" ;;\n  'cache dir') [ \"${YARN_CACHE_FAIL:-0}\" = 1 ] && exit 7; printf '%b' \"$YARN_CACHE_OUTPUT\" ;;\n  *) exit 8 ;;\nesac\n",
+    )
+    .unwrap();
+    fs::set_permissions(&yarn, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn yarn_dev_command(root: &Path, path: &Path) -> Command {
+    let home = root.join("home");
+    let mut command = oxiclean();
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("YARN_LOG", root.join("yarn.log"));
+    command
+}
+
 fn fake_pip(root: &Path, name: &str) -> PathBuf {
     let bin = root.join("bin");
     fs::create_dir_all(&bin).unwrap();
@@ -1315,6 +1341,223 @@ fn test_bun_default_cache_is_measured_and_cleaned_only_with_deep() {
         "deep cleanup left Bun cache contents"
     );
     fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_yarn_defaults_are_deep_only_measured_and_project_caches_survive() {
+    let root = temp_root("yarn_defaults");
+    let classic = root.join("home/.cache/yarn/package");
+    let berry = root.join("home/.yarn/berry/cache/package");
+    let old_default = root.join("home/.yarn/cache/package");
+    let project = root.join("project/.yarn/cache/package");
+    let empty_path = root.join("empty-bin");
+    fs::create_dir_all(&empty_path).unwrap();
+    for (entry, contents) in [
+        (&classic, &b"classic"[..]),
+        (&berry, &b"berry"[..]),
+        (&old_default, &b"keep"[..]),
+        (&project, &b"project"[..]),
+    ] {
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(entry, contents).unwrap();
+    }
+
+    let shallow = yarn_dev_command(&root, &empty_path)
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+    assert!(shallow.status.success(), "{shallow:?}");
+    assert!(classic.exists() && berry.exists());
+
+    let dry_run = yarn_dev_command(&root, &empty_path)
+        .args(["--dev", "--deep", "--dry-run"])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    assert!(
+        String::from_utf8_lossy(&dry_run.stdout).contains("Would free up to 12 B"),
+        "{}",
+        String::from_utf8_lossy(&dry_run.stdout)
+    );
+    assert!(classic.exists() && berry.exists());
+
+    let deep = yarn_dev_command(&root, &empty_path)
+        .args(["--dev", "--deep", "--yes", "--json"])
+        .output()
+        .unwrap();
+    assert!(deep.status.success(), "{deep:?}");
+    let report: serde_json::Value = serde_json::from_slice(&deep.stdout).unwrap();
+    assert_eq!(report["operations"]["dev"], 12);
+    assert!(!classic.exists() && !berry.exists());
+    assert!(old_default.exists() && project.exists());
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_yarn_overrides_are_scoped_and_protected_from_generic_cache_cleanup() {
+    let root = temp_root("yarn_overrides");
+    let cache = root.join("home/.cache");
+    let classic_root = cache.join("relocated-yarn");
+    let berry_root = cache.join("relocated-berry");
+    let classic = classic_root.join("package");
+    let berry = berry_root.join("cache/package");
+    let default_classic = cache.join("yarn/package");
+    let default_berry = root.join("home/.yarn/berry/cache/package");
+    let disposable = cache.join("disposable/package");
+    let empty_path = root.join("empty-bin");
+    fs::create_dir_all(&empty_path).unwrap();
+    for entry in [
+        &classic,
+        &berry,
+        &default_classic,
+        &default_berry,
+        &disposable,
+    ] {
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(entry, b"fixture").unwrap();
+    }
+
+    let protected = yarn_dev_command(&root, &empty_path)
+        .env("YARN_CACHE_FOLDER", &classic_root)
+        .env("YARN_GLOBAL_FOLDER", &berry_root)
+        .args(["--cache", "--yes"])
+        .output()
+        .unwrap();
+    assert!(protected.status.success(), "{protected:?}");
+    assert!(classic.exists() && berry.exists());
+    assert!(!disposable.exists());
+
+    let deep = yarn_dev_command(&root, &empty_path)
+        .env("YARN_CACHE_FOLDER", &classic_root)
+        .env("YARN_GLOBAL_FOLDER", &berry_root)
+        .args(["--dev", "--deep", "--yes"])
+        .output()
+        .unwrap();
+    assert!(deep.status.success(), "{deep:?}");
+    assert!(!classic.exists() && !berry.exists());
+    assert!(default_classic.exists() && default_berry.exists());
+
+    fs::remove_dir_all(default_classic.parent().unwrap()).unwrap();
+    let later_disposable = cache.join("later-disposable/package");
+    fs::create_dir_all(later_disposable.parent().unwrap()).unwrap();
+    fs::write(&later_disposable, b"fixture").unwrap();
+    let no_yarn = yarn_dev_command(&root, &empty_path)
+        .args(["--cache", "--yes"])
+        .output()
+        .unwrap();
+    assert!(no_yarn.status.success(), "{no_yarn:?}");
+    assert!(
+        !later_disposable.exists(),
+        "a missing default Yarn cache disabled generic cleanup"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_yarn_classic_probe_is_generation_aware_and_fail_closed() {
+    for (label, version, cache_output, version_fail, cache_fail, selected) in [
+        ("berry", "4.5.0\\n", "", false, false, "xdg"),
+        (
+            "classic",
+            "1.22.22\\n",
+            "{cache}\\n",
+            false,
+            false,
+            "probed",
+        ),
+        (
+            "relative",
+            "1.22.22\\n",
+            "relative/cache\\n",
+            false,
+            false,
+            "none",
+        ),
+        (
+            "multiline",
+            "1.22.22\\n",
+            "{cache}\\nwarning\\n",
+            false,
+            false,
+            "none",
+        ),
+        (
+            "cache_failure",
+            "1.22.22\\n",
+            "{cache}\\n",
+            false,
+            true,
+            "none",
+        ),
+        ("version_failure", "", "{cache}\\n", true, false, "none"),
+    ] {
+        let root = temp_root(&format!("yarn_probe_{label}"));
+        let bin = fake_yarn(&root);
+        let probed = root.join("home/.cache/relocated-yarn");
+        let probed_entry = probed.join("package");
+        let xdg_entry = root.join("home/.cache/yarn/package");
+        let disposable = root.join("home/.cache/disposable/package");
+        for entry in [&probed_entry, &xdg_entry, &disposable] {
+            fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            fs::write(entry, b"fixture").unwrap();
+        }
+        let output_value = cache_output.replace("{cache}", &probed.to_string_lossy());
+
+        let generic = yarn_dev_command(&root, &bin)
+            .env("YARN_VERSION_OUTPUT", version)
+            .env("YARN_CACHE_OUTPUT", &output_value)
+            .env("YARN_VERSION_FAIL", if version_fail { "1" } else { "0" })
+            .env("YARN_CACHE_FAIL", if cache_fail { "1" } else { "0" })
+            .args(["--cache", "--yes"])
+            .output()
+            .unwrap();
+        assert!(generic.status.success(), "{label}: {generic:?}");
+        assert_eq!(
+            probed_entry.exists(),
+            selected != "xdg",
+            "{label}: generic cleanup handled the probed path incorrectly"
+        );
+        assert!(
+            xdg_entry.exists(),
+            "{label}: generic cleanup removed XDG Yarn"
+        );
+        assert_eq!(
+            disposable.exists(),
+            selected == "none",
+            "{label}: generic cleanup did not fail closed only for unresolved discovery"
+        );
+        if selected == "none" {
+            assert!(
+                String::from_utf8_lossy(&generic.stdout).contains("user cache skipped"),
+                "{label}: {}",
+                String::from_utf8_lossy(&generic.stdout)
+            );
+        }
+        for entry in [&probed_entry, &xdg_entry] {
+            fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            fs::write(entry, b"fixture").unwrap();
+        }
+        fs::write(root.join("yarn.log"), b"").unwrap();
+
+        let result = yarn_dev_command(&root, &bin)
+            .env("YARN_VERSION_OUTPUT", version)
+            .env("YARN_CACHE_OUTPUT", &output_value)
+            .env("YARN_VERSION_FAIL", if version_fail { "1" } else { "0" })
+            .env("YARN_CACHE_FAIL", if cache_fail { "1" } else { "0" })
+            .args(["--dev", "--deep", "--yes"])
+            .output()
+            .unwrap();
+        assert!(result.status.success(), "{label}: {result:?}");
+        assert_eq!(probed_entry.exists(), selected != "probed", "{label}");
+        assert_eq!(xdg_entry.exists(), selected != "xdg", "{label}");
+        let calls = fs::read_to_string(root.join("yarn.log")).unwrap();
+        if label == "berry" || label == "version_failure" {
+            assert_eq!(calls, "--version\n", "{label}");
+        } else {
+            assert_eq!(calls, "--version\ncache dir\n", "{label}");
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
 }
 
 #[test]

@@ -340,6 +340,8 @@ const RELOCATED_PROTECTED_ENV: &[&str] = &[
     "COREPACK_HOME",
     "BUN_INSTALL_CACHE_DIR",
     "MISE_CACHE_DIR",
+    "YARN_CACHE_FOLDER",
+    "YARN_GLOBAL_FOLDER",
     "GRADLE_USER_HOME",
     "CARGO_HOME",
 ];
@@ -385,7 +387,7 @@ fn user_cache_base_from_environment() -> utils::UserCacheRoot {
 /// their supported environment variables.
 /// A relocation outside the cache base needs no entry — user_cache only ever
 /// touches things under the cache base to begin with.
-/// Returns `None` when pnpm is installed but its store cannot be identified;
+/// Returns `None` when an installed dev tool's cache cannot be identified;
 /// callers must then preserve the complete cache rather than raw-delete it.
 ///
 /// AUR helper cache dirs are held back for two different reasons, deliberately
@@ -426,6 +428,24 @@ fn protected_cache_names(
                             names.push(s.to_string());
                         }
                     }
+                }
+            }
+        }
+    }
+    let yarn_installed = utils::which("yarn");
+    let yarn_path = crate::dev::yarn_classic_paths();
+    if yarn_installed && yarn_path.is_none() {
+        return None;
+    }
+    if let Some(path) = yarn_path.and_then(|path| std::fs::canonicalize(path).ok()) {
+        if let Ok(relative) = path.strip_prefix(cache_base) {
+            if let Some(first) = relative
+                .components()
+                .next()
+                .and_then(|part| part.as_os_str().to_str())
+            {
+                if !names.iter().any(|name| name == first) {
+                    names.push(first.to_string());
                 }
             }
         }
@@ -608,7 +628,7 @@ pub fn user_cache(dry_run: bool, helpers: &[AurHelper], aur_running: bool) -> u6
     // right per-tool commands. A blanket wipe here would silently destroy a
     // 40 GB model download — those belong to `--dev`, not `--cache`.
     let Some(protected) = protected_cache_names(&cache, helpers, aur_running) else {
-        utils::skip("pnpm store location unknown — user cache skipped");
+        utils::skip("Dev-cache location unknown — user cache skipped");
         return 0;
     };
     let mut browser_running = |names: &[&str]| {

@@ -108,7 +108,8 @@ filesystem mount options such as `relatime` or `noatime` and may not reliably
 reflect actual recent use, so this is not a guarantee that a file is inactive.
 
 **Dev tool caches** (opt-in with `--dev`, not part of `--all`):
-- Node ecosystem: npm, yarn (classic + berry), pnpm, bun, Corepack, deno
+- Node ecosystem: npm, Yarn (Classic + Berry global caches require `--deep`),
+  pnpm, bun, Corepack, deno
 - Python: uv, pipenv, poetry (cache only — your virtualenvs stay), conda (`conda clean`, never your envs)
 - pip cache (needs `--deep`; purged through `pip`, or `pip3` when `pip` is unavailable)
 - Rust: Cargo registry archives/sources and git databases/checkouts (all require
@@ -415,6 +416,11 @@ A few things it explicitly *won't* do — the ones that bite people:
   `--dev` runs `npm cache verify` to collect unreferenced content and clears
   diagnostic logs; full `_cacache` and `_npx` clearing requires `--dev --deep`.
   Active npm/npx work, including tools executing from `_npx`, blocks deletion
+- Yarn's global Classic and Berry caches are only cleared with `--dev --deep`.
+  Classic honors `YARN_CACHE_FOLDER` or a validated Yarn 1 `yarn cache dir`;
+  Berry honors `YARN_GLOBAL_FOLDER`. Project `.yarn/cache` directories are never
+  targeted, and relocated global caches under the user cache remain protected
+  from `--cache`
 - Bun's global package cache is only cleared with `--dev --deep`; when Bun is
   installed, its own cache command resolves and clears the active cache root
 - Corepack's package-manager cache is only cleared with `--dev --deep`, using
@@ -673,7 +679,9 @@ Bun cache cleanup requiring `--deep`, using
 its authoritative custom root and owner command without falling back after a
 failure, and preserving its installed binaries and orphaned default cache;
 Corepack cache precedence, deep gate, scoped owner command, failure preservation,
-and generic-cache protection; pnpm multi-version store discovery, bounded probes
+and generic-cache protection; Yarn generation-aware discovery, overrides, deep
+and dry-run gates, project-cache preservation, fail-closed probes, measured
+deletion, and generic-cache protection; pnpm multi-version store discovery, bounded probes
 and owner commands, active-process guards, canonical store deduplication, and
 relocated-store protection from generic cleanup; npm configured cache/log discovery, fail-closed
 probes, shallow verify, deep isolation, dry-run behavior, and active npm/npx

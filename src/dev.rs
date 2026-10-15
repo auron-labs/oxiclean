@@ -385,6 +385,44 @@ fn npx_cache_paths() -> Option<Vec<PathBuf>> {
     npm_cache_root().map(|root| vec![root.join("_npx")])
 }
 
+fn yarn_major_version(output: &str) -> Option<u64> {
+    let version = output.trim();
+    if version.is_empty() || version.lines().count() != 1 {
+        return None;
+    }
+    version.split('.').next()?.parse().ok()
+}
+
+fn yarn_cache_dir(output: &str) -> Option<PathBuf> {
+    utils::parse_single_path(output).filter(|path| path.is_absolute())
+}
+
+pub(crate) fn yarn_classic_paths() -> Option<PathBuf> {
+    if let Some(path) = configured_path("YARN_CACHE_FOLDER") {
+        return Some(path);
+    }
+    if !utils::which("yarn") {
+        return xdg_cache_join("yarn");
+    }
+
+    match utils::capture_user("yarn", &["--version"], utils::PROBE_TIMEOUT)
+        .as_deref()
+        .and_then(yarn_major_version)
+    {
+        Some(1) => utils::capture_user("yarn", &["cache", "dir"], utils::PROBE_TIMEOUT)
+            .as_deref()
+            .and_then(yarn_cache_dir),
+        Some(_) => xdg_cache_join("yarn"),
+        None => None,
+    }
+}
+
+fn yarn_berry_paths() -> Option<PathBuf> {
+    configured_path("YARN_GLOBAL_FOLDER")
+        .or_else(|| home_join(".yarn/berry"))
+        .map(|path| path.join("cache"))
+}
+
 fn npm_logs_paths() -> Option<Vec<PathBuf>> {
     if utils::which("npm") {
         return utils::capture_user("npm", &["config", "get", "logs-dir"], utils::PROBE_TIMEOUT)
@@ -1121,13 +1159,18 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     ) {
         out.push(c);
     }
-    if let Some(c) = scan_simple("yarn (classic)", home_join(".cache/yarn"), "safe", warnings) {
+    if let Some(c) = scan_redownload(
+        "yarn (classic)",
+        yarn_classic_paths(),
+        "re-download on next install",
+        warnings,
+    ) {
         out.push(c);
     }
-    if let Some(c) = scan_simple(
+    if let Some(c) = scan_redownload(
         "yarn (berry)",
-        home_join(".yarn/berry/cache"),
-        "safe",
+        yarn_berry_paths(),
+        "re-download on next install",
         warnings,
     ) {
         out.push(c);
@@ -4119,6 +4162,21 @@ fi
         assert_eq!(parse_path_list("/home/u/.gem/ruby:"), None);
         assert_eq!(parse_path_list("/home/u/.gem/ruby\n/opt/gems"), None);
         assert_eq!(utils::parse_single_path("/cache\nwarning"), None);
+    }
+
+    #[test]
+    fn test_yarn_probe_output_parsing_is_strict() {
+        assert_eq!(yarn_major_version("1.22.22\n"), Some(1));
+        assert_eq!(yarn_major_version("4.5.0"), Some(4));
+        assert_eq!(yarn_major_version("1.22.22\nwarning"), None);
+        assert_eq!(yarn_major_version("unknown"), None);
+
+        assert_eq!(
+            yarn_cache_dir("/home/u/.cache/yarn\n"),
+            Some(PathBuf::from("/home/u/.cache/yarn"))
+        );
+        assert_eq!(yarn_cache_dir("relative/cache"), None);
+        assert_eq!(yarn_cache_dir("/cache\nwarning"), None);
     }
 
     #[test]
