@@ -549,6 +549,32 @@ fn bun_dev_command(root: &Path, path: &Path) -> Command {
     command
 }
 
+fn fake_corepack(root: &Path) -> PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let corepack = bin.join("corepack");
+    fs::write(
+        &corepack,
+        "#!/bin/sh\nprintf '%s\\n%s\\n%s\\n' \"$*\" \"$COREPACK_HOME\" \"$COREPACK_ENABLE_DOWNLOAD_PROMPT\" > \"$COREPACK_LOG\"\n[ \"$*\" = 'cache clean' ] || exit 8\n[ \"$COREPACK_ENABLE_DOWNLOAD_PROMPT\" = 0 ] || exit 9\n[ \"${COREPACK_FAIL:-0}\" = 1 ] && exit 7\n/bin/rm -f \"$COREPACK_HOME/package\"\n",
+    )
+    .unwrap();
+    fs::set_permissions(&corepack, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn corepack_dev_command(root: &Path, path: &Path) -> Command {
+    let home = root.join("home");
+    let mut command = oxiclean();
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("COREPACK_LOG", root.join("corepack.log"));
+    command
+}
+
 #[test]
 fn test_bun_default_cache_is_measured_and_cleaned_only_with_deep() {
     let root = temp_root("bun_default");
@@ -710,6 +736,184 @@ fn test_bun_owner_failure_frees_nothing_and_never_deletes_directly() {
         fs::read_to_string(&log).unwrap(),
         "pm cache\npm cache\npm cache rm\n"
     );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_corepack_custom_root_is_deep_only_dry_run_safe_and_scoped() {
+    let root = temp_root("corepack_custom");
+    let custom = root.join("custom-corepack");
+    let custom_entry = custom.join("package");
+    let xdg_entry = root.join("xdg/node/corepack/package");
+    let default_entry = root.join("home/.cache/node/corepack/package");
+    let shim = root.join("home/.local/bin/corepack");
+    for entry in [&custom_entry, &xdg_entry, &default_entry, &shim] {
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(entry, b"keep unless selected").unwrap();
+    }
+    let bin = fake_corepack(&root);
+
+    for args in [
+        &["--dev", "--yes"][..],
+        &["--dev", "--deep", "--dry-run", "--json"][..],
+    ] {
+        let output = corepack_dev_command(&root, &bin)
+            .env("COREPACK_HOME", &custom)
+            .env("XDG_CACHE_HOME", root.join("xdg"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(custom_entry.exists());
+        assert!(!root.join("corepack.log").exists());
+    }
+
+    let output = corepack_dev_command(&root, &bin)
+        .env("COREPACK_HOME", &custom)
+        .env("XDG_CACHE_HOME", root.join("xdg"))
+        .env("COREPACK_ENABLE_DOWNLOAD_PROMPT", "1")
+        .args(["--dev", "--deep", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        !custom_entry.exists(),
+        "owner did not clear configured root"
+    );
+    assert!(xdg_entry.exists() && default_entry.exists());
+    assert!(shim.exists(), "Corepack shim was removed");
+    assert_eq!(
+        fs::read_to_string(root.join("corepack.log")).unwrap(),
+        format!("cache clean\n{}\n0\n", custom.display())
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_corepack_root_precedence_falls_back_to_xdg_then_home() {
+    for (label, empty_xdg) in [("xdg", false), ("home_empty_values", true)] {
+        let root = temp_root(label);
+        let home = root.join("home");
+        let xdg = root.join("xdg");
+        let selected = if empty_xdg {
+            home.join(".cache/node/corepack")
+        } else {
+            xdg.join("node/corepack")
+        };
+        let entry = selected.join("package");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&selected).unwrap();
+        fs::write(&entry, b"cached manager").unwrap();
+        let bin = fake_corepack(&root);
+        let mut command = corepack_dev_command(&root, &bin);
+        command.env("XDG_CACHE_HOME", &xdg);
+        if empty_xdg {
+            command.env("COREPACK_HOME", "").env("XDG_CACHE_HOME", "");
+        }
+        let output = command.args(["--dev", "--deep", "--yes"]).output().unwrap();
+
+        assert!(output.status.success(), "{label}: {output:?}");
+        assert!(!entry.exists(), "{label}: selected cache survived");
+        assert_eq!(
+            fs::read_to_string(root.join("corepack.log")).unwrap(),
+            format!("cache clean\n{}\n0\n", selected.display()),
+            "{label}"
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn test_corepack_missing_or_failing_owner_preserves_cache_and_reports_zero() {
+    for (label, owner_fails) in [("missing", false), ("failing", true)] {
+        let root = temp_root(&format!("corepack_{label}"));
+        let cache = root.join("home/.cache/node/corepack");
+        let entry = cache.join("package");
+        fs::create_dir_all(&cache).unwrap();
+        fs::write(&entry, b"preserve on owner failure").unwrap();
+        let path = if owner_fails {
+            fake_corepack(&root)
+        } else {
+            let path = root.join("empty-bin");
+            fs::create_dir_all(&path).unwrap();
+            path
+        };
+        let output = corepack_dev_command(&root, &path)
+            .env("COREPACK_FAIL", "1")
+            .args(["--dev", "--deep", "--yes", "--json"])
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{label}: {output:?}");
+        let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+        assert_eq!(report["operations"]["dev"], 0, "{label}");
+        assert!(entry.exists(), "{label}: cache was deleted directly");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn test_corepack_invalid_roots_are_rejected_without_fallback() {
+    for (label, configured) in [
+        ("relative", PathBuf::from("relative/cache")),
+        ("home", PathBuf::new()),
+    ] {
+        let root = temp_root(&format!("corepack_invalid_{label}"));
+        let home = root.join("home");
+        let default_entry = home.join(".cache/node/corepack/package");
+        fs::create_dir_all(default_entry.parent().unwrap()).unwrap();
+        fs::write(&default_entry, b"default must survive").unwrap();
+        let bin = fake_corepack(&root);
+        let configured = if configured.as_os_str().is_empty() {
+            home.clone()
+        } else {
+            configured
+        };
+        let output = corepack_dev_command(&root, &bin)
+            .env("COREPACK_HOME", configured)
+            .args(["--dev", "--deep", "--yes"])
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{label}: {output:?}");
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("Skipped corepack dev-cache scope"),
+            "{label}: {}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+        assert!(default_entry.exists(), "{label}: fell back to default");
+        assert!(!root.join("corepack.log").exists(), "{label}: owner ran");
+        fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[test]
+fn test_cache_keeps_default_and_relocated_corepack_data() {
+    let root = temp_root("cache_corepack_protection");
+    let home = root.join("home");
+    let cache = home.join(".cache");
+    let default_entry = cache.join("node/corepack/package");
+    let relocated_entry = cache.join("relocated-corepack/package");
+    let disposable = cache.join("disposable/entry");
+    for entry in [&default_entry, &relocated_entry, &disposable] {
+        fs::create_dir_all(entry.parent().unwrap()).unwrap();
+        fs::write(entry, b"fixture").unwrap();
+    }
+    let empty_path = root.join("empty-bin");
+    fs::create_dir_all(&empty_path).unwrap();
+
+    let output = corepack_dev_command(&root, &empty_path)
+        .env("COREPACK_HOME", relocated_entry.parent().unwrap())
+        .args(["--cache", "--yes"])
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(default_entry.exists(), "default Corepack cache was removed");
+    assert!(
+        relocated_entry.exists(),
+        "relocated Corepack cache was removed"
+    );
+    assert!(!disposable.exists(), "ordinary cache entry was not removed");
     fs::remove_dir_all(root).unwrap();
 }
 

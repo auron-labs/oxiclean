@@ -123,6 +123,12 @@ fn configured_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn corepack_home_paths() -> Option<Vec<PathBuf>> {
+    configured_path("COREPACK_HOME")
+        .or_else(|| xdg_cache_join("node/corepack"))
+        .map(|path| vec![path])
+}
+
 const CODEX_LOG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const CODEX_MARKETPLACE_STAGING_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
@@ -969,6 +975,16 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
     ) {
         out.push(c);
     }
+    if let Some(c) = scan_paths_with_measure(
+        "corepack",
+        corepack_home_paths(),
+        "re-download package managers",
+        true,
+        false,
+        warnings,
+    ) {
+        out.push(c);
+    }
     if let Some(c) = scan_paths("pnpm", pnpm_store_paths(), "store prune", false, warnings) {
         out.push(c);
     }
@@ -1519,6 +1535,22 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
             )
         }
         "bun" => clean_scanned(c, warnings),
+
+        "corepack" if utils::which("corepack") => {
+            let root = c.roots.first().expect("checked non-empty roots");
+            bytes_freed_if_command_ran(
+                c,
+                run_scoped_command_user(
+                    c,
+                    corepack_home_paths,
+                    "corepack",
+                    &["cache", "clean"],
+                    &[("COREPACK_HOME", root)],
+                    warnings,
+                ),
+            )
+        }
+        "corepack" => 0,
 
         // pnpm's store is hard-linked; never delete it directly.
         "pnpm" => bytes_freed_if_command_ran(

@@ -108,7 +108,7 @@ filesystem mount options such as `relatime` or `noatime` and may not reliably
 reflect actual recent use, so this is not a guarantee that a file is inactive.
 
 **Dev tool caches** (opt-in with `--dev`, not part of `--all`):
-- Node ecosystem: npm, yarn (classic + berry), pnpm, bun, deno
+- Node ecosystem: npm, yarn (classic + berry), pnpm, bun, Corepack, deno
 - Python: pip, uv, pipenv, poetry (cache only — your virtualenvs stay), conda (`conda clean`, never your envs)
 - Rust: cargo registry + git checkouts (your installed binaries in `~/.cargo/bin` are never touched)
 - Go modules (needs `--deep` since it re-downloads)
@@ -386,6 +386,9 @@ A few things it explicitly *won't* do — the ones that bite people:
   breaks every project — it runs `pnpm store prune` instead
 - Bun's global package cache is only cleared with `--dev --deep`; when Bun is
   installed, its own cache command resolves and clears the active cache root
+- Corepack's package-manager cache is only cleared with `--dev --deep`, using
+  `corepack cache clean` with download prompts disabled. If Corepack is absent
+  or its command fails, the cache is preserved; installed shims are never targeted
 - poetry's `virtualenvs/`, gradle's `wrapper/`, npm globals and aura's restore
   points are all preserved
 - Codex log cleanup is shallow and age-gated: it never enters subdirectories or
@@ -629,7 +632,9 @@ being cleaned only when idle, surviving busy or unknown status and browser
 startup between scanning and removal, with skip chatter excluded from JSON;
 Bun cache cleanup requiring `--deep`, using
 its authoritative custom root and owner command without falling back after a
-failure, and preserving its installed binaries and orphaned default cache; the
+failure, and preserving its installed binaries and orphaned default cache;
+Corepack cache precedence, deep gate, scoped owner command, failure preservation,
+and generic-cache protection; the
 dev cleaner never targeting `~/.cargo/bin`,
 `~/.cache/pypoetry/virtualenvs`, or `~/.gradle/wrapper`; `--cache` never
 selecting protected dev, model, relocated, or cache-adjacent state trees for
@@ -714,7 +719,7 @@ If it's based on any supported family (Arch, Debian, Fedora, openSUSE, Void, Alp
 <details>
 <summary>Will <code>--dev</code> break my Rust/Node/Python projects?</summary>
 
-No. Without `--deep` it only removes things rebuilt locally with no network (cargo's extracted sources, pip's wheel cache, npm's download cache). With `--deep` it also clears caches that *will* re-download, including Bun's global package cache, so don't run that on a metered connection.
+No. Without `--deep` it only removes things rebuilt locally with no network (cargo's extracted sources, pip's wheel cache, npm's download cache). With `--deep` it also clears caches that *will* re-download, including Bun's and Corepack's global caches, so don't run that on a metered connection.
 
 What it explicitly *cannot* break is your installed binaries — `~/.cargo/bin`, npm globals, poetry virtualenvs and gradle's wrapper are preserved by design, with tests that fail loudly if anyone changes that.
 </details>
