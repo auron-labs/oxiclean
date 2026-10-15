@@ -1,7 +1,7 @@
 use colored::Colorize;
 use std::env;
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, Metadata};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -850,6 +850,15 @@ impl MeasuredContents {
     /// Take a complete scan or fail without a usable manifest. The root must
     /// be a real directory; callers retain responsibility for root validation.
     pub fn scan(root: &Path) -> io::Result<Self> {
+        Self::scan_selected(root, |_, _| true)
+    }
+
+    /// Take a complete scan of selected direct children or fail without a
+    /// usable manifest. Selection receives each child's no-follow metadata.
+    pub fn scan_selected(
+        root: &Path,
+        select: impl Fn(&OsStr, &Metadata) -> bool,
+    ) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(root)?;
         if !metadata.is_dir() || metadata.file_type().is_symlink() {
             return Err(io::Error::new(
@@ -864,6 +873,9 @@ impl MeasuredContents {
             let entry = entry?;
             let path = entry.path();
             let metadata = fs::symlink_metadata(&path)?;
+            if !select(&entry.file_name(), &metadata) {
+                continue;
+            }
             let identity = EntryIdentity::from_metadata(&metadata);
             let size = if identity.kind == EntryKind::Directory {
                 measured_tree_bytes(&path)?
@@ -2194,6 +2206,61 @@ esac
         assert!(root.is_dir());
         assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
         assert!(outside.join("untouched").exists());
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_measured_contents_selects_direct_children_with_no_follow_metadata() {
+        use std::cell::RefCell;
+        use std::os::unix::fs::symlink;
+
+        let (base, _, root) = cache_root_fixture();
+        let outside = base.join("outside");
+        fs::write(&outside, vec![0; 40]).unwrap();
+        fs::write(root.join("selected"), vec![0; 10]).unwrap();
+        fs::write(root.join("unselected"), vec![0; 20]).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/child"), vec![0; 30]).unwrap();
+        symlink(&outside, root.join("linked-file")).unwrap();
+
+        let observed = RefCell::new(Vec::new());
+        let manifest = MeasuredContents::scan_selected(&root, |name, metadata| {
+            observed.borrow_mut().push((
+                name.to_string_lossy().into_owned(),
+                metadata.is_file(),
+                metadata.file_type().is_symlink(),
+            ));
+            name == "selected"
+        })
+        .unwrap();
+
+        assert_eq!(manifest.bytes(), 10);
+        assert_eq!(manifest.remove(), 10);
+        assert!(!root.join("selected").exists());
+        assert!(root.join("unselected").exists());
+        assert!(root.join("nested/child").exists());
+        assert!(root.join("linked-file").is_symlink());
+        assert!(outside.exists());
+
+        let mut observed = observed.into_inner();
+        observed.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            observed
+                .iter()
+                .map(|entry| entry.0.as_str())
+                .collect::<Vec<_>>(),
+            ["linked-file", "nested", "selected", "unselected"]
+        );
+        let linked = observed
+            .iter()
+            .find(|entry| entry.0 == "linked-file")
+            .unwrap();
+        assert!(
+            !linked.1,
+            "symlink metadata must not describe its file target"
+        );
+        assert!(linked.2);
+
         fs::remove_dir_all(base).unwrap();
     }
 

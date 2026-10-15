@@ -23,7 +23,11 @@
 //   re-download.
 
 use colored::Colorize;
+use std::ffi::OsStr;
+use std::fs::Metadata;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use crate::utils;
 
@@ -103,6 +107,31 @@ fn configured_path(var: &str) -> Option<PathBuf> {
     std::env::var_os(var)
         .filter(|path| !path.is_empty())
         .map(PathBuf::from)
+}
+
+const CODEX_LOG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+fn codex_log_paths(codex_home: Option<PathBuf>, home: Option<&Path>) -> Option<Vec<PathBuf>> {
+    codex_home
+        .or_else(|| home.map(|path| path.join(".codex")))
+        .map(|path| vec![path.join("log")])
+}
+
+fn configured_codex_log_paths(home: Option<&Path>) -> Option<Vec<PathBuf>> {
+    codex_log_paths(configured_path("CODEX_HOME"), home)
+}
+
+fn stale_codex_log(name: &OsStr, metadata: &Metadata, now: SystemTime) -> bool {
+    metadata.is_file()
+        && !name
+            .as_bytes()
+            .windows(b".sqlite".len())
+            .any(|window| window == b".sqlite")
+        && metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > CODEX_LOG_RETENTION)
 }
 
 /// Parse a command which reports exactly one cache directory on stdout.
@@ -628,6 +657,41 @@ fn scan_redownload(
     )
 }
 
+fn scan_codex_logs_at(
+    paths: Option<Vec<PathBuf>>,
+    home: Option<&Path>,
+    now: SystemTime,
+    warnings: &mut ScopeWarnings,
+) -> Option<DevCache> {
+    let Some(roots) = paths.and_then(|paths| validate_cache_roots(paths, home)) else {
+        warnings.report("codex logs");
+        return None;
+    };
+    let root = roots.first()?;
+    let snapshot = match utils::MeasuredContents::scan_selected(root, |name, metadata| {
+        stale_codex_log(name, metadata, now)
+    }) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            warnings.report("codex logs");
+            return None;
+        }
+    };
+    let size = snapshot.bytes();
+    if size == 0 {
+        return None;
+    }
+    Some(DevCache {
+        name: "codex logs",
+        size,
+        needs_redownload: false,
+        note: "logs older than 30 days",
+        action_roots: roots.clone(),
+        roots,
+        measured: Some(vec![snapshot]),
+    })
+}
+
 /// Build the full list of dev-tool caches present on this system.
 /// Tools that aren't installed (or whose cache doesn't exist yet)
 /// are silently omitted.
@@ -663,6 +727,16 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
         out.push(c);
     }
     if let Some(c) = scan_paths("deno", deno_dir_paths(), "safe", false, warnings) {
+        out.push(c);
+    }
+    // ── Codex ──
+    let home = utils::home_dir().map(PathBuf::from);
+    if let Some(c) = scan_codex_logs_at(
+        configured_codex_log_paths(home.as_deref()),
+        home.as_deref(),
+        SystemTime::now(),
+        warnings,
+    ) {
         out.push(c);
     }
 
@@ -1042,6 +1116,7 @@ fn busy_processes(name: &str) -> Option<utils::ProcessMatcher<'static>> {
             &["gradle"],
             &["org.gradle.launcher.daemon.bootstrap.GradleDaemon"],
         ),
+        "codex logs" => (&["codex"], &[]),
         _ => return None,
     };
     Some(utils::ProcessMatcher {
@@ -1073,6 +1148,7 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
         | "cargo registry/cache"
         | "cargo git/db"
         | "gradle"
+        | "codex logs"
         | "maven (.m2)" => clean_scanned(c, warnings),
 
         "bun" if utils::which("bun") => {
@@ -1352,6 +1428,143 @@ mod tests {
         .expect("Some");
         assert!(c.needs_redownload);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_codex_logs_are_shallow_age_gated_and_state_safe() {
+        use std::os::unix::fs::symlink;
+
+        let root = PathBuf::from("/tmp/opencode")
+            .join(format!("oxiclean_dev_codex_logs_{}", std::process::id()));
+        let home = root.join("home");
+        let codex_home = root.join("relocated-codex");
+        let logs = codex_home.join("log");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(logs.join("nested")).unwrap();
+        fs::create_dir_all(codex_home.join("sessions")).unwrap();
+
+        let old = logs.join("codex-login.log");
+        let boundary = logs.join("exactly-30-days.log");
+        let recent = logs.join("recent.log");
+        let sqlite = logs.join("legacy.sqlite-backup");
+        let nested = logs.join("nested/old.log");
+        let linked = logs.join("linked.log");
+        let outside = root.join("outside.log");
+        for (path, contents) in [
+            (&old, b"old".as_slice()),
+            (&boundary, b"boundary".as_slice()),
+            (&recent, b"recent".as_slice()),
+            (&sqlite, b"sqlite".as_slice()),
+            (&nested, b"nested".as_slice()),
+            (&outside, b"outside".as_slice()),
+        ] {
+            fs::write(path, contents).unwrap();
+        }
+        fs::write(codex_home.join("logs_2.sqlite"), b"database").unwrap();
+        fs::write(codex_home.join("sessions/session.jsonl"), b"session").unwrap();
+        fs::write(codex_home.join("auth.json"), b"auth").unwrap();
+        fs::write(codex_home.join("config.toml"), b"config").unwrap();
+        symlink(&outside, &linked).unwrap();
+
+        for path in [&old, &sqlite, &nested, &outside] {
+            fs::File::open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(31 * 24 * 60 * 60))
+                .unwrap();
+        }
+        fs::File::open(&boundary)
+            .unwrap()
+            .set_modified(now - CODEX_LOG_RETENTION)
+            .unwrap();
+        fs::File::open(&recent)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(29 * 24 * 60 * 60))
+            .unwrap();
+
+        let paths = codex_log_paths(Some(codex_home.clone()), Some(&home)).unwrap();
+        assert_eq!(
+            paths,
+            vec![logs.clone()],
+            "CODEX_HOME must relocate the row"
+        );
+        let mut scanned = scan_codex_logs_at(
+            Some(paths),
+            Some(&home),
+            now,
+            &mut ScopeWarnings::new(false),
+        )
+        .expect("31-day-old log should be selected");
+        assert_eq!(scanned.size, 3);
+
+        assert_eq!(
+            clean_one(&mut scanned, false, true, &mut ScopeWarnings::new(false)),
+            0
+        );
+        assert!(old.exists(), "dry run changed the selected log");
+        assert_eq!(
+            clean_scanned(&mut scanned, &mut ScopeWarnings::new(false)),
+            3
+        );
+        assert!(!old.exists());
+        for preserved in [
+            &boundary,
+            &recent,
+            &sqlite,
+            &nested,
+            &linked,
+            &outside,
+            &codex_home.join("logs_2.sqlite"),
+            &codex_home.join("sessions/session.jsonl"),
+            &codex_home.join("auth.json"),
+            &codex_home.join("config.toml"),
+        ] {
+            assert!(preserved.exists(), "removed {}", preserved.display());
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_running_codex_keeps_stale_log() {
+        use std::os::unix::process::CommandExt;
+
+        let root = PathBuf::from("/tmp/opencode")
+            .join(format!("oxiclean_dev_codex_busy_{}", std::process::id()));
+        let home = root.join("home");
+        let logs = root.join("codex/log");
+        let stale = logs.join("codex-login.log");
+        let now = SystemTime::now();
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&logs).unwrap();
+        fs::write(&stale, b"stale log").unwrap();
+        fs::File::open(&stale)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(31 * 24 * 60 * 60))
+            .unwrap();
+        let mut scanned = scan_codex_logs_at(
+            Some(vec![logs]),
+            Some(&home),
+            now,
+            &mut ScopeWarnings::new(false),
+        )
+        .unwrap();
+
+        let shell = utils::resolve_trusted("sh").expect("sh is installed");
+        let mut busy = std::process::Command::new(shell)
+            .arg0("codex")
+            .args(["-c", "read value"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let freed = clean_one(&mut scanned, false, false, &mut ScopeWarnings::new(false));
+        let _ = busy.kill();
+        busy.wait().unwrap();
+
+        assert_eq!(freed, 0);
+        assert!(stale.exists());
+        let _ = fs::remove_dir_all(&root);
     }
 
     // ── cleanable_size: --deep gating ───────────────────

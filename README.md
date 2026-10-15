@@ -114,6 +114,9 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
 - Go modules (needs `--deep` since it re-downloads)
 - Ruby gems (old versions), PHP composer, Gradle caches, Maven
 - C/C++: ccache, and .NET: NuGet global packages
+- Codex: direct regular files in `$CODEX_HOME/log` (or `~/.codex/log`) older
+  than 30 days, while Codex is idle; SQLite diagnostics and all other Codex
+  state are preserved
 
 **Project artifacts** (opt-in with `--projects-root`, not part of `--all`):
 - Node artifacts `node_modules`, `dist`, `.next`, `.nuxt`, `.output`, `.turbo`,
@@ -382,6 +385,8 @@ A few things it explicitly *won't* do — the ones that bite people:
   installed, its own cache command resolves and clears the active cache root
 - poetry's `virtualenvs/`, gradle's `wrapper/`, npm globals and aura's restore
   points are all preserved
+- Codex cleanup is shallow and age-gated: it never enters subdirectories or
+  touches SQLite diagnostics, sessions, authentication, or configuration
 
 Each of those is enforced by a test. [Full list and rationale →](DETAILS.md#what-it-spares-and-why)
 

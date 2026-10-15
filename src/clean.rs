@@ -2619,7 +2619,11 @@ mod tests {
         std::fs::create_dir_all(&relocated).unwrap();
         std::fs::create_dir_all(&disposable).unwrap();
 
-        for var in ["AWS_LOGIN_CACHE_DIRECTORY", "BUN_INSTALL_CACHE_DIR"] {
+        for var in [
+            "AWS_LOGIN_CACHE_DIRECTORY",
+            "BUN_INSTALL_CACHE_DIR",
+            "CODEX_HOME",
+        ] {
             let previous = std::env::var_os(var);
             std::env::set_var(var, &relocated);
             let protected = protected_cache_names(&base, &[], false);
