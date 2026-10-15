@@ -109,7 +109,8 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
 
 **Dev tool caches** (opt-in with `--dev`, not part of `--all`):
 - Node ecosystem: npm, yarn (classic + berry), pnpm, bun, Corepack, deno
-- Python: pip, uv, pipenv, poetry (cache only — your virtualenvs stay), conda (`conda clean`, never your envs)
+- Python: uv, pipenv, poetry (cache only — your virtualenvs stay), conda (`conda clean`, never your envs)
+- pip cache (needs `--deep`; purged through `pip`, or `pip3` when `pip` is unavailable)
 - Rust: cargo registry + git checkouts (your installed binaries in `~/.cargo/bin` are never touched)
 - Go modules (needs `--deep` since it re-downloads)
 - Ruby gems (old versions), PHP composer, Maven, and Gradle's local build cache;
@@ -388,15 +389,15 @@ It looks like this:
       • npm                    542.56 MB   ⚠ re-download on next install
       • npm cache verify          --      ✓ gc unreferenced
       • pnpm                     5.74 KB   ✓ store prune
-      • pip                      9.83 MB   ✓ safe
+      • pip                      9.83 MB   ⚠ re-download on next install
       • uv                     305.98 MB   ✓ safe
       • nuget                   33.40 MB   ✓ safe
       • cargo registry/src     147.99 MB   ✓ re-extract only
       • cargo registry/cache    43.84 MB   ⚠ re-download on next build
       • go modules             230.37 MB   ⚠ re-download on next build
-      ─ Total: 1.28 GB   |   Will clean now: 1.02 GB
+      ─ Total: 1.28 GB   |   Will clean now: 1.01 GB
       ℹ Pass --deep to also clean caches that trigger re-downloads
-    ✔ Freed 1.02 GB
+    ✔ Freed 1.01 GB
 ```
 
 A few things it explicitly *won't* do — the ones that bite people:
@@ -751,9 +752,13 @@ If it's based on any supported family (Arch, Debian, Fedora, openSUSE, Void, Alp
 No. Without `--deep` it only removes things rebuilt locally with no network and
 runs npm's supported cache verification/garbage collection. With `--deep` it
 also clears caches that *will* re-download, including npm/npx, Bun, and
-Corepack caches, so don't run that on a metered connection.
+Corepack caches, and purges pip's cache through `pip` (or `pip3` when `pip` is
+unavailable), so don't run that on a metered connection.
 
-What it explicitly *cannot* break is your installed binaries — `~/.cargo/bin`, npm globals, poetry virtualenvs and gradle's wrapper are preserved by design, with tests that fail loudly if anyone changes that.
+What it explicitly *cannot* break is your installed binaries — `~/.cargo/bin`,
+npm globals, Python environments and installed packages, poetry virtualenvs,
+and gradle's wrapper are preserved by design, with tests that fail loudly if
+anyone changes that.
 </details>
 
 <details>

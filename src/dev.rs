@@ -434,12 +434,18 @@ fn ccache_dir_paths() -> Option<Vec<PathBuf>> {
         .or_else(|| xdg_cache_join("ccache").map(|path| vec![path]))
 }
 
+fn pip_command() -> Option<&'static str> {
+    ["pip", "pip3"]
+        .into_iter()
+        .find(|command| utils::which(command))
+}
+
 fn pip_cache_paths() -> Option<Vec<PathBuf>> {
     if let Some(path) = configured_path("PIP_CACHE_DIR") {
         return Some(vec![path]);
     }
-    if utils::which("pip") {
-        return utils::capture_user("pip", &["cache", "dir"], utils::PROBE_TIMEOUT)
+    if let Some(pip) = pip_command() {
+        return utils::capture_user(pip, &["cache", "dir"], utils::PROBE_TIMEOUT)
             .and_then(|output| parse_single_path(&output))
             .map(|path| vec![path]);
     }
@@ -599,8 +605,12 @@ fn scan_paths(
     needs_redownload: bool,
     warnings: &mut ScopeWarnings,
 ) -> Option<DevCache> {
-    let measure =
-        name == "composer" || matches!(name, "deno" | "pip" | "uv") && !utils::which(name);
+    let measure = name == "composer"
+        || match name {
+            "pip" => pip_command().is_none(),
+            "deno" | "uv" => !utils::which(name),
+            _ => false,
+        };
     scan_paths_with_measure(name, paths, note, needs_redownload, measure, warnings)
 }
 
@@ -1131,7 +1141,13 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     }
 
     // ── Python ecosystem ──
-    if let Some(c) = scan_paths("pip", pip_cache_paths(), "safe", false, warnings) {
+    if let Some(c) = scan_paths(
+        "pip",
+        pip_cache_paths(),
+        "re-download on next install",
+        true,
+        warnings,
+    ) {
         out.push(c);
     }
     if let Some(c) = scan_paths("uv", uv_cache_paths(), "safe", false, warnings) {
@@ -1740,18 +1756,20 @@ fn clean_one_with_process_check(
         ),
         "deno" => clean_scanned(c, warnings),
 
-        "pip" if utils::which("pip") => bytes_freed_if_command_ran(
-            c,
-            run_scoped_command_user(
+        "pip" => match pip_command() {
+            Some(pip) => bytes_freed_if_command_ran(
                 c,
-                pip_cache_paths,
-                "pip",
-                &["cache", "purge"],
-                &[],
-                warnings,
+                run_scoped_command_user(
+                    c,
+                    pip_cache_paths,
+                    pip,
+                    &["cache", "purge"],
+                    &[],
+                    warnings,
+                ),
             ),
-        ),
-        "pip" => clean_scanned(c, warnings),
+            None => clean_scanned(c, warnings),
+        },
         "uv" if utils::which("uv") => bytes_freed_if_command_ran(
             c,
             run_scoped_command_user(c, uv_cache_paths, "uv", &["cache", "clean"], &[], warnings),

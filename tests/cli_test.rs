@@ -656,6 +656,37 @@ fn npm_dev_command(root: &Path, path: &Path) -> Command {
     command
 }
 
+fn fake_pip(root: &Path, name: &str) -> PathBuf {
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let pip = bin.join(name);
+    fs::write(
+        &pip,
+        format!(
+            "#!/bin/sh\nprintf '{} %s\\n' \"$*\" >> \"$PIP_LOG\"\ncase \"$*\" in\n  'cache dir') printf '%s\\n' \"$PIP_FAKE_CACHE\" ;;\n  'cache purge') /bin/rm -f -- \"$PIP_FAKE_ENTRY\" ;;\n  *) exit 8 ;;\nesac\n",
+            name
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&pip, fs::Permissions::from_mode(0o755)).unwrap();
+    bin
+}
+
+fn pip_dev_command(root: &Path, path: &Path, cache: &Path, entry: &Path) -> Command {
+    let home = root.join("home");
+    let mut command = oxiclean();
+    command
+        .env_clear()
+        .env("HOME", &home)
+        .env("PATH", path)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .env("PIP_FAKE_CACHE", cache)
+        .env("PIP_FAKE_ENTRY", entry)
+        .env("PIP_LOG", root.join("pip.log"));
+    command
+}
+
 fn wait_for_process_token(pid: u32, token: &[u8]) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
     while !fs::read(format!("/proc/{pid}/cmdline"))
@@ -695,6 +726,75 @@ fn test_npm_absent_uses_home_cache_and_logs() {
     assert!(npx_entry.exists(), "shallow cleanup removed npx packages");
     assert!(log_entry.exists(), "dry-run removed HOME fallback logs");
     assert!(!root.join("npm.log").exists(), "missing npm was invoked");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_pip_is_preferred_for_discovery_and_deep_purge() {
+    let root = temp_root("pip_preferred");
+    let cache = root.join("home/pip-cache");
+    let entry = cache.join("package.whl");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&entry, b"cached wheel").unwrap();
+    let bin = fake_pip(&root, "pip3");
+    fake_pip(&root, "pip");
+
+    let output = pip_dev_command(&root, &bin, &cache, &entry)
+        .args(["--dev", "--deep", "--yes"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(!entry.exists(), "selected pip did not purge its cache");
+    assert_eq!(
+        fs::read_to_string(root.join("pip.log")).unwrap(),
+        "pip cache dir\npip cache dir\npip cache purge\n"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_pip3_fallback_is_deep_only_and_dry_run_safe_json() {
+    let root = temp_root("pip3_fallback");
+    let cache = root.join("home/pip-cache");
+    let entry = cache.join("package.whl");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&entry, b"cached wheel").unwrap();
+    let bin = fake_pip(&root, "pip3");
+
+    let shallow = pip_dev_command(&root, &bin, &cache, &entry)
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+    assert!(shallow.status.success(), "{shallow:?}");
+    assert!(entry.exists(), "shallow cleanup purged pip3 cache");
+
+    let dry_run = pip_dev_command(&root, &bin, &cache, &entry)
+        .args(["--dev", "--deep", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    let stdout = String::from_utf8_lossy(&dry_run.stdout);
+    assert_eq!(stdout.lines().count(), 1, "{stdout}");
+    let report: serde_json::Value = serde_json::from_slice(&dry_run.stdout).unwrap();
+    assert_eq!(report["operations"]["dev"], 0);
+    assert!(entry.exists(), "deep dry-run purged pip3 cache");
+    assert!(!fs::read_to_string(root.join("pip.log"))
+        .unwrap()
+        .lines()
+        .any(|line| line.ends_with("cache purge")));
+
+    fs::write(root.join("pip.log"), b"").unwrap();
+    let clean = pip_dev_command(&root, &bin, &cache, &entry)
+        .args(["--dev", "--deep", "--yes"])
+        .output()
+        .unwrap();
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(!entry.exists(), "pip3 fallback did not purge its cache");
+    assert_eq!(
+        fs::read_to_string(root.join("pip.log")).unwrap(),
+        "pip3 cache dir\npip3 cache dir\npip3 cache purge\n"
+    );
     fs::remove_dir_all(root).unwrap();
 }
 
