@@ -112,7 +112,8 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
 - Python: pip, uv, pipenv, poetry (cache only — your virtualenvs stay), conda (`conda clean`, never your envs)
 - Rust: cargo registry + git checkouts (your installed binaries in `~/.cargo/bin` are never touched)
 - Go modules (needs `--deep` since it re-downloads)
-- Ruby gems (old versions), PHP composer, Gradle caches, Maven
+- Ruby gems (old versions), PHP composer, Maven, and Gradle's local build cache;
+  Gradle's downloaded dependencies require `--deep`
 - C/C++: ccache, and .NET: NuGet global packages
 - GitHub CLI: its local response cache through `gh config clear-cache` while `gh`
   is idle (never remote GitHub Actions caches)
@@ -401,8 +402,8 @@ A few things it explicitly *won't* do — the ones that bite people:
 - Corepack's package-manager cache is only cleared with `--dev --deep`, using
   `corepack cache clean` with download prompts disabled. If Corepack is absent
   or its command fails, the cache is preserved; installed shims are never targeted
-- poetry's `virtualenvs/`, gradle's `wrapper/`, npm globals and aura's restore
-  points are all preserved
+- poetry's `virtualenvs/`, Gradle's `wrapper/`, `jdks/`, init scripts and
+  properties, npm globals, and aura's restore points are all preserved
 - Codex log cleanup is shallow and age-gated: it never enters subdirectories or
   touches SQLite diagnostics, sessions, authentication, or configuration.
   Marketplace cleanup is also shallow and age-gated, removing only 24-hour-old

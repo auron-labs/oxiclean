@@ -127,6 +127,12 @@ fn configured_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn gradle_home_join(suffix: &str) -> Option<PathBuf> {
+    configured_path("GRADLE_USER_HOME")
+        .or_else(|| home_join(".gradle"))
+        .map(|path| path.join(suffix))
+}
+
 fn corepack_home_paths() -> Option<Vec<PathBuf>> {
     configured_path("COREPACK_HOME")
         .or_else(|| xdg_cache_join("node/corepack"))
@@ -1137,8 +1143,20 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
     }
 
     // ── JVM ──
-    // Gradle: ONLY `caches/`, never `wrapper/` (distributions).
-    if let Some(c) = scan_simple("gradle", home_join(".gradle/caches"), "safe", warnings) {
+    if let Some(c) = scan_simple(
+        "gradle build cache",
+        gradle_home_join("caches/build-cache-1"),
+        "safe",
+        warnings,
+    ) {
+        out.push(c);
+    }
+    if let Some(c) = scan_redownload(
+        "gradle dependencies",
+        gradle_home_join("caches/modules-2"),
+        "re-download on next build",
+        warnings,
+    ) {
         out.push(c);
     }
     // Maven local repo \u2014 will re-download. Often huge.
@@ -1478,7 +1496,7 @@ fn busy_processes(c: &DevCache) -> Option<utils::ProcessMatcher<'_>> {
             ],
             &[],
         ),
-        "gradle" => (
+        "gradle build cache" | "gradle dependencies" => (
             &["gradle"],
             &["org.gradle.launcher.daemon.bootstrap.GradleDaemon"],
         ),
@@ -1526,7 +1544,8 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
         | "cargo git/checkouts"
         | "cargo registry/cache"
         | "cargo git/db"
-        | "gradle"
+        | "gradle build cache"
+        | "gradle dependencies"
         | "codex logs"
         | "maven (.m2)" => clean_scanned(c, warnings),
 
@@ -1773,7 +1792,8 @@ mod tests {
     use std::sync::Mutex;
 
     static PREFLIGHT_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
-    static NEXT_CODEX_FIXTURE: AtomicU64 = AtomicU64::new(0);
+    static NEXT_FIXTURE_ID: AtomicU64 = AtomicU64::new(0);
+    static GRADLE_TEST: Mutex<()> = Mutex::new(());
 
     struct CodexDaemonFixture {
         base: PathBuf,
@@ -1790,7 +1810,7 @@ mod tests {
         fn new() -> Self {
             use std::os::unix::fs::symlink;
 
-            let id = NEXT_CODEX_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
             let base = PathBuf::from("/tmp/opencode").join(format!(
                 "oxiclean_codex_daemon_{}_{}",
                 std::process::id(),
@@ -2043,7 +2063,7 @@ mod tests {
         use std::os::unix::fs::symlink;
         use std::os::unix::process::CommandExt;
 
-        let id = NEXT_CODEX_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
         let base = PathBuf::from("/tmp/opencode").join(format!(
             "oxiclean_codex_marketplace_{}_{}",
             std::process::id(),
@@ -2157,7 +2177,7 @@ mod tests {
 
     #[test]
     fn test_codex_marketplace_staging_rechecks_age_and_unknown_guard() {
-        let id = NEXT_CODEX_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
         let base = PathBuf::from("/tmp/opencode").join(format!(
             "oxiclean_codex_marketplace_recheck_{}_{}",
             std::process::id(),
@@ -2780,17 +2800,217 @@ mod tests {
         }
     }
 
-    /// Gradle's `wrapper/` holds downloaded Gradle distributions. Cleaning
-    /// it would force re-downloading whole Gradle releases. We only
-    /// target `caches/`.
     #[test]
-    fn test_gradle_target_is_caches_not_wrapper() {
-        let path = home_join(".gradle/caches");
-        if let Some(p) = path {
-            let s = p.to_string_lossy().to_string();
-            assert!(s.ends_with(".gradle/caches"));
-            assert!(!s.contains("wrapper"));
+    fn test_gradle_scan_wiring_and_cleanup_boundaries() {
+        const CHILD: &str = "OXICLEAN_GRADLE_FIXTURE_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let _lock = GRADLE_TEST.lock().unwrap();
+            let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+            let base = PathBuf::from("/tmp/opencode").join(format!(
+                "oxiclean_gradle_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(base.join("empty-bin")).unwrap();
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "dev::tests::test_gradle_scan_wiring_and_cleanup_boundaries",
+                    "--nocapture",
+                ])
+                .env(CHILD, &base)
+                .env("HOME", base.join("home"))
+                .env("PATH", base.join("empty-bin"))
+                .env_remove("GRADLE_USER_HOME")
+                .output()
+                .unwrap();
+            let _ = fs::remove_dir_all(&base);
+            assert!(output.status.success(), "{output:?}");
+            return;
         }
+
+        let base = PathBuf::from(std::env::var_os(CHILD).unwrap());
+        let home_gradle = base.join("home/.gradle");
+        let relocated_gradle = base.join("relocated-gradle");
+        for root in [&home_gradle, &relocated_gradle] {
+            for (suffix, contents) in [
+                ("caches/build-cache-1/output", b"build".as_slice()),
+                ("caches/modules-2/dependency", b"dependency".as_slice()),
+                ("caches/transforms-4/keep", b"transform".as_slice()),
+                ("caches/jars-9/keep", b"jar".as_slice()),
+                ("caches/8.10/keep", b"version".as_slice()),
+                ("wrapper/dists/keep", b"wrapper".as_slice()),
+                ("jdks/keep", b"jdk".as_slice()),
+                ("init.d/keep.gradle", b"init".as_slice()),
+                ("gradle.properties", b"property".as_slice()),
+            ] {
+                let path = root.join(suffix);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, contents).unwrap();
+            }
+        }
+
+        let scan_gradle = || {
+            scan_all_with_warnings(&mut ScopeWarnings::new(false))
+                .into_iter()
+                .filter(|cache| cache.name.starts_with("gradle "))
+                .collect::<Vec<_>>()
+        };
+        let fallback = scan_gradle();
+        assert_eq!(fallback.len(), 2);
+        for cache in &fallback {
+            let suffix = if cache.name == "gradle build cache" {
+                "caches/build-cache-1"
+            } else {
+                "caches/modules-2"
+            };
+            assert_eq!(
+                cache.action_roots,
+                [fs::canonicalize(home_gradle.join(suffix)).unwrap()]
+            );
+        }
+
+        std::env::set_var("GRADLE_USER_HOME", &relocated_gradle);
+        let mut relocated = scan_gradle();
+        assert_eq!(relocated.len(), 2);
+        for cache in &relocated {
+            let suffix = if cache.name == "gradle build cache" {
+                "caches/build-cache-1"
+            } else {
+                "caches/modules-2"
+            };
+            assert_eq!(
+                cache.action_roots,
+                [fs::canonicalize(relocated_gradle.join(suffix)).unwrap()]
+            );
+        }
+
+        let shallow_size = relocated
+            .iter()
+            .find(|cache| cache.name == "gradle build cache")
+            .unwrap()
+            .size;
+        assert_eq!(cleanable_size(&relocated, false), shallow_size);
+        assert!(cleanable_size(&relocated, true) > shallow_size);
+        let build = relocated
+            .iter_mut()
+            .find(|cache| cache.name == "gradle build cache")
+            .unwrap();
+        assert!(clean_scanned(build, &mut ScopeWarnings::new(false)) > 0);
+        assert!(!relocated_gradle
+            .join("caches/build-cache-1/output")
+            .exists());
+        assert!(relocated_gradle
+            .join("caches/modules-2/dependency")
+            .exists());
+        let dependencies = relocated
+            .iter_mut()
+            .find(|cache| cache.name == "gradle dependencies")
+            .unwrap();
+        assert!(clean_scanned(dependencies, &mut ScopeWarnings::new(true)) > 0);
+        assert!(!relocated_gradle
+            .join("caches/modules-2/dependency")
+            .exists());
+        for kept in [
+            "caches/transforms-4/keep",
+            "caches/jars-9/keep",
+            "caches/8.10/keep",
+            "wrapper/dists/keep",
+            "jdks/keep",
+            "init.d/keep.gradle",
+            "gradle.properties",
+        ] {
+            assert!(relocated_gradle.join(kept).exists(), "removed {kept}");
+        }
+    }
+
+    #[test]
+    fn test_gradle_busy_guards_keep_both_cache_fixtures() {
+        use std::os::unix::process::CommandExt;
+
+        let _lock = GRADLE_TEST.lock().unwrap();
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let base = PathBuf::from("/tmp/opencode").join(format!(
+            "oxiclean_gradle_busy_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let build_file = base.join("build-cache-1/output");
+        let dependency_file = base.join("modules-2/dependency");
+        fs::create_dir_all(build_file.parent().unwrap()).unwrap();
+        fs::create_dir_all(dependency_file.parent().unwrap()).unwrap();
+        fs::write(&build_file, b"build").unwrap();
+        fs::write(&dependency_file, b"dependency").unwrap();
+        let mut build = scan_simple(
+            "gradle build cache",
+            Some(base.join("build-cache-1")),
+            "safe",
+            &mut ScopeWarnings::new(false),
+        )
+        .unwrap();
+        let mut dependencies = scan_redownload(
+            "gradle dependencies",
+            Some(base.join("modules-2")),
+            "re-download on next build",
+            &mut ScopeWarnings::new(true),
+        )
+        .unwrap();
+        let shell = utils::resolve_trusted("sh").expect("sh is installed");
+        let wait_for_arg = |child: &std::process::Child, expected: &[u8]| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(1);
+            loop {
+                if fs::read(format!("/proc/{}/cmdline", child.id())).is_ok_and(|cmdline| {
+                    cmdline.split(|byte| *byte == 0).any(|arg| arg == expected)
+                }) {
+                    break;
+                }
+                assert!(std::time::Instant::now() < deadline, "child argv not ready");
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        };
+
+        let mut daemon = std::process::Command::new(&shell)
+            .arg0("java")
+            .args([
+                "-c",
+                "read value",
+                "org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_arg(
+            &daemon,
+            b"org.gradle.launcher.daemon.bootstrap.GradleDaemon",
+        );
+        let daemon_freed = clean_one(&mut build, false, false, &mut ScopeWarnings::new(false));
+        let daemon_contents = fs::read(&build_file);
+        let _ = daemon.kill();
+        daemon.wait().unwrap();
+
+        let mut gradle = std::process::Command::new(shell)
+            .arg0("gradle")
+            .args(["-c", "read value"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        wait_for_arg(&gradle, b"gradle");
+        let gradle_freed = clean_one(
+            &mut dependencies,
+            true,
+            false,
+            &mut ScopeWarnings::new(true),
+        );
+        let dependency_contents = fs::read(&dependency_file);
+        let _ = gradle.kill();
+        gradle.wait().unwrap();
+
+        assert_eq!(daemon_freed, 0);
+        assert_eq!(daemon_contents.unwrap(), b"build");
+        assert_eq!(gradle_freed, 0);
+        assert_eq!(dependency_contents.unwrap(), b"dependency");
+        let _ = fs::remove_dir_all(base);
     }
 
     /// npm's `lib/node_modules` is where `npm i -g` installs binaries.
