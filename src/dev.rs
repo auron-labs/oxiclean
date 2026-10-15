@@ -124,6 +124,7 @@ fn configured_path(var: &str) -> Option<PathBuf> {
 }
 
 const CODEX_LOG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const CODEX_MARKETPLACE_STAGING_RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
 
 fn codex_log_paths(codex_home: Option<PathBuf>, home: Option<&Path>) -> Option<Vec<PathBuf>> {
     codex_home
@@ -141,6 +142,15 @@ fn codex_daemon_path(codex_home: Option<PathBuf>, home: Option<&Path>) -> Option
         .map(|path| path.join("packages/app-server-daemon"))
 }
 
+fn codex_marketplace_staging_path(
+    codex_home: Option<PathBuf>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    codex_home
+        .or_else(|| home.map(|path| path.join(".codex")))
+        .map(|path| path.join(".tmp/marketplaces/.staging"))
+}
+
 fn stale_codex_log(name: &OsStr, metadata: &Metadata, now: SystemTime) -> bool {
     metadata.is_file()
         && !name
@@ -152,6 +162,17 @@ fn stale_codex_log(name: &OsStr, metadata: &Metadata, now: SystemTime) -> bool {
             .ok()
             .and_then(|modified| now.duration_since(modified).ok())
             .is_some_and(|age| age > CODEX_LOG_RETENTION)
+}
+
+fn stale_codex_marketplace_upgrade(name: &OsStr, metadata: &Metadata, now: SystemTime) -> bool {
+    metadata.is_dir()
+        && !metadata.file_type().is_symlink()
+        && name.as_bytes().starts_with(b"marketplace-upgrade-")
+        && metadata
+            .modified()
+            .ok()
+            .and_then(|modified| now.duration_since(modified).ok())
+            .is_some_and(|age| age > CODEX_MARKETPLACE_STAGING_RETENTION)
 }
 
 /// Parse a command which reports exactly one cache directory on stdout.
@@ -716,6 +737,45 @@ fn scan_codex_logs_at(
     })
 }
 
+fn scan_codex_marketplace_staging_at(
+    root: Option<PathBuf>,
+    home: Option<&Path>,
+    now: SystemTime,
+    warnings: &mut ScopeWarnings,
+) -> Option<DevCache> {
+    let name = "codex marketplace staging";
+    let Some(roots) = root.and_then(|root| validate_cache_roots(vec![root], home)) else {
+        warnings.report(name);
+        return None;
+    };
+    let root = roots.first()?;
+    let selected = std::cell::Cell::new(false);
+    let snapshot = match utils::MeasuredContents::scan_selected(root, |entry, metadata| {
+        let stale = stale_codex_marketplace_upgrade(entry, metadata, now);
+        selected.set(selected.get() || stale);
+        stale
+    }) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            warnings.report(name);
+            return None;
+        }
+    };
+    if !selected.get() {
+        return None;
+    }
+    Some(DevCache {
+        name,
+        size: snapshot.bytes(),
+        needs_redownload: false,
+        note: "abandoned upgrades older than 24 hours",
+        action_roots: roots.clone(),
+        roots,
+        measured: Some(vec![snapshot]),
+        codex_daemon: None,
+    })
+}
+
 fn file_identity(metadata: &Metadata) -> (u64, u64) {
     (metadata.dev(), metadata.ino())
 }
@@ -919,6 +979,14 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
     let home = utils::home_dir().map(PathBuf::from);
     if let Some(c) = scan_codex_logs_at(
         configured_codex_log_paths(home.as_deref()),
+        home.as_deref(),
+        SystemTime::now(),
+        warnings,
+    ) {
+        out.push(c);
+    }
+    if let Some(c) = scan_codex_marketplace_staging_at(
+        codex_marketplace_staging_path(configured_path("CODEX_HOME"), home.as_deref()),
         home.as_deref(),
         SystemTime::now(),
         warnings,
@@ -1186,7 +1254,11 @@ fn run_preflighted_commands(
     true
 }
 
-fn clean_scanned(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
+fn clean_scanned_selected(
+    c: &mut DevCache,
+    warnings: &mut ScopeWarnings,
+    mut remove: impl FnMut(&Path, &Metadata) -> bool,
+) -> u64 {
     let Some(snapshots) = c.measured.as_ref() else {
         warnings.report(c.name);
         return 0;
@@ -1212,8 +1284,33 @@ fn clean_scanned(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
         .take()
         .expect("checked measured contents")
         .into_iter()
-        .map(utils::MeasuredContents::remove)
+        .map(|snapshot| snapshot.remove_selected(&mut remove))
         .sum()
+}
+
+fn clean_scanned(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
+    clean_scanned_selected(c, warnings, |_, _| true)
+}
+
+fn clean_codex_marketplace_staging_at(
+    c: &mut DevCache,
+    now: SystemTime,
+    process_running: impl Fn(&utils::ProcessMatcher<'_>) -> Option<bool>,
+    warnings: &mut ScopeWarnings,
+) -> u64 {
+    let Some(root) = c.action_roots.first().cloned() else {
+        warnings.report(c.name);
+        return 0;
+    };
+    let under = [root];
+    clean_scanned_selected(c, warnings, |path, metadata| {
+        stale_codex_marketplace_upgrade(path.file_name().unwrap_or_default(), metadata, now)
+            && process_running(&utils::ProcessMatcher {
+                names: &["codex"],
+                argv: &[],
+                under: &under,
+            }) == Some(false)
+    })
 }
 
 fn clean_codex_daemon(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
@@ -1341,8 +1438,8 @@ fn clean_dir_contents_except(path: &Path, keep: &[&str]) -> u64 {
     freed
 }
 
-fn busy_processes(name: &str) -> Option<utils::ProcessMatcher<'static>> {
-    let (names, argv): (&[&str], &[&str]) = match name {
+fn busy_processes(c: &DevCache) -> Option<utils::ProcessMatcher<'_>> {
+    let (names, argv): (&[&str], &[&str]) = match c.name {
         "npm" => (&["npm", "npx"], &[]),
         "pnpm" => (&["pnpm", "pn", "pnpm.cjs", "pnpm.mjs"], &[]),
         "cargo registry/src" | "cargo git/checkouts" | "cargo registry/cache" | "cargo git/db" => (
@@ -1361,12 +1458,17 @@ fn busy_processes(name: &str) -> Option<utils::ProcessMatcher<'static>> {
             &["org.gradle.launcher.daemon.bootstrap.GradleDaemon"],
         ),
         "codex logs" => (&["codex"], &[]),
+        "codex marketplace staging" => (&["codex"], &[]),
         _ => return None,
     };
     Some(utils::ProcessMatcher {
         names,
         argv,
-        under: &[],
+        under: if c.name == "codex marketplace staging" {
+            &c.action_roots
+        } else {
+            &[]
+        },
     })
 }
 
@@ -1374,7 +1476,7 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
     if c.roots.is_empty() || (c.needs_redownload && !deep) || dry_run {
         return 0;
     }
-    if let Some(matcher) = busy_processes(c.name) {
+    if let Some(matcher) = busy_processes(c) {
         if utils::process_running(&matcher) != Some(false) {
             utils::skip(&format!("{} is in use — skipped", c.name));
             return 0;
@@ -1383,6 +1485,12 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
 
     match c.name {
         "codex daemon releases" => clean_codex_daemon(c, warnings),
+        "codex marketplace staging" => clean_codex_marketplace_staging_at(
+            c,
+            SystemTime::now(),
+            utils::process_running,
+            warnings,
+        ),
         "npm"
         | "yarn (classic)"
         | "yarn (berry)"
@@ -1870,6 +1978,187 @@ mod tests {
         assert_eq!(freed, 0);
         assert!(stale.exists());
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_codex_marketplace_staging_selects_only_old_upgrade_dirs() {
+        use std::os::unix::fs::symlink;
+        use std::os::unix::process::CommandExt;
+
+        let id = NEXT_CODEX_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let base = PathBuf::from("/tmp/opencode").join(format!(
+            "oxiclean_codex_marketplace_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let home = base.join("home");
+        let codex_home = base.join("relocated-codex");
+        let staging = codex_home.join(".tmp/marketplaces/.staging");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&home).unwrap();
+        for name in [
+            "marketplace-upgrade-old",
+            "marketplace-upgrade-boundary",
+            "marketplace-upgrade-recent",
+            "marketplace-add-old",
+            "unrelated",
+        ] {
+            fs::create_dir_all(staging.join(name)).unwrap();
+            fs::write(staging.join(name).join("data"), name.as_bytes()).unwrap();
+        }
+        let outside = base.join("outside");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, staging.join("marketplace-upgrade-linked")).unwrap();
+        let backup = codex_home.join(".tmp/marketplaces/marketplace-backup-keep");
+        let live = codex_home.join("marketplaces/live");
+        fs::create_dir_all(&backup).unwrap();
+        fs::create_dir_all(&live).unwrap();
+
+        for (name, age) in [
+            ("marketplace-upgrade-old", 25),
+            ("marketplace-upgrade-boundary", 24),
+            ("marketplace-upgrade-recent", 23),
+            ("marketplace-add-old", 25),
+            ("unrelated", 25),
+        ] {
+            fs::File::open(staging.join(name))
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age * 60 * 60))
+                .unwrap();
+        }
+
+        assert_eq!(
+            codex_marketplace_staging_path(Some(codex_home.clone()), Some(&home)),
+            Some(staging.clone())
+        );
+        let mut cache = scan_codex_marketplace_staging_at(
+            Some(staging.clone()),
+            Some(&home),
+            now,
+            &mut ScopeWarnings::new(false),
+        )
+        .expect("old upgrade staging should be selected");
+        assert_eq!(cache.name, "codex marketplace staging");
+        assert!(!cache.needs_redownload);
+        assert_eq!(
+            clean_one(&mut cache, false, true, &mut ScopeWarnings::new(false)),
+            0
+        );
+        assert!(
+            staging.join("marketplace-upgrade-old").exists(),
+            "dry run removed staging"
+        );
+
+        let shell = utils::resolve_trusted("sh").expect("sh is installed");
+        let mut busy = std::process::Command::new(shell)
+            .arg0("codex")
+            .args(["-c", "read value"])
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        assert_eq!(
+            clean_one(&mut cache, false, false, &mut ScopeWarnings::new(false)),
+            0
+        );
+        let _ = busy.kill();
+        busy.wait().unwrap();
+        assert!(
+            staging.join("marketplace-upgrade-old").exists(),
+            "running Codex did not block staging cleanup"
+        );
+
+        assert_eq!(
+            clean_codex_marketplace_staging_at(
+                &mut cache,
+                now,
+                |matcher| {
+                    assert_eq!(matcher.names, ["codex"]);
+                    assert_eq!(matcher.under, [staging.clone()]);
+                    Some(false)
+                },
+                &mut ScopeWarnings::new(false),
+            ),
+            "marketplace-upgrade-old".len() as u64
+        );
+        assert!(!staging.join("marketplace-upgrade-old").exists());
+        for kept in [
+            staging.join("marketplace-upgrade-boundary"),
+            staging.join("marketplace-upgrade-recent"),
+            staging.join("marketplace-add-old"),
+            staging.join("unrelated"),
+            staging.join("marketplace-upgrade-linked"),
+            backup,
+            live,
+            outside,
+        ] {
+            assert!(kept.exists(), "removed {}", kept.display());
+        }
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_codex_marketplace_staging_rechecks_age_and_unknown_guard() {
+        let id = NEXT_CODEX_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let base = PathBuf::from("/tmp/opencode").join(format!(
+            "oxiclean_codex_marketplace_recheck_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let home = base.join("home");
+        let staging = base.join("codex/.tmp/marketplaces/.staging");
+        let candidate = staging.join("marketplace-upgrade-old");
+        let now = SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&candidate).unwrap();
+        fs::write(candidate.join("data"), b"staged").unwrap();
+        fs::File::open(&candidate)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(25 * 60 * 60))
+            .unwrap();
+
+        let scan = || {
+            scan_codex_marketplace_staging_at(
+                Some(staging.clone()),
+                Some(&home),
+                now,
+                &mut ScopeWarnings::new(false),
+            )
+            .unwrap()
+        };
+        let mut cache = scan();
+        fs::File::open(&candidate)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(23 * 60 * 60))
+            .unwrap();
+        assert_eq!(
+            clean_codex_marketplace_staging_at(
+                &mut cache,
+                now,
+                |_| Some(false),
+                &mut ScopeWarnings::new(false),
+            ),
+            0
+        );
+        assert!(candidate.exists(), "newly active staging was removed");
+
+        fs::File::open(&candidate)
+            .unwrap()
+            .set_modified(now - Duration::from_secs(25 * 60 * 60))
+            .unwrap();
+        let mut cache = scan();
+        assert_eq!(
+            clean_codex_marketplace_staging_at(
+                &mut cache,
+                now,
+                |_| None,
+                &mut ScopeWarnings::new(false),
+            ),
+            0
+        );
+        assert!(candidate.exists(), "unknown process state must fail closed");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

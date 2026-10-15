@@ -745,6 +745,40 @@ fn test_dev_json() {
 }
 
 #[test]
+fn test_dev_dry_run_scans_relocated_codex_marketplace_staging() {
+    let root = temp_root("codex_marketplace_staging");
+    let home = root.join("home");
+    let codex_home = root.join("relocated-codex");
+    let candidate =
+        codex_home.join(".tmp/marketplaces/.staging/marketplace-upgrade-abandoned/staged-package");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(candidate.parent().unwrap()).unwrap();
+    fs::write(&candidate, b"staged package").unwrap();
+    fs::File::open(candidate.parent().unwrap())
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60))
+        .unwrap();
+
+    let output = oxiclean()
+        .env("HOME", &home)
+        .env("CODEX_HOME", &codex_home)
+        .env("XDG_CACHE_HOME", home.join(".cache"))
+        .env("XDG_DATA_HOME", home.join(".local/share"))
+        .args(["--dev", "--dry-run", "--verbose"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("codex marketplace staging"), "{stdout}");
+    assert!(
+        candidate.exists(),
+        "dry run removed relocated Codex staging"
+    );
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
 fn test_dev_quiet() {
     let root = dev_cache_fixture("dev_quiet");
     let human = dev_dry_run(&root, "--verbose");

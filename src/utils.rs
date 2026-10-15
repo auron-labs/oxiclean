@@ -923,13 +923,21 @@ impl MeasuredContents {
     /// without a second recursive walk; failed directory removals are rescanned
     /// only when the same directory remains and can be observed completely.
     pub fn remove(self) -> u64 {
+        self.remove_selected(|_, _| true)
+    }
+
+    /// Remove matching entries accepted by a final no-follow metadata check.
+    pub fn remove_selected(self, mut remove: impl FnMut(&Path, &Metadata) -> bool) -> u64 {
         let mut freed = 0u64;
         for entry in self.entries {
             if !identity_matches(&self.root, self.root_identity) {
                 break;
             }
             let observation = match fs::symlink_metadata(&entry.path) {
-                Ok(metadata) if EntryIdentity::from_metadata(&metadata) == entry.identity => {
+                Ok(metadata)
+                    if EntryIdentity::from_metadata(&metadata) == entry.identity
+                        && remove(&entry.path, &metadata) =>
+                {
                     let result = if entry.identity.kind == EntryKind::Directory {
                         fs::remove_dir_all(&entry.path)
                     } else {
@@ -2329,7 +2337,7 @@ esac
         fs::create_dir(&replaced).unwrap();
         fs::write(replaced.join("keep"), vec![0; 100]).unwrap();
 
-        assert_eq!(manifest.remove(), 50);
+        assert_eq!(manifest.remove_selected(|_, _| true), 50);
         assert!(replaced.join("keep").exists());
         assert!(root.join("old").exists());
         assert!(!matching.exists());
@@ -2347,7 +2355,7 @@ esac
         fs::write(root.join("entry"), vec![0; 20]).unwrap();
         assert_eq!(manifest.root(), root.as_path(), "scan root stays recorded");
         assert_ne!(manifest.root(), base.join("original").as_path());
-        assert_eq!(manifest.remove(), 0);
+        assert_eq!(manifest.remove_selected(|_, _| true), 0);
         assert!(root.join("entry").exists());
         assert!(base.join("original/entry").exists());
 

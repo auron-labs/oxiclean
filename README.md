@@ -116,8 +116,10 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
 - C/C++: ccache, and .NET: NuGet global packages
 - Codex: direct regular files in `$CODEX_HOME/log` (or `~/.codex/log`) older
   than 30 days, while Codex is idle; SQLite diagnostics and all other Codex
-  state are preserved; superseded app-server daemon releases are pruned while
-  holding Codex's installer lock, with current, recorded, and running releases kept
+  state are preserved; abandoned marketplace upgrade staging older than 24 hours
+  is removed while Codex is idle; superseded app-server daemon releases are
+  pruned while holding Codex's installer lock, with current, recorded, and running
+  releases kept
 
 **Project artifacts** (opt-in with `--projects-root`, not part of `--all`):
 - Node artifacts `node_modules`, `dist`, `.next`, `.nuxt`, `.output`, `.turbo`,
@@ -388,6 +390,10 @@ A few things it explicitly *won't* do — the ones that bite people:
   points are all preserved
 - Codex log cleanup is shallow and age-gated: it never enters subdirectories or
   touches SQLite diagnostics, sessions, authentication, or configuration.
+  Marketplace cleanup is also shallow and age-gated, removing only 24-hour-old
+  `marketplace-upgrade-*` staging while Codex is idle; it is lock-free and never
+  touches `marketplace-add-*`, backups, completed marketplaces, or other `.tmp`
+  contents.
   Daemon release cleanup follows Codex's lock and retention pointers and leaves
   staging, symlinked, malformed, or active releases alone
 
