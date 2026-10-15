@@ -111,7 +111,8 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
 - Node ecosystem: npm, yarn (classic + berry), pnpm, bun, Corepack, deno
 - Python: uv, pipenv, poetry (cache only — your virtualenvs stay), conda (`conda clean`, never your envs)
 - pip cache (needs `--deep`; purged through `pip`, or `pip3` when `pip` is unavailable)
-- Rust: cargo registry + git checkouts (your installed binaries in `~/.cargo/bin` are never touched)
+- Rust: Cargo registry archives/sources and git databases/checkouts (all require
+  `--dev --deep`; honors `CARGO_HOME`)
 - Go modules (needs `--deep` since it re-downloads)
 - Ruby gems (old versions), PHP composer, Maven, and Gradle's local build cache;
   Gradle's downloaded dependencies require `--deep`
@@ -392,8 +393,10 @@ It looks like this:
       • pip                      9.83 MB   ⚠ re-download on next install
       • uv                     305.98 MB   ✓ safe
       • nuget                   33.40 MB   ✓ safe
-      • cargo registry/src     147.99 MB   ✓ re-extract only
+      • cargo registry/src     147.99 MB   ⚠ re-extract; offline/IDE impact
+      • cargo git/checkouts     82.41 MB   ⚠ re-extract; offline/IDE impact
       • cargo registry/cache    43.84 MB   ⚠ re-download on next build
+      • cargo git/db            21.17 MB   ⚠ re-download on next build
       • go modules             230.37 MB   ⚠ re-download on next build
       ─ Total: 1.28 GB   |   Will clean now: 1.01 GB
       ℹ Pass --deep to also clean caches that trigger re-downloads
@@ -401,7 +404,8 @@ It looks like this:
 ```
 
 A few things it explicitly *won't* do — the ones that bite people:
-- `~/.cargo/bin` is never touched (your installed binaries, not a cache)
+- Cargo cleanup honors `CARGO_HOME` (falling back to `~/.cargo`) and preserves
+  `bin/`, config, credentials, `registry/index`, and toolchains
 - pnpm's store is hardlinked into every `node_modules` on the disk, so wiping it
   breaks every project — it runs bounded `pnpm store prune` commands for the
   installed PATH/mise versions instead, only while pnpm is idle. Relocated stores
@@ -755,14 +759,18 @@ If it's based on any supported family (Arch, Debian, Fedora, openSUSE, Void, Alp
 
 No. Without `--deep` it only removes things rebuilt locally with no network and
 runs npm's supported cache verification/garbage collection. With `--deep` it
-also clears caches that *will* re-download, including npm/npx, Bun, and
-Corepack caches, and purges pip's cache through `pip` (or `pip3` when `pip` is
-unavailable), so don't run that on a metered connection.
+also clears caches that *will* re-download, including npm/npx, Bun, Corepack,
+and all four Cargo caches. Cargo sources and checkouts must then re-extract,
+which can affect offline builds and IDE analysis. Pip's cache is purged through
+`pip` (or `pip3` when `pip` is unavailable), so don't run deep cleanup on a
+metered connection.
 
-What it explicitly *cannot* break is your installed binaries — `~/.cargo/bin`,
-npm globals, Python environments and installed packages, poetry virtualenvs,
-and gradle's wrapper are preserved by design, with tests that fail loudly if
-anyone changes that.
+Cargo cleanup honors `CARGO_HOME` and preserves `bin/`, config, credentials,
+`registry/index`, and toolchains. It is skipped while Rust builds or analysis
+are active, and unknown process state fails closed. npm globals, Python
+environments and installed packages, poetry virtualenvs, and gradle's wrapper
+are also preserved by design, with tests that fail loudly if anyone changes
+that.
 </details>
 
 <details>

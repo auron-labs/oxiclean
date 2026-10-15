@@ -139,6 +139,12 @@ fn configured_path(var: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn cargo_home_join(suffix: &str) -> Option<PathBuf> {
+    configured_path("CARGO_HOME")
+        .map(|path| path.join(suffix))
+        .or_else(|| home_join(&format!(".cargo/{suffix}")))
+}
+
 fn gradle_home_join(suffix: &str) -> Option<PathBuf> {
     configured_path("GRADLE_USER_HOME")
         .or_else(|| home_join(".gradle"))
@@ -1230,25 +1236,25 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     }
 
     // ── Rust ──
-    if let Some(c) = scan_simple(
+    if let Some(c) = scan_redownload(
         "cargo registry/src",
-        home_join(".cargo/registry/src"),
-        "re-extract only",
+        cargo_home_join("registry/src"),
+        "re-extract; offline/IDE impact",
         warnings,
     ) {
         out.push(c);
     }
-    if let Some(c) = scan_simple(
+    if let Some(c) = scan_redownload(
         "cargo git/checkouts",
-        home_join(".cargo/git/checkouts"),
-        "re-extract only",
+        cargo_home_join("git/checkouts"),
+        "re-extract; offline/IDE impact",
         warnings,
     ) {
         out.push(c);
     }
     if let Some(c) = scan_redownload(
         "cargo registry/cache",
-        home_join(".cargo/registry/cache"),
+        cargo_home_join("registry/cache"),
         "re-download on next build",
         warnings,
     ) {
@@ -1256,7 +1262,7 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     }
     if let Some(c) = scan_redownload(
         "cargo git/db",
-        home_join(".cargo/git/db"),
+        cargo_home_join("git/db"),
         "re-download on next build",
         warnings,
     ) {
@@ -3498,25 +3504,189 @@ fi
         let _ = fs::remove_dir_all(&root);
     }
 
-    /// Cargo's `bin/` directory holds user-installed binaries like
-    /// `cargo-watch` and `rustfmt`. None of the cargo entries in our
-    /// scanner list targets `~/.cargo` itself \u2014 they all target
-    /// subdirectories that do *not* contain `bin/`. This test is a
-    /// regression guard: if anyone ever adds a `~/.cargo` entry, the
-    /// assertion below makes it loud.
+    /// Exercise the actual configured Cargo targets in an isolated process so
+    /// environment changes cannot race other tests.
+    #[test]
+    fn cargo_deterministic_child() {
+        let Some(base) = std::env::var_os("CARGO_UNIT_ROOT").map(PathBuf::from) else {
+            return;
+        };
+        let mode = std::env::var("CARGO_UNIT_MODE").unwrap();
+        let home = base.join("home");
+        let fallback = home.join(".cargo");
+        let configured = base.join("configured-cargo");
+        let cargo_home = if mode == "custom" {
+            &configured
+        } else {
+            &fallback
+        };
+        let other_home = if cargo_home == &configured {
+            &fallback
+        } else {
+            &configured
+        };
+        let targets = [
+            ("cargo registry/src", "registry/src", "source"),
+            ("cargo git/checkouts", "git/checkouts", "checkout"),
+            ("cargo registry/cache", "registry/cache", "archive"),
+            ("cargo git/db", "git/db", "database"),
+        ];
+        let preserved = [
+            "bin/installed-tool",
+            "config.toml",
+            "credentials.toml",
+            "registry/index/github/index",
+            "toolchains/stable/bin/rustc",
+        ];
+        for root in [cargo_home, other_home] {
+            for (_, suffix, file) in targets {
+                let path = root.join(suffix).join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"cache").unwrap();
+            }
+            for suffix in preserved {
+                let path = root.join(suffix);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, b"keep").unwrap();
+            }
+        }
+
+        let scan_cargo = || {
+            scan_all_with_warnings(true, &mut ScopeWarnings::new(true))
+                .into_iter()
+                .filter(|cache| cache.name.starts_with("cargo "))
+                .collect::<Vec<_>>()
+        };
+        if mode == "invalid" {
+            assert!(scan_cargo().is_empty());
+            for (_, suffix, file) in targets {
+                assert!(cargo_home.join(suffix).join(file).exists());
+            }
+            return;
+        }
+
+        let mut shallow = scan_cargo();
+        assert_eq!(
+            shallow.iter().map(|cache| cache.name).collect::<Vec<_>>(),
+            targets.map(|(name, _, _)| name)
+        );
+        for (cache, (_, suffix, _)) in shallow.iter().zip(targets) {
+            assert_eq!(
+                cache.action_roots,
+                [fs::canonicalize(cargo_home.join(suffix)).unwrap()]
+            );
+            assert!(cache.needs_redownload);
+            assert!(!cache.action_roots[0].starts_with(cargo_home.join("bin")));
+        }
+        assert_eq!(cleanable_size(&shallow, false), 0);
+        assert_eq!(
+            shallow
+                .iter_mut()
+                .map(|cache| clean_one_with_process_check(
+                    cache,
+                    false,
+                    false,
+                    |_| panic!("shallow Cargo cleanup checked processes"),
+                    &mut ScopeWarnings::new(false),
+                ))
+                .sum::<u64>(),
+            0
+        );
+
+        for process_state in [Some(true), None] {
+            let mut blocked = scan_cargo();
+            assert_eq!(
+                blocked
+                    .iter_mut()
+                    .map(|cache| clean_one_with_process_check(
+                        cache,
+                        true,
+                        false,
+                        |matcher| {
+                            assert_eq!(
+                                matcher.names,
+                                [
+                                    "cargo",
+                                    "rustc",
+                                    "rustdoc",
+                                    "rust-analyzer",
+                                    "clippy-driver",
+                                    "cargo-nextest"
+                                ]
+                            );
+                            process_state
+                        },
+                        &mut ScopeWarnings::new(true),
+                    ))
+                    .sum::<u64>(),
+                0
+            );
+            for (_, suffix, file) in targets {
+                assert!(cargo_home.join(suffix).join(file).exists());
+            }
+        }
+
+        let mut deep = scan_cargo();
+        let cleaned = deep
+            .iter_mut()
+            .filter_map(|cache| {
+                (clean_one_with_process_check(
+                    cache,
+                    true,
+                    false,
+                    |_| Some(false),
+                    &mut ScopeWarnings::new(true),
+                ) > 0)
+                    .then_some(cache.name)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(cleaned, targets.map(|(name, _, _)| name));
+        for (_, suffix, file) in targets {
+            assert!(!cargo_home.join(suffix).join(file).exists());
+            assert!(other_home.join(suffix).join(file).exists());
+        }
+        for suffix in preserved {
+            assert!(cargo_home.join(suffix).exists(), "removed {suffix}");
+        }
+    }
+
     #[test]
     fn test_cargo_entries_never_target_bin_directory() {
-        // Build a list of every path-suffix our scanner could clean for cargo.
-        let cargo_suffixes = [
-            ".cargo/registry/src",
-            ".cargo/registry/cache",
-            ".cargo/git/checkouts",
-            ".cargo/git/db",
-        ];
-        for s in cargo_suffixes {
+        for mode in ["fallback", "custom", "invalid"] {
+            let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+            let base = PathBuf::from("/tmp/opencode").join(format!(
+                "oxiclean_cargo_{}_{}_{}",
+                std::process::id(),
+                id,
+                mode
+            ));
+            let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+            command
+                .args([
+                    "--exact",
+                    "dev::tests::cargo_deterministic_child",
+                    "--nocapture",
+                ])
+                .env_clear()
+                .env("HOME", base.join("home"))
+                .env("CARGO_UNIT_ROOT", &base)
+                .env("CARGO_UNIT_MODE", mode);
+            match mode {
+                "custom" => {
+                    command.env("CARGO_HOME", base.join("configured-cargo"));
+                }
+                "invalid" => {
+                    command.env("CARGO_HOME", "relative-cargo");
+                }
+                _ => {}
+            }
+            let output = command.output().unwrap();
+            let _ = fs::remove_dir_all(&base);
             assert!(
-                !s.ends_with("/bin") && !s.contains("/bin/"),
-                "cargo cleanup target {s:?} must not reach into ~/.cargo/bin"
+                output.status.success(),
+                "{mode} stdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
             );
         }
     }
