@@ -512,6 +512,10 @@ image swaps, not the package manager — while user-level cleanup still runs.
 It doesn't scan live documents or downloads; trash may contain files you put
 there. Opt-in `--projects-root` can remove the listed stale build artifacts
 inside your chosen tree; use `--dry-run` to inspect candidates first.
+Home trash uses an absolute, non-empty `$XDG_DATA_HOME`, falling back to
+`~/.local/share` when it is unset, empty, or relative; legacy `~/.Trash` is also
+cleaned.
+Unsafe or unreadable trash roots are skipped without blocking other roots.
 
 **Results vary a lot.** Whether you free 5 MB or 2 GB depends on how long since you last cleaned, your distro, and your disk. The value isn't the number — it's not having to remember ten commands for ten distros.
 
@@ -622,7 +626,8 @@ cargo fmt -- --check
 
 Unit tests live in `src/*.rs`; compiled-binary CLI regression tests live in
 `tests/*.rs`. They cover validated roots and scan-manifest binding for
-dev caches and trash, changed-entry accounting, project marker/shape and
+dev caches and trash, including XDG fallback, legacy trash, independent orphan
+entries, and unsafe symlink roots; changed-entry accounting, project marker/shape and
 eligibility checks, Codex daemon lock/retention/activity guards, and JSON stdout
 ownership including fake-Docker target pinning, remote safeguards, prune scope,
 accounting, and the `--update --json`
