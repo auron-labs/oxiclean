@@ -23,9 +23,10 @@
 //   re-download.
 
 use colored::Colorize;
-use std::ffi::OsStr;
-use std::fs::Metadata;
+use std::ffi::{OsStr, OsString};
+use std::fs::{File, Metadata, OpenOptions};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -52,6 +53,19 @@ pub struct DevCache {
     /// Present only for directly removable cache contents. Each snapshot is
     /// tied to the validated canonical root captured during scanning.
     measured: Option<Vec<utils::MeasuredContents>>,
+    /// Installer lock and scan-time state for the Codex daemon release row.
+    codex_daemon: Option<CodexDaemonState>,
+}
+
+struct CodexDaemonState {
+    lock: File,
+    lock_path: PathBuf,
+    lock_identity: (u64, u64),
+    root_identity: (u64, u64),
+    releases_identity: (u64, u64),
+    keep: Vec<OsString>,
+    candidates: Vec<(PathBuf, (u64, u64))>,
+    release_is_idle: fn(&Path) -> bool,
 }
 
 /// A dev-cache run reports the first unsafe or unresolvable scope only. More
@@ -119,6 +133,12 @@ fn codex_log_paths(codex_home: Option<PathBuf>, home: Option<&Path>) -> Option<V
 
 fn configured_codex_log_paths(home: Option<&Path>) -> Option<Vec<PathBuf>> {
     codex_log_paths(configured_path("CODEX_HOME"), home)
+}
+
+fn codex_daemon_path(codex_home: Option<PathBuf>, home: Option<&Path>) -> Option<PathBuf> {
+    codex_home
+        .or_else(|| home.map(|path| path.join(".codex")))
+        .map(|path| path.join("packages/app-server-daemon"))
 }
 
 fn stale_codex_log(name: &OsStr, metadata: &Metadata, now: SystemTime) -> bool {
@@ -559,6 +579,7 @@ fn scan_paths_with_measure(
         roots,
         action_roots,
         measured,
+        codex_daemon: None,
     })
 }
 
@@ -608,6 +629,7 @@ fn scan_nuget(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
             roots: roots.clone(),
             action_roots: transient_roots,
             measured: None,
+            codex_daemon: None,
         });
     }
     let global_size = global_roots.iter().map(|path| utils::dir_size(path)).sum();
@@ -620,6 +642,7 @@ fn scan_nuget(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
             roots,
             action_roots: global_roots,
             measured: None,
+            codex_daemon: None,
         });
     }
     caches
@@ -689,6 +712,169 @@ fn scan_codex_logs_at(
         action_roots: roots.clone(),
         roots,
         measured: Some(vec![snapshot]),
+        codex_daemon: None,
+    })
+}
+
+fn file_identity(metadata: &Metadata) -> (u64, u64) {
+    (metadata.dev(), metadata.ino())
+}
+
+fn release_pointer(releases: &Path, path: PathBuf) -> Option<OsString> {
+    if !path.is_absolute() || path.parent() != Some(releases) {
+        return None;
+    }
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    path.file_name().map(OsStr::to_os_string)
+}
+
+fn codex_daemon_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> {
+    let current = root.join("current");
+    if !std::fs::symlink_metadata(&current)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let mut keep = vec![release_pointer(
+        releases,
+        std::fs::read_link(current).ok()?,
+    )?];
+
+    let version = std::fs::read_to_string(root.join("auto-update-version")).ok()?;
+    if version.is_empty() || version.contains('\n') || version.contains('\r') {
+        return None;
+    }
+    keep.push(release_pointer(releases, releases.join(version))?);
+
+    let history = root.join("selection-history");
+    match std::fs::read_to_string(&history) {
+        Ok(contents) => {
+            for line in contents.lines() {
+                if line.is_empty() {
+                    return None;
+                }
+                keep.push(release_pointer(releases, releases.join(line))?);
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    keep.sort();
+    keep.dedup();
+    Some(keep)
+}
+
+fn is_codex_release(name: &OsStr, metadata: &Metadata, releases: &Path) -> bool {
+    metadata.is_dir()
+        && !metadata.file_type().is_symlink()
+        && !name.as_bytes().starts_with(b".")
+        && std::fs::symlink_metadata(releases.join(name).join("codex-package.json"))
+            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+}
+
+fn release_is_idle(release: &Path) -> bool {
+    utils::process_running(&utils::ProcessMatcher {
+        names: &[],
+        argv: &[],
+        under: &[release.to_path_buf()],
+    }) == Some(false)
+}
+
+fn path_entry_exists(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(error) => error.kind() != std::io::ErrorKind::NotFound,
+    }
+}
+
+fn scan_codex_daemon_at(
+    root: Option<PathBuf>,
+    home: Option<&Path>,
+    release_is_idle: fn(&Path) -> bool,
+    warnings: &mut ScopeWarnings,
+) -> Option<DevCache> {
+    let name = "codex daemon releases";
+    let root = root?;
+    let releases = root.join("releases");
+    let Some(roots) = validate_cache_roots(vec![root, releases], home) else {
+        warnings.report(name);
+        return None;
+    };
+    if roots.len() != 2 {
+        return None;
+    }
+    let root = roots[0].clone();
+    let releases = roots[1].clone();
+    if path_entry_exists(&root.join("install.lock.d")) {
+        return None;
+    }
+
+    let lock_path = root.join("install.lock");
+    let lock_metadata = std::fs::symlink_metadata(&lock_path).ok()?;
+    if !lock_metadata.is_file() || lock_metadata.file_type().is_symlink() {
+        return None;
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&lock_path)
+        .ok()?;
+    if lock.try_lock().is_err()
+        || file_identity(&lock.metadata().ok()?) != file_identity(&lock_metadata)
+    {
+        return None;
+    }
+
+    let keep = codex_daemon_keep_set(&root, &releases)?;
+    let mut candidates = Vec::new();
+    for entry in std::fs::read_dir(&releases).ok()? {
+        let entry = entry.ok()?;
+        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+        if is_codex_release(&entry.file_name(), &metadata, &releases)
+            && !keep.contains(&entry.file_name())
+            && release_is_idle(&entry.path())
+        {
+            candidates.push((entry.path(), file_identity(&metadata)));
+        }
+    }
+    if candidates.is_empty() {
+        return None;
+    }
+    let candidate_names: Vec<_> = candidates
+        .iter()
+        .filter_map(|(path, _)| path.file_name().map(OsStr::to_os_string))
+        .collect();
+    let snapshot = utils::MeasuredContents::scan_selected(&releases, |name, _| {
+        candidate_names.contains(&name.to_os_string())
+    })
+    .ok()?;
+    let size = snapshot.bytes();
+    if size == 0 {
+        return None;
+    }
+    Some(DevCache {
+        name,
+        size,
+        needs_redownload: false,
+        note: "superseded releases",
+        roots: roots.clone(),
+        action_roots: vec![releases.clone()],
+        measured: Some(vec![snapshot]),
+        codex_daemon: Some(CodexDaemonState {
+            lock,
+            lock_path,
+            lock_identity: file_identity(&lock_metadata),
+            root_identity: file_identity(&std::fs::symlink_metadata(&root).ok()?),
+            releases_identity: file_identity(&std::fs::symlink_metadata(&releases).ok()?),
+            keep,
+            candidates,
+            release_is_idle,
+        }),
     })
 }
 
@@ -735,6 +921,14 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
         configured_codex_log_paths(home.as_deref()),
         home.as_deref(),
         SystemTime::now(),
+        warnings,
+    ) {
+        out.push(c);
+    }
+    if let Some(c) = scan_codex_daemon_at(
+        codex_daemon_path(configured_path("CODEX_HOME"), home.as_deref()),
+        home.as_deref(),
+        release_is_idle,
         warnings,
     ) {
         out.push(c);
@@ -836,6 +1030,7 @@ fn scan_all_with_warnings(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
                     action_roots: roots.clone(),
                     roots,
                     measured: None,
+                    codex_daemon: None,
                 });
             }
         } else {
@@ -1021,6 +1216,55 @@ fn clean_scanned(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
         .sum()
 }
 
+fn clean_codex_daemon(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
+    let Some(state) = c.codex_daemon.take() else {
+        warnings.report(c.name);
+        return 0;
+    };
+    let Some(snapshot) = c
+        .measured
+        .take()
+        .and_then(|mut snapshots| (snapshots.len() == 1).then(|| snapshots.remove(0)))
+    else {
+        warnings.report(c.name);
+        return 0;
+    };
+    if c.roots.len() != 2 {
+        warnings.report(c.name);
+        return 0;
+    }
+    let root = &c.roots[0];
+    let releases = &c.roots[1];
+    let unchanged = c.action_roots == [releases.clone()]
+        && snapshot.root() == releases
+        && snapshot.bytes() == c.size
+        && !path_entry_exists(&root.join("install.lock.d"))
+        && std::fs::symlink_metadata(root)
+            .is_ok_and(|metadata| file_identity(&metadata) == state.root_identity)
+        && std::fs::symlink_metadata(releases)
+            .is_ok_and(|metadata| file_identity(&metadata) == state.releases_identity)
+        && std::fs::symlink_metadata(&state.lock_path)
+            .is_ok_and(|metadata| file_identity(&metadata) == state.lock_identity)
+        && state
+            .lock
+            .metadata()
+            .is_ok_and(|metadata| file_identity(&metadata) == state.lock_identity)
+        && codex_daemon_keep_set(root, releases).is_some_and(|keep| keep == state.keep)
+        && state.candidates.iter().all(|(path, identity)| {
+            std::fs::symlink_metadata(path).is_ok_and(|metadata| {
+                metadata.is_dir()
+                    && !metadata.file_type().is_symlink()
+                    && file_identity(&metadata) == *identity
+                    && is_codex_release(path.file_name().unwrap_or_default(), &metadata, releases)
+            }) && (state.release_is_idle)(path)
+        });
+    if !unchanged {
+        utils::skip("codex daemon releases changed or are in use — skipped");
+        return 0;
+    }
+    snapshot.remove()
+}
+
 fn bytes_remaining(c: &DevCache) -> u64 {
     c.action_roots
         .iter()
@@ -1138,6 +1382,7 @@ fn clean_one(c: &mut DevCache, deep: bool, dry_run: bool, warnings: &mut ScopeWa
     }
 
     match c.name {
+        "codex daemon releases" => clean_codex_daemon(c, warnings),
         "npm"
         | "yarn (classic)"
         | "yarn (berry)"
@@ -1358,9 +1603,69 @@ pub fn run(deep: bool, dry_run: bool, yes: bool) -> u64 {
 mod tests {
     use super::*;
     use std::fs;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::Mutex;
 
     static PREFLIGHT_ROOT: Mutex<Option<PathBuf>> = Mutex::new(None);
+    static NEXT_CODEX_FIXTURE: AtomicU64 = AtomicU64::new(0);
+
+    struct CodexDaemonFixture {
+        base: PathBuf,
+        home: PathBuf,
+        root: PathBuf,
+        releases: PathBuf,
+    }
+
+    fn fixture_release_is_idle(path: &Path) -> bool {
+        !path.join("busy").exists()
+    }
+
+    impl CodexDaemonFixture {
+        fn new() -> Self {
+            use std::os::unix::fs::symlink;
+
+            let id = NEXT_CODEX_FIXTURE.fetch_add(1, Ordering::Relaxed);
+            let base = PathBuf::from("/tmp/opencode").join(format!(
+                "oxiclean_codex_daemon_{}_{}",
+                std::process::id(),
+                id
+            ));
+            let home = base.join("home");
+            let root = base.join("codex/packages/app-server-daemon");
+            let releases = root.join("releases");
+            let _ = fs::remove_dir_all(&base);
+            fs::create_dir_all(&home).unwrap();
+            for release in ["r1", "r2", "r3", "r4", ".staging.x"] {
+                fs::create_dir_all(releases.join(release)).unwrap();
+                fs::write(releases.join(release).join("codex-package.json"), b"x").unwrap();
+            }
+            fs::write(root.join("install.lock"), b"").unwrap();
+            fs::write(root.join("auto-update-version"), b"r3").unwrap();
+            fs::write(root.join("selection-history"), b"r4\nr2\n").unwrap();
+            symlink(releases.join("r4"), root.join("current")).unwrap();
+            Self {
+                base,
+                home,
+                root,
+                releases,
+            }
+        }
+
+        fn scan(&self) -> Option<DevCache> {
+            scan_codex_daemon_at(
+                Some(self.root.clone()),
+                Some(&self.home),
+                fixture_release_is_idle,
+                &mut ScopeWarnings::new(false),
+            )
+        }
+    }
+
+    impl Drop for CodexDaemonFixture {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.base);
+        }
+    }
 
     fn preflight_fixture_paths() -> Option<Vec<PathBuf>> {
         PREFLIGHT_ROOT
@@ -1567,6 +1872,239 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
+    #[test]
+    fn test_codex_daemon_prunes_only_unretained_real_release() {
+        use std::os::unix::fs::symlink;
+
+        let fixture = CodexDaemonFixture::new();
+        let outside = fixture.base.join("outside-release");
+        fs::create_dir(&outside).unwrap();
+        symlink(&outside, fixture.releases.join("linked-release")).unwrap();
+        fs::create_dir(fixture.releases.join("unmarked-release")).unwrap();
+
+        let mut cache = fixture.scan().expect("r1 is eligible");
+        assert_eq!(cache.size, 1);
+        assert_eq!(
+            clean_one(&mut cache, false, false, &mut ScopeWarnings::new(false)),
+            1
+        );
+        assert!(!fixture.releases.join("r1").exists());
+        for kept in [
+            "r2",
+            "r3",
+            "r4",
+            ".staging.x",
+            "linked-release",
+            "unmarked-release",
+        ] {
+            assert!(fixture.releases.join(kept).exists(), "removed {kept}");
+        }
+        assert!(outside.exists());
+    }
+
+    #[test]
+    fn test_codex_daemon_skips_invalid_pointers_and_lock_states() {
+        use std::os::unix::fs::symlink;
+
+        for invalid_current in ["dangling", "outside"] {
+            let fixture = CodexDaemonFixture::new();
+            fs::remove_file(fixture.root.join("current")).unwrap();
+            let target = if invalid_current == "dangling" {
+                fixture.releases.join("missing")
+            } else {
+                fixture.base.join("outside")
+            };
+            if invalid_current == "outside" {
+                fs::create_dir(&target).unwrap();
+            }
+            symlink(target, fixture.root.join("current")).unwrap();
+            assert!(
+                fixture.scan().is_none(),
+                "accepted {invalid_current} current"
+            );
+        }
+
+        let fixture = CodexDaemonFixture::new();
+        fs::write(fixture.root.join("auto-update-version"), b"../outside").unwrap();
+        assert!(fixture.scan().is_none(), "accepted outside marker pointer");
+
+        let fixture = CodexDaemonFixture::new();
+        fs::write(fixture.root.join("selection-history"), b"r4\nmissing\n").unwrap();
+        assert!(
+            fixture.scan().is_none(),
+            "accepted dangling history pointer"
+        );
+
+        let fixture = CodexDaemonFixture::new();
+        fs::remove_file(fixture.root.join("install.lock")).unwrap();
+        assert!(fixture.scan().is_none());
+
+        let fixture = CodexDaemonFixture::new();
+        fs::create_dir(fixture.root.join("install.lock.d")).unwrap();
+        assert!(fixture.scan().is_none());
+
+        let fixture = CodexDaemonFixture::new();
+        let held = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fixture.root.join("install.lock"))
+            .unwrap();
+        held.try_lock().unwrap();
+        assert!(fixture.scan().is_none());
+    }
+
+    #[test]
+    fn test_codex_daemon_running_candidate_is_not_selected() {
+        let fixture = CodexDaemonFixture::new();
+        fs::write(fixture.releases.join("r1/busy"), b"").unwrap();
+        assert!(fixture.scan().is_none());
+        assert!(fixture.releases.join("r1").exists());
+    }
+
+    #[test]
+    fn test_codex_daemon_process_argv0_keeps_release() {
+        use std::os::unix::process::CommandExt;
+
+        struct ChildGuard(Option<std::process::Child>);
+        impl ChildGuard {
+            fn stop(&mut self) {
+                if let Some(mut child) = self.0.take() {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                }
+            }
+        }
+        impl Drop for ChildGuard {
+            fn drop(&mut self) {
+                self.stop();
+            }
+        }
+
+        let fixture = CodexDaemonFixture::new();
+        let argv0 = fixture.releases.join("r1/bin/codex");
+        let shell = utils::resolve_trusted("sh").expect("sh is installed");
+        let mut child = ChildGuard(Some(
+            std::process::Command::new(shell)
+                .arg0(&argv0)
+                .args(["-c", "read value"])
+                .stdin(std::process::Stdio::piped())
+                .spawn()
+                .unwrap(),
+        ));
+
+        let pid = child.0.as_ref().unwrap().id();
+        let cmdline = (0..100)
+            .find_map(|_| {
+                let cmdline = fs::read(format!("/proc/{pid}/cmdline")).ok()?;
+                if cmdline.is_empty() {
+                    std::thread::sleep(Duration::from_millis(1));
+                    None
+                } else {
+                    Some(cmdline)
+                }
+            })
+            .expect("child did not expose argv");
+        assert_eq!(
+            cmdline.split(|byte| *byte == 0).next(),
+            Some(argv0.as_os_str().as_bytes())
+        );
+        assert!(scan_codex_daemon_at(
+            Some(fixture.root.clone()),
+            Some(&fixture.home),
+            release_is_idle,
+            &mut ScopeWarnings::new(false),
+        )
+        .is_none());
+        assert!(fixture.releases.join("r1").exists());
+
+        child.stop();
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            // The deterministic seam avoids unrelated host /proc failures here.
+            if fixture.scan().is_some() {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "r1 should be eligible after exit"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    fn test_codex_daemon_rechecks_pointers_roots_and_lock() {
+        for changed in ["pointer", "release-root", "lock"] {
+            let fixture = CodexDaemonFixture::new();
+            let mut cache = fixture.scan().unwrap();
+            match changed {
+                "pointer" => fs::write(fixture.root.join("auto-update-version"), b"r2").unwrap(),
+                "release-root" => {
+                    fs::rename(&fixture.releases, fixture.root.join("old-releases")).unwrap();
+                    fs::create_dir(&fixture.releases).unwrap();
+                }
+                "lock" => {
+                    fs::remove_file(fixture.root.join("install.lock")).unwrap();
+                    fs::write(fixture.root.join("install.lock"), b"").unwrap();
+                }
+                _ => unreachable!(),
+            }
+            assert_eq!(
+                clean_one(&mut cache, false, false, &mut ScopeWarnings::new(false)),
+                0,
+                "cleaned after {changed} changed"
+            );
+            let r1 = if changed == "release-root" {
+                fixture.root.join("old-releases/r1")
+            } else {
+                fixture.releases.join("r1")
+            };
+            assert!(r1.exists());
+        }
+    }
+
+    #[test]
+    fn test_codex_daemon_rechecks_candidate_activity_before_cleanup() {
+        let fixture = CodexDaemonFixture::new();
+        let mut cache = fixture.scan().unwrap();
+        fs::write(fixture.releases.join("r1/busy"), b"").unwrap();
+        assert_eq!(
+            clean_one(&mut cache, false, false, &mut ScopeWarnings::new(false)),
+            0
+        );
+        assert!(fixture.releases.join("r1").exists());
+    }
+
+    #[test]
+    fn test_codex_daemon_dry_run_keeps_files_and_releases_lock_on_drop() {
+        let fixture = CodexDaemonFixture::new();
+        let mut cache = fixture.scan().unwrap();
+        assert_eq!(
+            clean_one(&mut cache, false, true, &mut ScopeWarnings::new(false)),
+            0
+        );
+        assert!(fixture.releases.join("r1").exists());
+
+        let contender = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(fixture.root.join("install.lock"))
+            .unwrap();
+        assert!(contender.try_lock().is_err());
+        drop(cache);
+        // A parallel test's child may briefly inherit the locked fd between fork and exec.
+        let deadline = std::time::Instant::now() + Duration::from_secs(1);
+        loop {
+            match contender.try_lock() {
+                Ok(()) => break,
+                Err(std::fs::TryLockError::WouldBlock) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("installer lock was not released: {error}"),
+            }
+        }
+    }
+
     // ── cleanable_size: --deep gating ───────────────────
 
     #[test]
@@ -1580,6 +2118,7 @@ mod tests {
                 roots: vec![],
                 action_roots: vec![],
                 measured: None,
+                codex_daemon: None,
             },
             DevCache {
                 name: "redl",
@@ -1589,6 +2128,7 @@ mod tests {
                 roots: vec![],
                 action_roots: vec![],
                 measured: None,
+                codex_daemon: None,
             },
         ];
         assert_eq!(cleanable_size(&caches, false), 100);
@@ -2162,6 +2702,7 @@ mod tests {
             roots: vec![cache.clone()],
             action_roots: vec![cache],
             measured: None,
+            codex_daemon: None,
         };
 
         assert!(!run_preflighted_commands(

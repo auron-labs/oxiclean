@@ -4,7 +4,7 @@
 
 **Fast Cross-Distribution Linux System Cleaner — Written in Rust**
 
-[![Rust](https://img.shields.io/badge/Rust-1.85%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
+[![Rust](https://img.shields.io/badge/Rust-1.89%2B-orange?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Linux](https://img.shields.io/badge/Platform-Linux-yellow?logo=linux&logoColor=white)](https://kernel.org)
 [![AUR](https://img.shields.io/aur/version/oxiclean?logo=archlinux&label=AUR&color=1793D1)](https://aur.archlinux.org/packages/oxiclean)
@@ -116,7 +116,8 @@ reflect actual recent use, so this is not a guarantee that a file is inactive.
 - C/C++: ccache, and .NET: NuGet global packages
 - Codex: direct regular files in `$CODEX_HOME/log` (or `~/.codex/log`) older
   than 30 days, while Codex is idle; SQLite diagnostics and all other Codex
-  state are preserved
+  state are preserved; superseded app-server daemon releases are pruned while
+  holding Codex's installer lock, with current, recorded, and running releases kept
 
 **Project artifacts** (opt-in with `--projects-root`, not part of `--all`):
 - Node artifacts `node_modules`, `dist`, `.next`, `.nuxt`, `.output`, `.turbo`,
@@ -205,7 +206,7 @@ sudo install -Dm755 oxiclean-x86_64-linux-gnu /usr/local/bin/oxiclean
 ```
 
 Requires: Linux. Sudo or doas is needed only for some system operations;
-project cleanup never escalates. Building from source needs Rust 1.85+.
+project cleanup never escalates. Building from source needs Rust 1.89+.
 
 ---
 
@@ -385,8 +386,10 @@ A few things it explicitly *won't* do — the ones that bite people:
   installed, its own cache command resolves and clears the active cache root
 - poetry's `virtualenvs/`, gradle's `wrapper/`, npm globals and aura's restore
   points are all preserved
-- Codex cleanup is shallow and age-gated: it never enters subdirectories or
-  touches SQLite diagnostics, sessions, authentication, or configuration
+- Codex log cleanup is shallow and age-gated: it never enters subdirectories or
+  touches SQLite diagnostics, sessions, authentication, or configuration.
+  Daemon release cleanup follows Codex's lock and retention pointers and leaves
+  staging, symlinked, malformed, or active releases alone
 
 Each of those is enforced by a test. [Full list and rationale →](DETAILS.md#what-it-spares-and-why)
 
@@ -578,13 +581,14 @@ cargo fmt -- --check
 Unit tests live in `src/*.rs`; compiled-binary CLI regression tests live in
 `tests/cli_test.rs`. They cover validated roots and scan-manifest binding for
 dev caches and trash, changed-entry accounting, project marker/shape and
-eligibility checks, and JSON stdout ownership including the `--update --json`
+eligibility checks, Codex daemon lock/retention/activity guards, and JSON stdout
+ownership including the `--update --json`
 conflict. Self-update tests cover private staging and identity-safe cleanup,
 target-parent owner/mode policy, atomic replacement, ownership, verification
 and privileged replacement without escalation. See [DETAILS.md](DETAILS.md#testing)
 for the safety seams and non-Cargo checks.
 
-The MSRV is Rust 1.85. POSIX shell tests check installer mapping/failures and
+The MSRV is Rust 1.89. POSIX shell tests check installer mapping/failures and
 release workflow contracts. Release-asset validation checks ELF machine, libc
 and version for the four GNU/musl x86_64/aarch64 names before publication. Its
 self-test needs working x86_64 GNU and musl artifacts/toolchains, `readelf`,

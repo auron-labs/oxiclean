@@ -525,7 +525,8 @@ pub fn which_trusted(cmd: &str) -> bool {
 }
 
 /// Exact process attributes that make a cache unsafe to clean. `under` roots
-/// must already have been validated by the caller.
+/// match arguments, the working directory, and the executable path, and must
+/// already have been validated by the caller.
 pub struct ProcessMatcher<'a> {
     pub names: &'a [&'a str],
     pub argv: &'a [&'a str],
@@ -617,6 +618,14 @@ fn process_running_at(matcher: &ProcessMatcher<'_>, proc_root: &Path) -> Option<
         if !matcher.under.is_empty() {
             match fs::read_link(process.join("cwd")) {
                 Ok(cwd) if matcher.under.iter().any(|root| cwd.starts_with(root)) => {
+                    return Some(true)
+                }
+                Ok(_) => {}
+                Err(error) if process_disappeared(&error) => continue,
+                Err(_) => return None,
+            }
+            match fs::read_link(process.join("exe")) {
+                Ok(exe) if matcher.under.iter().any(|root| exe.starts_with(root)) => {
                     return Some(true)
                 }
                 Ok(_) => {}
@@ -1569,6 +1578,46 @@ esac
     }
 
     #[test]
+    fn test_process_running_matches_executable_under_root_without_following_target() {
+        let (base, _, root) = cache_root_fixture();
+        let proc_root = base.join("proc");
+        let uid = effective_uid().unwrap();
+        let status = format!("Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n");
+        fs::create_dir_all(proc_root.join("self")).unwrap();
+        fs::write(proc_root.join("self/status"), &status).unwrap();
+
+        let process = proc_root.join("100");
+        fs::create_dir(&process).unwrap();
+        fs::write(process.join("status"), &status).unwrap();
+        fs::write(process.join("comm"), b"worker\n").unwrap();
+        fs::write(process.join("cmdline"), b"").unwrap();
+        std::os::unix::fs::symlink(base.join("outside"), process.join("cwd")).unwrap();
+        let executable = root.join("release/bin/daemon");
+        std::os::unix::fs::symlink(&executable, process.join("exe")).unwrap();
+
+        let matcher = |under: &[PathBuf]| {
+            process_running_at(
+                &ProcessMatcher {
+                    names: &[],
+                    argv: &[],
+                    under,
+                },
+                &proc_root,
+            )
+        };
+        assert!(
+            !executable.exists(),
+            "the executable target must stay unresolved"
+        );
+        assert_eq!(matcher(std::slice::from_ref(&root)), Some(true));
+        assert_eq!(matcher(&[base.join("other")]), Some(false));
+        fs::remove_file(process.join("exe")).unwrap();
+        assert_eq!(matcher(std::slice::from_ref(&root)), Some(false));
+
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
     fn test_process_running_returns_none_when_proc_cannot_be_listed() {
         let (base, _, _) = cache_root_fixture();
         let missing = base.join("missing");
@@ -1586,7 +1635,7 @@ esac
 
     #[test]
     fn test_process_running_fails_closed_on_persistent_process_io_errors() {
-        for broken_leaf in ["status", "comm", "cmdline", "cwd"] {
+        for broken_leaf in ["status", "comm", "cmdline", "cwd", "exe"] {
             let (base, _, _) = cache_root_fixture();
             let proc_root = base.join("proc");
             let process = proc_root.join("100");
@@ -1599,6 +1648,7 @@ esac
             fs::write(process.join("comm"), b"worker\n").unwrap();
             fs::write(process.join("cmdline"), b"").unwrap();
             std::os::unix::fs::symlink("/workspace", process.join("cwd")).unwrap();
+            std::os::unix::fs::symlink("/usr/bin/worker", process.join("exe")).unwrap();
 
             let broken = process.join(broken_leaf);
             fs::remove_file(&broken).unwrap();

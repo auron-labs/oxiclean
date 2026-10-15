@@ -296,7 +296,7 @@ tests live in `tests/cli_test.rs`. The regression guards include:
   replacement, trusted privileged replacement without escalation, version
   verification and failure paths
 
-Outside Cargo, `sh tests/ci_msrv_test.sh` checks the Rust 1.85 MSRV CI gate,
+Outside Cargo, `sh tests/ci_msrv_test.sh` checks the Rust 1.89 MSRV CI gate,
 `sh tests/install_test.sh` exercises the POSIX shell installer's asset mapping
 and failure paths, and `sh tests/release_workflow_test.sh` checks release tag,
 matrix and publication gating. `tests/release_contract_test.sh` checks ELF
