@@ -322,6 +322,13 @@ const PROTECTED_DEV_DIRS: &[&str] = &[
 /// suggesting `--dev`, which cannot clean the whole tree safely.
 const PROTECTED_STATE_DIRS: &[&str] = &["codex-runtimes"];
 
+const GUARDED_BROWSER_DIRS: &[(&str, &[&str])] = &[
+    ("google-chrome", &["chrome", "google-chrome"]),
+    ("google-chrome-beta", &["chrome"]),
+    ("chromium", &["chromium", "chromium-browse"]),
+    ("mozilla", &["firefox", "firefox-bin", "firefox-esr"]),
+];
+
 const RELOCATED_PROTECTED_ENV: &[&str] = &[
     "HF_HOME",
     "HF_HUB_CACHE",
@@ -427,7 +434,14 @@ fn protected_cache_names(
 /// Split the top-level entries of `cache_dir` into `(to_clean, protected)`,
 /// where `protected` holds the names we spared. Read-only — no deletion — so
 /// the unit tests can prove a protected cache is never selected for removal.
-fn partition_cache_entries(cache_dir: &Path, protected: &[String]) -> (Vec<PathBuf>, Vec<String>) {
+fn partition_cache_entries<F>(
+    cache_dir: &Path,
+    protected: &[String],
+    browser_running: &mut F,
+) -> (Vec<PathBuf>, Vec<String>)
+where
+    F: FnMut(&[&str]) -> Option<bool>,
+{
     let mut to_clean = Vec::new();
     let mut skipped = Vec::new();
     if let Ok(entries) = std::fs::read_dir(cache_dir) {
@@ -435,12 +449,31 @@ fn partition_cache_entries(cache_dir: &Path, protected: &[String]) -> (Vec<PathB
             let name = entry.file_name().to_string_lossy().into_owned();
             if protected.contains(&name) {
                 skipped.push(name);
+            } else if !browser_cache_is_idle(&name, browser_running) {
+                continue;
             } else {
                 to_clean.push(entry.path());
             }
         }
     }
     (to_clean, skipped)
+}
+
+fn browser_cache_is_idle<F>(name: &str, browser_running: &mut F) -> bool
+where
+    F: FnMut(&[&str]) -> Option<bool>,
+{
+    let Some((_, process_names)) = GUARDED_BROWSER_DIRS
+        .iter()
+        .find(|(directory, _)| *directory == name)
+    else {
+        return true;
+    };
+    if browser_running(process_names) == Some(false) {
+        return true;
+    }
+    utils::skip(&format!("{name}: browser running — skipped"));
+    false
 }
 
 /// Size of a cache entry: follows the same symlink/dir/file rules as
@@ -480,45 +513,10 @@ fn skipped_has_hand_pruned_helper(skipped: &[String], helpers: &[AurHelper]) -> 
     })
 }
 
-pub fn user_cache(dry_run: bool, helpers: &[AurHelper], aur_running: bool) -> u64 {
-    utils::section("User Cache");
-
-    let cache = match user_cache_base_from_environment() {
-        utils::UserCacheRoot::Safe(cache) => cache,
-        utils::UserCacheRoot::Missing => {
-            utils::info("No cache directory found");
-            return 0;
-        }
-        utils::UserCacheRoot::Unsafe(_) => {
-            utils::error("Cannot determine cache directory");
-            return 0;
-        }
-    };
-
-    // Instead of wiping ~/.cache wholesale, spare the expensive/irreplaceable
-    // caches: model weights that cost gigabytes to re-download (HuggingFace,
-    // torch) and dev-tool caches that `--dev` manages deliberately with the
-    // right per-tool commands. A blanket wipe here would silently destroy a
-    // 40 GB model download — those belong to `--dev`, not `--cache`.
-    let protected = protected_cache_names(&cache, helpers, aur_running);
-    let (to_clean, skipped) = partition_cache_entries(&cache, &protected);
-
-    // Only announce the skip when a dev-tool cache was actually spared, and
-    // point the user at the flag that *can* clean it. Model caches (HuggingFace,
-    // torch) are kept silently: neither `--cache` nor `--dev` removes them, so
-    // naming them here would just be noise (and "clean with --dev" a false lead).
-    if skipped_has_dev_cache(&skipped) {
-        utils::skip("Some dev-tool caches skipped — remove them with --dev");
-    }
-
-    // A hand-pruned helper's cache dir is held back even when the AUR section
-    // is not running, because it stores state (aura's snapshots) that only that
-    // section knows how to step around. Say so, or `--cache` looks like it
-    // silently ignored a directory.
-    if !aur_running && skipped_has_hand_pruned_helper(&skipped, helpers) {
-        utils::skip("AUR helper cache skipped — clean it with --aur");
-    }
-
+fn clean_cache_entries<F>(to_clean: Vec<PathBuf>, dry_run: bool, browser_running: &mut F) -> u64
+where
+    F: FnMut(&[&str]) -> Option<bool>,
+{
     // Size every entry ONCE and carry the number forward, along with whether it
     // is a directory — the delete below needs that, and asking again would be
     // two more syscalls per entry. `entry_size` walks the tree, and `~/.cache`
@@ -556,6 +554,13 @@ pub fn user_cache(dry_run: bool, helpers: &[AurHelper], aur_running: bool) -> u6
 
     let mut freed = 0u64;
     for (path, size, is_dir) in &sized {
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy())
+            .unwrap_or_default();
+        if !browser_cache_is_idle(&name, browser_running) {
+            continue;
+        }
         let ok = if *is_dir {
             std::fs::remove_dir_all(path).is_ok()
         } else {
@@ -567,6 +572,55 @@ pub fn user_cache(dry_run: bool, helpers: &[AurHelper], aur_running: bool) -> u6
     }
     utils::success(&format!("Freed {}", utils::format_size(freed).green()));
     freed
+}
+
+pub fn user_cache(dry_run: bool, helpers: &[AurHelper], aur_running: bool) -> u64 {
+    utils::section("User Cache");
+
+    let cache = match user_cache_base_from_environment() {
+        utils::UserCacheRoot::Safe(cache) => cache,
+        utils::UserCacheRoot::Missing => {
+            utils::info("No cache directory found");
+            return 0;
+        }
+        utils::UserCacheRoot::Unsafe(_) => {
+            utils::error("Cannot determine cache directory");
+            return 0;
+        }
+    };
+
+    // Instead of wiping ~/.cache wholesale, spare the expensive/irreplaceable
+    // caches: model weights that cost gigabytes to re-download (HuggingFace,
+    // torch) and dev-tool caches that `--dev` manages deliberately with the
+    // right per-tool commands. A blanket wipe here would silently destroy a
+    // 40 GB model download — those belong to `--dev`, not `--cache`.
+    let protected = protected_cache_names(&cache, helpers, aur_running);
+    let mut browser_running = |names: &[&str]| {
+        utils::process_running(&utils::ProcessMatcher {
+            names,
+            argv: &[],
+            under: &[],
+        })
+    };
+    let (to_clean, skipped) = partition_cache_entries(&cache, &protected, &mut browser_running);
+
+    // Only announce the skip when a dev-tool cache was actually spared, and
+    // point the user at the flag that *can* clean it. Model caches (HuggingFace,
+    // torch) are kept silently: neither `--cache` nor `--dev` removes them, so
+    // naming them here would just be noise (and "clean with --dev" a false lead).
+    if skipped_has_dev_cache(&skipped) {
+        utils::skip("Some dev-tool caches skipped — remove them with --dev");
+    }
+
+    // A hand-pruned helper's cache dir is held back even when the AUR section
+    // is not running, because it stores state (aura's snapshots) that only that
+    // section knows how to step around. Say so, or `--cache` looks like it
+    // silently ignored a directory.
+    if !aur_running && skipped_has_hand_pruned_helper(&skipped, helpers) {
+        utils::skip("AUR helper cache skipped — clean it with --aur");
+    }
+
+    clean_cache_entries(to_clean, dry_run, &mut browser_running)
 }
 
 pub fn pkg_cache(distro: &Distro, deep: bool, dry_run: bool, yes: bool) -> u64 {
@@ -2275,7 +2329,7 @@ mod tests {
 
         // AUR section running → paru's dir is deferred to it, not deleted here.
         let names = protected_cache_names(&base, &helpers, true);
-        let (to_clean, skipped) = partition_cache_entries(&base, &names);
+        let (to_clean, skipped) = partition_cache_entries(&base, &names, &mut |_| Some(false));
         assert!(skipped.iter().any(|n| n == "paru"));
         assert!(!to_clean.iter().any(|p| p.ends_with("paru")));
 
@@ -2283,7 +2337,7 @@ mod tests {
         // else would ever clean paru's dir, so user_cache must still take it.
         // This is the half that makes deferral safe rather than a silent leak.
         let names = protected_cache_names(&base, &helpers, false);
-        let (to_clean, skipped) = partition_cache_entries(&base, &names);
+        let (to_clean, skipped) = partition_cache_entries(&base, &names, &mut |_| Some(false));
         assert!(!skipped.iter().any(|n| n == "paru"));
         assert!(to_clean.iter().any(|p| p.ends_with("paru")));
 
@@ -2294,7 +2348,7 @@ mod tests {
         // Cleaning less is the right trade against deleting restore points.
         for aur_running in [true, false] {
             let names = protected_cache_names(&base, &helpers, aur_running);
-            let (to_clean, skipped) = partition_cache_entries(&base, &names);
+            let (to_clean, skipped) = partition_cache_entries(&base, &names, &mut |_| Some(false));
             assert!(
                 skipped.iter().any(|n| n == "aura"),
                 "aura cache dir must never be wiped wholesale (aur_running={})",
@@ -2535,7 +2589,7 @@ mod tests {
         fs::write(base.join("mozilla/thumb.png"), b"junk").unwrap();
 
         let protected = protected_cache_names(&base, &[], false);
-        let (to_clean, skipped) = partition_cache_entries(&base, &protected);
+        let (to_clean, skipped) = partition_cache_entries(&base, &protected, &mut |_| Some(false));
 
         let clean_names: Vec<String> = to_clean
             .iter()
@@ -2573,7 +2627,8 @@ mod tests {
                 Some(value) => std::env::set_var(var, value),
                 None => std::env::remove_var(var),
             }
-            let (to_clean, skipped) = partition_cache_entries(&base, &protected);
+            let (to_clean, skipped) =
+                partition_cache_entries(&base, &protected, &mut |_| Some(false));
 
             assert!(skipped.contains(&"relocated".to_string()), "{var}");
             assert!(
@@ -2589,9 +2644,92 @@ mod tests {
     #[test]
     fn test_partition_missing_dir_is_empty() {
         let (to_clean, skipped) =
-            partition_cache_entries(Path::new("/nonexistent/oxiclean/xyz"), &[]);
+            partition_cache_entries(Path::new("/nonexistent/oxiclean/xyz"), &[], &mut |_| {
+                Some(false)
+            });
         assert!(to_clean.is_empty());
         assert!(skipped.is_empty());
+    }
+
+    fn browser_cache_fixture() -> (PathBuf, PathBuf) {
+        let (base, _) = user_cache_base_fixture();
+        let cache = base.join("cache");
+        fs::create_dir_all(cache.join("google-chrome/Default/Cache")).unwrap();
+        fs::write(
+            cache.join("google-chrome/Default/Cache/chrome.data"),
+            vec![0; 11],
+        )
+        .unwrap();
+        fs::create_dir_all(cache.join("mozilla/firefox/x.default/cache2")).unwrap();
+        fs::write(
+            cache.join("mozilla/firefox/x.default/cache2/firefox.data"),
+            vec![0; 13],
+        )
+        .unwrap();
+        fs::create_dir_all(cache.join("unrelated")).unwrap();
+        fs::write(cache.join("unrelated/cache.data"), vec![0; 17]).unwrap();
+        (base, cache)
+    }
+
+    #[test]
+    fn test_idle_browser_caches_and_unrelated_entries_are_removed() {
+        let (base, cache) = browser_cache_fixture();
+        let mut idle = |_: &[&str]| Some(false);
+        let (to_clean, _) = partition_cache_entries(&cache, &[], &mut idle);
+
+        assert_eq!(clean_cache_entries(to_clean, false, &mut idle), 41);
+        assert!(!cache.join("google-chrome").exists());
+        assert!(!cache.join("mozilla").exists());
+        assert!(!cache.join("unrelated").exists());
+
+        fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn test_busy_or_unknown_browser_state_preserves_browsers_only() {
+        for status in [Some(true), None] {
+            let (base, cache) = browser_cache_fixture();
+            let mut browser_running = |_: &[&str]| status;
+            let (to_clean, _) = partition_cache_entries(&cache, &[], &mut browser_running);
+
+            assert_eq!(
+                clean_cache_entries(to_clean, false, &mut browser_running),
+                17
+            );
+            assert!(cache
+                .join("google-chrome/Default/Cache/chrome.data")
+                .is_file());
+            assert!(cache
+                .join("mozilla/firefox/x.default/cache2/firefox.data")
+                .is_file());
+            assert!(!cache.join("unrelated").exists());
+
+            fs::remove_dir_all(base).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_browser_starting_between_scan_and_removal_preserves_cache() {
+        let (base, _) = user_cache_base_fixture();
+        let cache = base.join("cache");
+        let browser_file = cache.join("chromium/Default/Cache/data");
+        fs::create_dir_all(browser_file.parent().unwrap()).unwrap();
+        fs::write(&browser_file, vec![0; 19]).unwrap();
+        let mut probes = 0;
+        let mut starts_after_scan = |_: &[&str]| {
+            probes += 1;
+            Some(probes > 1)
+        };
+        let (to_clean, _) = partition_cache_entries(&cache, &[], &mut starts_after_scan);
+
+        assert_eq!(
+            clean_cache_entries(to_clean, false, &mut starts_after_scan),
+            0
+        );
+        assert_eq!(probes, 2);
+        assert!(browser_file.is_file());
+
+        fs::remove_dir_all(base).unwrap();
     }
 
     // ── Gentoo build-tmp: parse PORTAGE_TMPDIR + validate before deleting ──

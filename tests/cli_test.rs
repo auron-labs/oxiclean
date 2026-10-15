@@ -1,7 +1,8 @@
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -416,6 +417,61 @@ fn test_json_output_has_no_banner_or_color() {
         1,
         "JSON mode must print exactly one line. stdout was:\n{stdout}"
     );
+}
+
+#[test]
+fn test_busy_browser_cache_reports_human_skip_without_json_chatter() {
+    let root = temp_root("busy_browser_cache");
+    let home = root.join("home");
+    let cache = home.join(".cache");
+    let browser_entry = cache.join("mozilla/firefox/test.default/cache2/entry");
+    fs::create_dir_all(browser_entry.parent().unwrap()).unwrap();
+    fs::write(&browser_entry, b"browser cache").unwrap();
+
+    let mut browser_command = Command::new("/bin/sh");
+    browser_command
+        .arg0("firefox")
+        .args(["-c", "read _"])
+        .stdin(Stdio::piped());
+    let mut browser = browser_command.spawn().unwrap();
+
+    let human = oxiclean()
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
+        .args(["--cache", "--dry-run"])
+        .output()
+        .unwrap();
+    let json = oxiclean()
+        .env("HOME", &home)
+        .env("XDG_CACHE_HOME", &cache)
+        .args(["--cache", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+
+    let _ = browser.kill();
+    let _ = browser.wait();
+
+    assert!(human.status.success(), "{human:?}");
+    let human_stdout = String::from_utf8_lossy(&human.stdout);
+    assert!(
+        human_stdout.contains("mozilla: browser running — skipped"),
+        "{human_stdout}"
+    );
+    assert!(json.status.success(), "{json:?}");
+    assert!(
+        json.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let json_stdout = String::from_utf8_lossy(&json.stdout);
+    assert_eq!(json_stdout.trim().lines().count(), 1, "{json_stdout}");
+    let report: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_json_report_shape(&report);
+    assert_eq!(report["operations"], serde_json::json!({"cache": 0}));
+    assert!(!json_stdout.contains("browser running"), "{json_stdout}");
+    assert!(browser_entry.is_file());
+
+    fs::remove_dir_all(root).unwrap();
 }
 
 #[test]

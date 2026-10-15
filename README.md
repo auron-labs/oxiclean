@@ -73,7 +73,11 @@ $ oxiclean -A -y
 - `~/.cache` — the obvious stuff, but it **spares expensive caches**: HuggingFace/torch
   model weights (multi-GB, and nobody clears a 40 GB model as routine cleanup) are kept
   silently, and dev-tool caches that `--dev` owns are left for `--dev` to handle (with a
-  one-line hint in human output; quiet and JSON modes suppress it).
+  one-line hint in human output; quiet and JSON modes suppress it). The default
+  Chrome/Chromium (`~/.cache/google-chrome`, `google-chrome-beta`, `chromium`) and
+  Firefox (`~/.cache/mozilla`) caches are cleaned only when their browser is confirmed
+  not running; a running browser or unknown process status leaves that cache intact
+  and reports the skip in human output.
 - Package manager cache (pacman, apt, dnf, zypper, xbps, apk, portage...)
 - Orphaned packages — things nothing depends on anymore
 - AUR helper cache (paru, yay, trizen, etc.) — *every* helper you have installed,
@@ -605,7 +609,10 @@ These guarded container cases do not cover immutable/atomic-system VM paths.
 The interesting tests aren't the trivial "does this format correctly" checks —
 they're the regression guards: user-installed owner commands retaining their
 path, timing out without pipe deadlocks or zombies, and guarded caches staying
-intact while matching processes run; Bun cache cleanup requiring `--deep`, using
+intact while matching processes run; default Chrome/Chromium/Firefox caches
+being cleaned only when idle, surviving busy or unknown status and browser
+startup between scanning and removal, with skip chatter excluded from JSON;
+Bun cache cleanup requiring `--deep`, using
 its authoritative custom root and owner command without falling back after a
 failure, and preserving its installed binaries and orphaned default cache; the
 dev cleaner never targeting `~/.cargo/bin`,
