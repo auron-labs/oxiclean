@@ -29,8 +29,8 @@ use serde::Deserialize;
 
 use crate::utils;
 
-const REPO: &str = "croaky-fx/oxiclean";
-const API_LATEST: &str = "https://api.github.com/repos/croaky-fx/oxiclean/releases/latest";
+const REPO: &str = "auron-labs/oxiclean";
+const API_LATEST: &str = "https://api.github.com/repos/auron-labs/oxiclean/releases/latest";
 
 #[derive(Clone, Deserialize)]
 struct Release {

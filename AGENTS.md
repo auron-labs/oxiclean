@@ -62,7 +62,7 @@ OxiClean is a single-binary Rust 2021 Linux CLI for cleaning distro/package-mana
 ## Agent Workspace Notes
 
 - `.opencode/skills/` and `.codex/skills/` are repository-local agent skill assets, not part of the `oxiclean` binary.
-- No root `mise.toml` exists currently; `mise exec -- cargo ...` works via the available Rust toolchain and matches the global agent workflow.
+- Root `mise.toml` pins development tools; `mise exec -- cargo ...` uses its Rust toolchain.
 
 ## Agent skills
 

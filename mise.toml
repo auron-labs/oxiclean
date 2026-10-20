@@ -1,5 +1,6 @@
 [tools]
 betterleaks = "1.8.1"
+hk = "2.0.1"
 "cargo:cargo-deny" = "0.20.2"
 "npm:ls-lint" = "0.1.2"
 pkl = "0.32.1"

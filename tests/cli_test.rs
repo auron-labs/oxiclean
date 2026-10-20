@@ -425,6 +425,8 @@ fn test_json_output_has_no_banner_or_color() {
 #[test]
 fn test_busy_browser_cache_reports_human_skip_without_json_chatter() {
     let root = temp_root("busy_browser_cache");
+    let bin = root.join("bin");
+    fs::create_dir_all(&bin).unwrap();
     let home = root.join("home");
     let cache = home.join(".cache");
     let browser_entry = cache.join("mozilla/firefox/test.default/cache2/entry");
@@ -441,12 +443,14 @@ fn test_busy_browser_cache_reports_human_skip_without_json_chatter() {
     let human = oxiclean()
         .env("HOME", &home)
         .env("XDG_CACHE_HOME", &cache)
+        .env("PATH", &bin)
         .args(["--cache", "--dry-run"])
         .output()
         .unwrap();
     let json = oxiclean()
         .env("HOME", &home)
         .env("XDG_CACHE_HOME", &cache)
+        .env("PATH", &bin)
         .args(["--cache", "--dry-run", "--json"])
         .output()
         .unwrap();
@@ -3619,7 +3623,6 @@ fn test_projects_mixed_monorepo_ownership_order_and_aggregate_contract() {
 
     let after = marker_project(&root, "h-after", "Cargo.toml");
     record(old_target(&after));
-    drop(record);
 
     let expected_paths = vec![
         "a-cargo/node/dist",

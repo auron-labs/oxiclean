@@ -6,15 +6,15 @@ root=$(CDPATH='' cd "$(dirname "$0")/.." && pwd)
 installer="$root/install.sh"
 
 fail() {
-    printf 'FAIL: %s\n' "$1" >&2
-    exit 1
+	printf 'FAIL: %s\n' "$1" >&2
+	exit 1
 }
 
 assert_trusted_path() {
-    case "$1" in
-    /usr/local/sbin/* | /usr/local/bin/* | /usr/sbin/* | /usr/bin/* | /sbin/* | /bin/* | /nix/var/nix/profiles/default/bin/*) ;;
-    *) fail "expected trusted path, got $1" ;;
-    esac
+	case "$1" in
+	/usr/local/sbin/* | /usr/local/bin/* | /usr/sbin/* | /usr/bin/* | /sbin/* | /bin/* | /nix/var/nix/profiles/default/bin/*) ;;
+	*) fail "expected trusted path, got $1" ;;
+	esac
 }
 
 source_output=$(OXICLEAN_INSTALLER_TEST=1 sh -c '. "$1"' sh "$installer")
@@ -32,10 +32,10 @@ env_path=$(resolve_trusted_command env) || fail "could not resolve env"
 assert_trusted_path "$install_path"
 
 if resolve_trusted_command /usr/bin/install >/dev/null 2>&1; then
-    fail "resolver accepted an absolute command name"
+	fail "resolver accepted an absolute command name"
 fi
 if resolve_trusted_command bin/install >/dev/null 2>&1; then
-    fail "resolver accepted a command name containing a slash"
+	fail "resolver accepted a command name containing a slash"
 fi
 
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/oxiclean-install-test.XXXXXX")
@@ -49,12 +49,12 @@ resolved=$(PATH="$tmp" resolve_trusted_command install) || fail "resolver used P
 assert_trusted_path "$resolved"
 
 for helper in sudo doas; do
-    shadow="$tmp/$helper"
-    printf '#!/bin/sh\nexit 1\n' >"$shadow"
-    chmod +x "$shadow"
-    resolved=$(PATH="$tmp" resolve_trusted_command "$helper" || true)
-    [ "$resolved" != "$shadow" ] || fail "resolver selected $helper PATH shadow"
-    [ -z "$resolved" ] || assert_trusted_path "$resolved"
+	shadow="$tmp/$helper"
+	printf '#!/bin/sh\nexit 1\n' >"$shadow"
+	chmod +x "$shadow"
+	resolved=$(PATH="$tmp" resolve_trusted_command "$helper" || true)
+	[ "$resolved" != "$shadow" ] || fail "resolver selected $helper PATH shadow"
+	[ -z "$resolved" ] || assert_trusted_path "$resolved"
 done
 
 user_nix="$tmp/.nix-profile/bin"
@@ -63,7 +63,7 @@ user_only="oxiclean-user-nix-shadow-$$"
 printf '#!/bin/sh\nexit 1\n' >"$user_nix/$user_only"
 chmod +x "$user_nix/$user_only"
 if HOME="$tmp" PATH="$user_nix" resolve_trusted_command "$user_only" >/dev/null 2>&1; then
-    fail "resolver trusted a user Nix profile"
+	fail "resolver trusted a user Nix profile"
 fi
 
 fake_install="$tmp/fake-install"
@@ -113,15 +113,15 @@ printf 'install.sh resolver tests passed\n'
 # The installer is sourced only in test mode. All destinations are temporary;
 # the fake downloaders are the only curl/wget commands reachable by these runs.
 for pair in 'x86_64 x86_64' 'amd64 x86_64' 'aarch64 aarch64' 'arm64 aarch64'; do
-    # shellcheck disable=SC2086 # Split the table row into architecture and expected asset architecture.
-    set -- $pair
-    [ "$(normalize_arch "$1")" = "$2" ] || fail "architecture mapping for $1"
+	# shellcheck disable=SC2086 # Split the table row into architecture and expected asset architecture.
+	set -- $pair
+	[ "$(normalize_arch "$1")" = "$2" ] || fail "architecture mapping for $1"
 done
 if (normalize_arch unsupported) >"$tmp/output" 2>&1; then
-    fail 'unsupported architecture accepted'
+	fail 'unsupported architecture accepted'
 fi
 for libc in gnu musl; do
-    [ "$(OXICLEAN_LIBC="$libc" detect_libc)" = "$libc" ] || fail "libc override $libc"
+	[ "$(OXICLEAN_LIBC="$libc" detect_libc)" = "$libc" ] || fail "libc override $libc"
 done
 
 stub_dir="$tmp/stubs"
@@ -161,51 +161,51 @@ export TEST_URL_LOG TEST_PAYLOAD TEST_DOWNLOAD TEST_ARCH OXICLEAN_LIBC
 # Main still resolves the real system install command, but only writes into DEST.
 # Neither the fake fetch nor destination is an environment hook in install.sh.
 run_installer() (
-    need() {
-        case "$1" in
-        curl) [ "${TEST_CURL:-yes}" = yes ] ;;
-        wget) [ "${TEST_WGET:-yes}" = yes ] ;;
-        *) command -v "$1" >/dev/null 2>&1 ;;
-        esac
-    }
-    resolve_trusted_command() {
-        case "$1" in
-        install) printf '%s\n' "$install_path" ;;
-        env) printf '%s\n' "$env_path" ;;
-        sudo | doas) return 1 ;;
-        *) return 1 ;;
-        esac
-    }
-    main
+	need() {
+		case "$1" in
+		curl) [ "${TEST_CURL:-yes}" = yes ] ;;
+		wget) [ "${TEST_WGET:-yes}" = yes ] ;;
+		*) command -v "$1" >/dev/null 2>&1 ;;
+		esac
+	}
+	resolve_trusted_command() {
+		case "$1" in
+		install) printf '%s\n' "$install_path" ;;
+		env) printf '%s\n' "$env_path" ;;
+		sudo | doas) return 1 ;;
+		*) return 1 ;;
+		esac
+	}
+	main
 )
 
 expect_failure() {
-    rm -f "$TEST_URL_LOG" "$DEST/oxiclean"
-    if run_installer >"$tmp/output" 2>&1; then
-        fail "expected failure: $1"
-    fi
-    grep -F "$1" "$tmp/output" >/dev/null || fail "missing failure message: $1"
-    [ ! -e "$DEST/oxiclean" ] || fail "installed after failure: $1"
+	rm -f "$TEST_URL_LOG" "$DEST/oxiclean"
+	if run_installer >"$tmp/output" 2>&1; then
+		fail "expected failure: $1"
+	fi
+	grep -F "$1" "$tmp/output" >/dev/null || fail "missing failure message: $1"
+	[ ! -e "$DEST/oxiclean" ] || fail "installed after failure: $1"
 }
 
 for arch_pair in 'x86_64 x86_64' 'amd64 x86_64' 'aarch64 aarch64' 'arm64 aarch64'; do
-    # shellcheck disable=SC2086 # Split the table row into architecture and expected asset architecture.
-    set -- $arch_pair
-    TEST_ARCH="$1"
-    for libc in gnu musl; do
-        OXICLEAN_LIBC="$libc"
-        rm -f "$TEST_URL_LOG" "$DEST/oxiclean"
-        run_installer >"$tmp/output" 2>&1 || fail "install failed for $1/$libc"
-        [ "$(cat "$TEST_URL_LOG")" = "curl https://github.com/croaky-fx/oxiclean/releases/latest/download/oxiclean-$2-linux-$libc" ] || fail "wrong URL for $1/$libc"
-        [ -x "$DEST/oxiclean" ] || fail "missing installed executable for $1/$libc"
-    done
+	# shellcheck disable=SC2086 # Split the table row into architecture and expected asset architecture.
+	set -- $arch_pair
+	TEST_ARCH="$1"
+	for libc in gnu musl; do
+		OXICLEAN_LIBC="$libc"
+		rm -f "$TEST_URL_LOG" "$DEST/oxiclean"
+		run_installer >"$tmp/output" 2>&1 || fail "install failed for $1/$libc"
+		[ "$(cat "$TEST_URL_LOG")" = "curl https://github.com/auron-labs/oxiclean/releases/latest/download/oxiclean-$2-linux-$libc" ] || fail "wrong URL for $1/$libc"
+		[ -x "$DEST/oxiclean" ] || fail "missing installed executable for $1/$libc"
+	done
 done
 
 TEST_CURL=no
 export TEST_CURL
 rm -f "$TEST_URL_LOG" "$DEST/oxiclean"
 run_installer >"$tmp/output" 2>&1 || fail 'wget fallback failed'
-[ "$(cat "$TEST_URL_LOG")" = 'wget https://github.com/croaky-fx/oxiclean/releases/latest/download/oxiclean-aarch64-linux-musl' ] || fail 'wget URL mismatch'
+[ "$(cat "$TEST_URL_LOG")" = 'wget https://github.com/auron-labs/oxiclean/releases/latest/download/oxiclean-aarch64-linux-musl' ] || fail 'wget URL mismatch'
 TEST_WGET=no
 export TEST_WGET
 expect_failure 'need curl or wget'

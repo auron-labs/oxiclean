@@ -2583,7 +2583,7 @@ fi
             .iter_mut()
             .find(|entry| entry.name == "opencode")
             .expect("OpenCode cache row");
-        assert_eq!(cache_entry.roots, [cache.clone()]);
+        assert_eq!(cache_entry.roots.as_slice(), std::slice::from_ref(cache));
         assert!(cache_entry.needs_redownload);
 
         assert_eq!(
@@ -2968,7 +2968,7 @@ fi
                 now,
                 |matcher| {
                     assert_eq!(matcher.names, ["codex"]);
-                    assert_eq!(matcher.under, [staging.clone()]);
+                    assert_eq!(matcher.under, std::slice::from_ref(&staging));
                     Some(false)
                 },
                 &mut ScopeWarnings::new(false),

@@ -5,17 +5,20 @@ on:
     branches: [main]
   pull_request:
     branches: [main]
-
-env:
-  CARGO_TERM_COLOR: always
+  workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
 
+env:
+  CARGO_TERM_COLOR: always
+
 jobs:
   msrv:
-    name: Minimum supported Rust
-    runs-on: ubuntu-latest
+    name: Rust 1.89 compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -26,8 +29,9 @@ jobs:
       - run: cargo check --locked
 
   test:
-    name: Test
-    runs-on: ubuntu-latest
+    name: Build, regressions, and lint
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -39,18 +43,18 @@ jobs:
       - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-      - run: sh tests/ci_msrv_test.sh
-      - run: |
-          for script in install.sh tests/*_test.sh; do sh -n "$script"; done
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-stable-${{ hashFiles('Cargo.lock', '.github/workflows/ci.yml') }}
+      - name: Check shell syntax and repository contracts
+        run: |
+          for script in install.sh tests/*_test.sh tests/distro-smoke/*.sh; do sh -n "$script"; done
+          sh tests/ci_msrv_test.sh
           sh tests/install_test.sh
           sh tests/release_workflow_test.sh
-      - run: cargo build --locked --verbose
-      - run: cargo test --locked --verbose
-      - run: cargo clippy --locked -- -D warnings
+          sh tests/distro-smoke/static_check.sh
+      - run: cargo build --locked
+      - run: cargo test --locked
+      - run: cargo clippy --locked --all-targets --all-features -- -D warnings
       - run: cargo fmt -- --check

@@ -1,4 +1,5 @@
-# Maintainer: croaky-fx <217624563+croaky-fx@users.noreply.github.com>
+# Packaging: auron-labs/oxiclean
+# Original maintainer: croaky-fx <217624563+croaky-fx@users.noreply.github.com>
 # Contributor: Luis Martinez <luis dot martinez at disroot dot org>
 
 pkgname=oxiclean
@@ -6,7 +7,7 @@ pkgver=1.8.0
 pkgrel=1
 pkgdesc="Fast Cross-Distribution Linux System Cleaner written in Rust"
 arch=('x86_64')
-url="https://github.com/croaky-fx/oxiclean"
+url="https://github.com/auron-labs/oxiclean"
 license=('MIT')
 depends=('gcc-libs')
 makedepends=('cargo' 'git')

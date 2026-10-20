@@ -2,19 +2,29 @@ name: Release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
 
 permissions:
   contents: read
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
+  checks:
+    uses: ./.github/workflows/ci.yml # zizmor: ignore[self-repository] -- Supported by actionlint 1.7.12.
+
   validate:
-    runs-on: ubuntu-latest
+    needs: checks
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
       - id: version
         run: |
           VERSION=${GITHUB_REF_NAME#v}
@@ -23,59 +33,70 @@ jobs:
             exit 1
           fi
           PACKAGE_VERSION=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "oxiclean") | .version')
-          if [ "$VERSION" != "$PACKAGE_VERSION" ]; then
-            echo "Tag version $VERSION does not match Cargo package version $PACKAGE_VERSION" >&2
+          PKG_VERSION=$(sed -n 's/^pkgver=//p' PKGBUILD)
+          if [ "$VERSION" != "$PACKAGE_VERSION" ] || [ "$VERSION" != "$PKG_VERSION" ]; then
+            echo "Tag $VERSION must match Cargo $PACKAGE_VERSION and PKGBUILD $PKG_VERSION" >&2
             exit 1
           fi
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
 
   build:
     needs: validate
-    name: Build ${{ matrix.name }}
-    runs-on: ubuntu-latest
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
     env:
       VERSION: ${{ needs.validate.outputs.version }}
     strategy:
+      fail-fast: false
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
             name: oxiclean-x86_64-linux-gnu
           - target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
             name: oxiclean-x86_64-linux-musl
           - target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
             name: oxiclean-aarch64-linux-gnu
           - target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
             name: oxiclean-aarch64-linux-musl
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
+        with:
+          toolchain: stable
           targets: ${{ matrix.target }}
-      - name: Install musl tools (x86)
-        if: matrix.target == 'x86_64-unknown-linux-musl'
-        run: sudo apt-get install -y musl-tools
-      - name: Set up cross toolchain (arm64)
-        if: contains(matrix.target, 'aarch64')
-        uses: taiki-e/setup-cross-toolchain-action@v1
-        with:
-          target: ${{ matrix.target }}
-      - run: cargo build --release --target ${{ matrix.target }}
+      - name: Install native musl toolchain
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - run: cargo build --locked --release --target ${{ matrix.target }}
       - run: cp target/${{ matrix.target }}/release/oxiclean ${{ matrix.name }}
       - run: sh tests/release_contract_test.sh "$VERSION" "${{ matrix.name }}=${{ matrix.name }}"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: ${{ matrix.name }}
           path: ${{ matrix.name }}
+          if-no-files-found: error
 
   contract:
     needs: [validate, build]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     env:
       VERSION: ${{ needs.validate.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/download-artifact@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          pattern: oxiclean-*
           path: artifacts
       - name: Validate complete artifact set
         run: |
@@ -88,17 +109,24 @@ jobs:
 
   release:
     needs: contract
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
+          pattern: oxiclean-*
           path: artifacts
-      - uses: softprops/action-gh-release@v2
-        with:
-          files: |
-            artifacts/oxiclean-x86_64-linux-gnu/oxiclean-x86_64-linux-gnu
-            artifacts/oxiclean-x86_64-linux-musl/oxiclean-x86_64-linux-musl
-            artifacts/oxiclean-aarch64-linux-gnu/oxiclean-aarch64-linux-gnu
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -- --verify-tag --generate-notes
+          case "$GITHUB_REF_NAME" in *-*) set -- "$@" --prerelease ;; esac
+          gh release create "$GITHUB_REF_NAME" "$@" \
+            artifacts/oxiclean-x86_64-linux-gnu/oxiclean-x86_64-linux-gnu \
+            artifacts/oxiclean-x86_64-linux-musl/oxiclean-x86_64-linux-musl \
+            artifacts/oxiclean-aarch64-linux-gnu/oxiclean-aarch64-linux-gnu \
             artifacts/oxiclean-aarch64-linux-musl/oxiclean-aarch64-linux-musl

@@ -3175,7 +3175,7 @@ esac
 
         let selected = apport_report_files(&base);
         assert_eq!(apport_report_size(&selected), 0);
-        assert_eq!(selected, [report.clone()]);
+        assert_eq!(selected.as_slice(), std::slice::from_ref(&report));
         assert_eq!(
             apport_rm_args(&selected),
             Some(vec!["--".to_string(), report.to_str().unwrap().to_string()])
