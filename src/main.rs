@@ -120,8 +120,8 @@ struct Cli {
     #[arg(short = 'D', long)]
     dev: bool,
 
-    /// Remove Docker images unused by any container and Docker build cache
-    /// (opt-in; never removes containers, networks, or volumes)
+    /// Prune stopped Docker containers, unused networks, dangling images, build
+    /// cache, and all unused volumes including named volumes (opt-in; deletes data)
     #[arg(long)]
     docker: bool,
 
@@ -584,7 +584,7 @@ fn main() {
     }
 
     if ops.docker {
-        let f = docker::run(cli.dry_run, yes);
+        let f = docker::run(cli.dry_run, cli.yes);
         record("docker", f, &mut total_freed, &mut results);
     }
 

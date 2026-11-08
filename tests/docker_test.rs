@@ -37,8 +37,8 @@ case "$*" in
     [ "${FAKE_DOCKER_FAIL:-}" = preview ] && exit 8
     printf 'Images\t1.2GB (50%%)\nBuild Cache\t512.5kB\n'
     ;;
-  *" image prune -a -f") printf 'Total reclaimed space: 1.2GB\n' ;;
-  *" builder prune -a -f") printf 'Total reclaimed space: 512.5kB\n' ;;
+  *" system prune -f") printf 'Total reclaimed space: 1.2GB\n' ;;
+  *" volume prune -a -f") printf 'Total reclaimed space: 512.5kB\n' ;;
   *) exit 9 ;;
 esac
 "#,
@@ -109,17 +109,11 @@ fn docker_runs_only_the_two_pinned_prunes_and_accounts_local_bytes() {
     assert_eq!(
         &log[3..],
         [
-            "--context local image prune -a -f",
-            "--context local builder prune -a -f",
+            "--context local system prune -f",
+            "--context local volume prune -a -f",
         ]
     );
     assert_eq!(log.len(), 5, "unexpected Docker invocation: {log:?}");
-    assert!(log.iter().all(|line| {
-        !line.contains("volume")
-            && !line.contains("container")
-            && !line.contains("network")
-            && !line.contains("system prune")
-    }));
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -148,8 +142,8 @@ fn implicit_remote_is_skipped_but_explicit_context_runs_without_local_credit() {
                 &log[2..],
                 [
                     "--context remote system df --format {{.Type}}\t{{.Reclaimable}}",
-                    "--context remote image prune -a -f",
-                    "--context remote builder prune -a -f",
+                    "--context remote system prune -f",
+                    "--context remote volume prune -a -f",
                 ]
             );
         }
@@ -175,8 +169,8 @@ fn docker_host_overrides_context_and_pins_every_targeted_command() {
         log_lines(&root),
         [
             "--host tcp://host.example:2376 system df --format {{.Type}}\t{{.Reclaimable}}",
-            "--host tcp://host.example:2376 image prune -a -f",
-            "--host tcp://host.example:2376 builder prune -a -f",
+            "--host tcp://host.example:2376 system prune -f",
+            "--host tcp://host.example:2376 volume prune -a -f",
         ]
     );
     fs::remove_dir_all(root).unwrap();
@@ -227,6 +221,21 @@ fn declined_docker_cleanup_never_prunes() {
     let status = child.wait().unwrap();
 
     assert!(status.success());
+    assert_eq!(log_lines(&root).len(), 3);
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn docker_json_without_yes_never_prunes() {
+    let root = temp_root("json_declined");
+    let bin = fake_docker(&root);
+    let output = docker_command(&root, &bin)
+        .args(["--docker", "--json"])
+        .output()
+        .unwrap();
+    assert!(output.status.success());
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["operations"]["docker"], 0);
     assert_eq!(log_lines(&root).len(), 3);
     fs::remove_dir_all(root).unwrap();
 }

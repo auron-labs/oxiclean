@@ -42,12 +42,14 @@ pub fn run(dry_run: bool, yes: bool) -> u64 {
     utils::detail(&format!("Images reclaimable: {}", preview.0));
     utils::detail(&format!("Build cache reclaimable: {}", preview.1));
 
+    utils::detail("Will run docker system prune -f, then docker volume prune -a -f");
+    utils::warning("Removes stopped containers, unused networks, dangling images, build cache, and all unused volumes including named volumes and their data");
     if dry_run {
         return 0;
     }
     if !yes
         && !utils::confirm(&format!(
-            "Remove unused Docker images and build cache on {context} ({})? [y/N]:",
+            "Permanently remove stopped containers and unused Docker data, including named volumes, on {context} ({})? [y/N]:",
             target.host
         ))
     {
@@ -55,19 +57,19 @@ pub fn run(dry_run: bool, yes: bool) -> u64 {
         return 0;
     }
 
-    let image_args = docker_args(
+    let system_args = docker_args(
         target.context.as_deref(),
         &target.host,
-        &["image", "prune", "-a", "-f"],
+        &["system", "prune", "-f"],
     );
-    let builder_args = docker_args(
+    let volume_args = docker_args(
         target.context.as_deref(),
         &target.host,
-        &["builder", "prune", "-a", "-f"],
+        &["volume", "prune", "-a", "-f"],
     );
     let outputs = [
-        utils::capture_user("docker", &image_args, utils::OWNER_TIMEOUT),
-        utils::capture_user("docker", &builder_args, utils::OWNER_TIMEOUT),
+        utils::capture_user("docker", &system_args, utils::OWNER_TIMEOUT),
+        utils::capture_user("docker", &volume_args, utils::OWNER_TIMEOUT),
     ];
     if outputs.iter().any(Option::is_none) {
         utils::warning("A Docker prune command failed or timed out");
@@ -215,20 +217,20 @@ mod tests {
             docker_args(
                 Some("work"),
                 "unix:///ignored.sock",
-                &["image", "prune", "-a", "-f"]
+                &["system", "prune", "-f"]
             ),
-            ["--context", "work", "image", "prune", "-a", "-f"]
+            ["--context", "work", "system", "prune", "-f"]
         );
         assert_eq!(
             docker_args(
                 None,
                 "tcp://docker.example:2376",
-                &["builder", "prune", "-a", "-f"]
+                &["volume", "prune", "-a", "-f"]
             ),
             [
                 "--host",
                 "tcp://docker.example:2376",
-                "builder",
+                "volume",
                 "prune",
                 "-a",
                 "-f"
