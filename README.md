@@ -54,7 +54,7 @@ and OpenCode conversation maintenance require their own explicit selection.
 | `--packages`, `--orphans`, `--aur` | Detected package-manager cache, orphan packages, or Arch helper cache |
 | `--flatpak`, `--snap` | Unused Flatpak runtimes/cache or disabled Snap revisions/cache |
 | `--journal`, `--trash`, `--coredumps` | Journal retention, user trash, or saved crash reports |
-| `--tmp` | Native cleanup of stale files and empty directories in `/tmp` (24-hour threshold) |
+| `--tmp` | Native cleanup of stale files and empty directories in `/tmp`, plus orphaned `~/.tmpXXXXXX` temporary files (24-hour threshold) |
 | `--dev` | Guarded development-tool caches; expensive downloads require `--deep` |
 | `--projects-root DIR` | Rebuildable project artifacts older than 7 whole days by default, or in clean Git worktrees already merged into the default branch |
 | `--docker` | Stopped containers, unused networks, dangling images (every unused image with `--deep`), build cache, and all unused volumes including named volumes and their data |

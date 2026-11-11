@@ -1,7 +1,8 @@
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::os::fd::AsRawFd;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -10,10 +11,69 @@ use crate::utils;
 
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
-/// Remove stale regular files and inactive empty directories in `/tmp`.
+/// Remove stale regular files and inactive empty directories in `/tmp`, plus
+/// orphaned temporary files in the home directory.
 /// Returns bytes freed (zero for a dry run).
 pub fn run(dry_run: bool) -> u64 {
-    run_at(Path::new("/tmp"), dry_run, SystemTime::now()).freed_bytes
+    let now = SystemTime::now();
+    let mut freed = run_at(Path::new("/tmp"), dry_run, now).freed_bytes;
+    if let Some(home) = utils::home_dir() {
+        freed = freed.saturating_add(clean_home_tempfiles(Path::new(&home), dry_run, now));
+    }
+    freed
+}
+
+/// Rust's `tempfile` crate names files `.tmp` plus six alphanumerics in the
+/// directory it is given; a program that exits without persisting or deleting
+/// one leaves it behind, often in `$HOME` when that was the working directory.
+fn is_orphan_tempfile_name(name: &OsStr) -> bool {
+    name.as_bytes()
+        .strip_prefix(b".tmp")
+        .is_some_and(|rest| rest.len() == 6 && rest.iter().all(u8::is_ascii_alphanumeric))
+}
+
+fn clean_home_tempfiles(home: &Path, dry_run: bool, now: SystemTime) -> u64 {
+    let (Ok(home_metadata), Ok(entries)) = (fs::symlink_metadata(home), fs::read_dir(home)) else {
+        return 0;
+    };
+    let mut outcome = ScanOutcome::default();
+    for entry in entries.flatten() {
+        if !is_orphan_tempfile_name(&entry.file_name()) {
+            continue;
+        }
+        let path = entry.path();
+        let Ok(metadata) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        // A file still being written has a recent modification time even when
+        // nothing has read it.
+        if !metadata.is_file()
+            || metadata.uid() != home_metadata.uid()
+            || !metadata
+                .modified()
+                .is_ok_and(|modified| is_stale(modified, now))
+        {
+            continue;
+        }
+        inspect_file(&path, &path, &metadata, dry_run, now, &mut outcome);
+    }
+
+    if dry_run && outcome.candidates > 0 {
+        utils::success(&format!(
+            "[DRY RUN] Would remove {} orphaned temporary file(s) from {}, freeing {}",
+            outcome.candidates,
+            home.display(),
+            utils::format_size(outcome.candidate_bytes)
+        ));
+    } else if outcome.removed > 0 {
+        utils::success(&format!(
+            "Removed {} orphaned temporary file(s) from {}, freed {}",
+            outcome.removed,
+            home.display(),
+            utils::format_size(outcome.freed_bytes)
+        ));
+    }
+    outcome.freed_bytes
 }
 
 /// Parameterized root and command time keep traversal behavior testable without
@@ -513,6 +573,27 @@ mod tests {
             inactive,
             would_be_empty: true,
             entries,
+        }
+    }
+
+    #[test]
+    fn home_tempfiles_are_removed_only_when_stale_and_tempfile_named() {
+        let fixture = Fixture::new();
+        let home = fixture.root();
+        fs::create_dir(&home).unwrap();
+        let now = SystemTime::now();
+        let old = now - MAX_AGE * 2;
+        stale_file(&home.join(".tmpAb12Cd"), old, old, b"orphan");
+        stale_file(&home.join(".tmpWrit3s"), old, now, b"in progress");
+        stale_file(&home.join(".tmp1234567"), old, old, b"seven");
+        stale_file(&home.join("notes.tmp"), old, old, b"notes");
+
+        assert_eq!(clean_home_tempfiles(&home, true, now), 0);
+        assert!(home.join(".tmpAb12Cd").exists());
+        assert_eq!(clean_home_tempfiles(&home, false, now), 6);
+        assert!(!home.join(".tmpAb12Cd").exists());
+        for kept in [".tmpWrit3s", ".tmp1234567", "notes.tmp"] {
+            assert!(home.join(kept).exists(), "removed {kept}");
         }
     }
 

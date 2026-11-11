@@ -110,7 +110,8 @@ struct Cli {
     #[arg(short = 'C', long)]
     coredumps: bool,
 
-    /// Clean stale files and empty directories in /tmp (24 hours)
+    /// Clean stale files and empty directories in /tmp, plus orphaned
+    /// ~/.tmpXXXXXX temporary files (24 hours)
     #[arg(long)]
     tmp: bool,
 
