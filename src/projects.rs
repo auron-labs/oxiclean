@@ -162,6 +162,10 @@ pub struct ProjectCandidate {
     pub threshold_days: u64,
     pub bytes: u64,
     pub reason: Option<CandidateReason>,
+    /// Removable before the age threshold because its linked Git worktree is
+    /// already merged into the default branch.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub merged_worktree: bool,
 
     #[serde(skip)]
     path_abs: PathBuf,
@@ -535,6 +539,7 @@ fn evaluate_candidate(
         threshold_days,
         bytes: 0,
         reason: None,
+        merged_worktree: false,
         path_abs: discovered.path.clone(),
         parent_abs,
         project_marker: discovered.project_marker,
@@ -742,17 +747,18 @@ fn evaluate_candidate(
         }
     }
     match assess_activity_with(&candidate.path_abs, root, mounts) {
-        Ok(activity) if is_stale(now, activity.latest, threshold) => {
-            candidate.status = CandidateStatus::WouldRemove;
-            candidate.age_days = Some(age_days(now, activity.latest));
-            candidate.bytes = activity.bytes;
-            candidate.eligible = true;
-        }
         Ok(activity) => {
-            candidate.status = CandidateStatus::Recent;
-            candidate.reason = Some(CandidateReason::NewerThanThreshold);
             candidate.age_days = Some(age_days(now, activity.latest));
             candidate.bytes = activity.bytes;
+            let stale = is_stale(now, activity.latest, threshold);
+            candidate.merged_worktree = !stale && is_merged_worktree(&candidate.parent_abs);
+            if stale || candidate.merged_worktree {
+                candidate.status = CandidateStatus::WouldRemove;
+                candidate.eligible = true;
+            } else {
+                candidate.status = CandidateStatus::Recent;
+                candidate.reason = Some(CandidateReason::NewerThanThreshold);
+            }
         }
         Err(ActivityFailure::Missing) => {
             candidate.status = CandidateStatus::Disappeared;
@@ -875,7 +881,9 @@ fn revalidate_candidate(
         },
         _ => {}
     }
-    if is_stale(now, activity.latest, threshold) {
+    if is_stale(now, activity.latest, threshold)
+        || (candidate.merged_worktree && is_merged_worktree(&candidate.parent_abs))
+    {
         Revalidation::Ready(activity)
     } else {
         Revalidation::Recent(activity)
@@ -1290,6 +1298,135 @@ fn git_eligibility_inner(
     } else {
         FsState::Uncertain
     }
+}
+
+/// A clean linked worktree whose commit already landed on the default branch
+/// holds finished work, so its build output is removable however recently it
+/// was built. A worktree still at a default-branch tip is treated as new work.
+fn is_merged_worktree(directory: &Path) -> bool {
+    let git = |args: &[&str]| -> Option<String> {
+        let output = Command::new("git")
+            .env("LC_ALL", "C")
+            .arg("-C")
+            .arg(directory)
+            .args(args)
+            .output()
+            .ok()?;
+        if !output.status.success() {
+            return None;
+        }
+        String::from_utf8(output.stdout)
+            .ok()
+            .map(|stdout| stdout.trim().to_string())
+    };
+
+    let Some(dirs) = git(&[
+        "rev-parse",
+        "--path-format=absolute",
+        "--git-dir",
+        "--git-common-dir",
+    ]) else {
+        return false;
+    };
+    let mut dirs = dirs.lines();
+    let (Some(git_dir), Some(common_dir)) = (dirs.next(), dirs.next()) else {
+        return false;
+    };
+    if git_dir == common_dir {
+        return false;
+    }
+    let Some(head) = git(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]) else {
+        return false;
+    };
+
+    let default_refs = match git(&["symbolic-ref", "--quiet", "refs/remotes/origin/HEAD"])
+        .as_deref()
+        .and_then(|target| target.strip_prefix("refs/remotes/origin/"))
+    {
+        Some(branch) => vec![
+            format!("refs/remotes/origin/{branch}"),
+            format!("refs/heads/{branch}"),
+        ],
+        None => vec![
+            "refs/heads/main".to_string(),
+            "refs/heads/master".to_string(),
+        ],
+    };
+    let tips: Vec<(&str, String)> = default_refs
+        .iter()
+        .filter_map(|reference| {
+            git(&[
+                "rev-parse",
+                "--verify",
+                "--quiet",
+                &format!("{reference}^{{commit}}"),
+            ])
+            .map(|tip| (reference.as_str(), tip))
+        })
+        .collect();
+    if tips.is_empty() || tips.iter().any(|(_, tip)| *tip == head) {
+        return false;
+    }
+    tips.iter()
+        .any(|(reference, _)| git(&["merge-base", "--is-ancestor", &head, reference]).is_some())
+        && git(&["status", "--porcelain", "--untracked-files=normal"])
+            .is_some_and(|status| status.is_empty())
+}
+
+/// `cargo-sweep` keeps running past long builds of large workspaces.
+const CARGO_SWEEP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum CargoSweep {
+    NotInstalled,
+    Failed,
+    /// Bytes cargo-sweep reported as removed (or removable in a dry run).
+    Swept(u64),
+}
+
+/// Trim build output older than the threshold inside Cargo target directories
+/// that are still in use, through `cargo-sweep` when it is installed.
+pub fn sweep_cargo_targets(root: &Path, min_age_days: u64, dry_run: bool) -> CargoSweep {
+    if !crate::utils::which("cargo-sweep") {
+        return CargoSweep::NotInstalled;
+    }
+    let Some(root) = root.to_str() else {
+        return CargoSweep::Failed;
+    };
+    let days = min_age_days.to_string();
+    // `--hidden` reaches projects under dot-directories such as `.worktrees`.
+    let mut args = vec!["sweep", "--recursive", "--hidden", "--time", &days];
+    if dry_run {
+        args.push("--dry-run");
+    }
+    args.push(root);
+    match crate::utils::capture_user("cargo-sweep", &args, CARGO_SWEEP_TIMEOUT) {
+        Some(output) => CargoSweep::Swept(parse_cargo_sweep_bytes(&output)),
+        None => CargoSweep::Failed,
+    }
+}
+
+/// Sum cargo-sweep's per-target lines, e.g. `[INFO] Cleaned 1.50 GiB from "…"`.
+fn parse_cargo_sweep_bytes(output: &str) -> u64 {
+    output
+        .lines()
+        .filter_map(|line| {
+            let (_, rest) = line
+                .split_once("Would clean: ")
+                .or_else(|| line.split_once("Cleaned "))?;
+            let (amount, _) = rest.split_once(" from ")?;
+            if amount == "nothing" {
+                return Some(0);
+            }
+            let (number, unit) = amount.split_once(' ')?;
+            let exponent = ["B", "KiB", "MiB", "GiB", "TiB"]
+                .iter()
+                .position(|known| *known == unit)?;
+            let number = number.parse::<f64>().ok()?;
+            (number.is_finite() && number >= 0.0)
+                .then(|| (number * 1024f64.powi(exponent as i32)).round() as u64)
+        })
+        .sum()
 }
 
 fn vcs_admin_present(path: &Path, project_marker: Option<&Path>) -> Option<bool> {
@@ -3747,5 +3884,110 @@ mod tests {
             );
         }
         assert!(parse_min_age(&(u64::MAX / SECONDS_PER_DAY + 1).to_string()).is_err());
+    }
+
+    #[test]
+    fn merged_linked_worktree_artifacts_are_removable_before_the_age_threshold() {
+        let root = temp_root("merged_worktree");
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        let git = |dir: &Path, args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(dir)
+                .args([
+                    "-c",
+                    "user.name=oxiclean",
+                    "-c",
+                    "user.email=oxiclean@example.invalid",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.hooksPath=/dev/null",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "git {args:?}: {output:?}");
+        };
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"fixture\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(repo.join(".gitignore"), "target/\n.worktrees/\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+
+        let worktrees = repo.join(".worktrees");
+        let add_worktree = |name: &str| {
+            let worktree = worktrees.join(name);
+            git(
+                &repo,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    name,
+                    worktree.to_str().unwrap(),
+                ],
+            );
+            fs::create_dir_all(worktree.join("target/debug")).unwrap();
+            fs::write(worktree.join("target/debug/out"), "artifact").unwrap();
+            worktree
+        };
+        for name in ["merged", "dirty"] {
+            let worktree = add_worktree(name);
+            fs::write(worktree.join("change.txt"), name).unwrap();
+            git(&worktree, &["add", "change.txt"]);
+            git(&worktree, &["commit", "-q", "-m", name]);
+            git(
+                &repo,
+                &[
+                    "merge",
+                    "-q",
+                    "--no-ff",
+                    "-m",
+                    &format!("merge {name}"),
+                    name,
+                ],
+            );
+        }
+        fs::write(worktrees.join("dirty/change.txt"), "edited").unwrap();
+        // Created at the current default-branch tip: new work, not finished work.
+        add_worktree("fresh");
+
+        let report = run_at(&ProjectsConfig::new(&root, 7, true), SystemTime::now()).unwrap();
+        let outcome = |name: &str| {
+            report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == format!("repo/.worktrees/{name}/target"))
+                .map(|candidate| (candidate.status, candidate.merged_worktree))
+                .unwrap()
+        };
+        assert_eq!(outcome("merged"), (CandidateStatus::WouldRemove, true));
+        assert_eq!(outcome("dirty"), (CandidateStatus::Recent, false));
+        assert_eq!(outcome("fresh"), (CandidateStatus::Recent, false));
+        let _ = fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn cargo_sweep_output_is_summed_per_target() {
+        let output = "[INFO] Searching recursively for Rust project folders\n\
+            [INFO] Cleaned 1.50 GiB from \"/a/target\"\n\
+            [INFO] Cleaned nothing from \"/b/target\"\n\
+            [INFO] Total amount: 1.50 GiB\n";
+        assert_eq!(parse_cargo_sweep_bytes(output), 1_610_612_736);
+        assert_eq!(
+            parse_cargo_sweep_bytes("[INFO] Would clean: 2.00 KiB from \"/a/target\""),
+            2048
+        );
+        assert_eq!(
+            parse_cargo_sweep_bytes("[ERROR] Failed to clean \"/a/target\""),
+            0
+        );
     }
 }

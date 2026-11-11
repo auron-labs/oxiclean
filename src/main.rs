@@ -611,6 +611,21 @@ fn main() {
         }
         record("projects", bytes, &mut total_freed, &mut results);
         projects_report = Some(report);
+
+        match projects::sweep_cargo_targets(root, cli.projects_min_age, cli.dry_run) {
+            projects::CargoSweep::Swept(bytes) => {
+                let verb = if cli.dry_run { "would trim" } else { "trimmed" };
+                utils::success(&format!(
+                    "cargo-sweep {verb} {} of stale build output in active Rust targets",
+                    utils::format_size(bytes)
+                ));
+                record("cargo_sweep", bytes, &mut total_freed, &mut results);
+            }
+            projects::CargoSweep::Failed => utils::warning("cargo-sweep failed or timed out"),
+            projects::CargoSweep::NotInstalled => utils::info(
+                "Install cargo-sweep to also trim stale build output inside active Rust targets",
+            ),
+        }
     }
 
     // ── Summary ──
@@ -721,6 +736,18 @@ fn print_projects_report(report: &projects::ProjectsReport) {
             .map(|reason| reason.to_string())
             .unwrap_or_else(|| "incomplete_scan".to_string());
         match candidate.status {
+            projects::CandidateStatus::Removed if candidate.merged_worktree => {
+                utils::success(&format!(
+                    "{} — removed; merged worktree; bytes={}",
+                    candidate.path, candidate.bytes
+                ))
+            }
+            projects::CandidateStatus::WouldRemove if candidate.merged_worktree => {
+                utils::success(&format!(
+                    "{} — would remove; merged worktree; bytes={}",
+                    candidate.path, candidate.bytes
+                ))
+            }
             projects::CandidateStatus::Removed => utils::success(&format!(
                 "{} — removed; age={}d; threshold={}d; bytes={}",
                 candidate.path, age, candidate.threshold_days, candidate.bytes

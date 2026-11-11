@@ -56,7 +56,7 @@ and OpenCode conversation maintenance require their own explicit selection.
 | `--journal`, `--trash`, `--coredumps` | Journal retention, user trash, or saved crash reports |
 | `--tmp` | Native cleanup of stale files and empty directories in `/tmp` (24-hour threshold) |
 | `--dev` | Guarded development-tool caches; expensive downloads require `--deep` |
-| `--projects-root DIR` | Rebuildable project artifacts older than 7 whole days by default |
+| `--projects-root DIR` | Rebuildable project artifacts older than 7 whole days by default, or in clean Git worktrees already merged into the default branch |
 | `--docker` | Stopped containers, unused networks, dangling images, build cache, and all unused volumes including named volumes and their data |
 | `--trim` | SSD/NVMe TRIM for fstab-listed mounts; requires root |
 
@@ -98,6 +98,10 @@ Some caches are skipped while their owning tools are running.
 Project cleanup recognizes build markers for Cargo, Node, Python, .NET,
 Composer, Gradle, Terragrunt, Dart, Zig, Swift, CMake, and Meson. It checks
 staleness, ownership, Git tracking, generated shape, and mount boundaries.
+Artifacts in a clean linked Git worktree whose commit is already on the
+default branch are removed regardless of age. When `cargo-sweep` is installed,
+it also trims build output older than the age threshold inside Rust target
+directories that are still in use.
 Uncertain candidates are preserved and an incomplete scan exits with failure.
 This operation never escalates privileges. Read the
 [project cleanup contract](docs/projects-cleanup.md) before enabling it.
