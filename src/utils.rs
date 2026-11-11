@@ -629,12 +629,17 @@ fn process_running_at(matcher: &ProcessMatcher<'_>, proc_root: &Path) -> Option<
             return Some(true);
         }
         if !matcher.under.is_empty() {
+            // Same-uid processes that made themselves non-dumpable (systemd
+            // --user, ssh-agent, sshd-session) refuse cwd/exe with EACCES. Their
+            // argv was still matched above; failing closed on them would make
+            // every path-scoped check report "in use" on a normal desktop.
             match fs::read_link(process.join("cwd")) {
                 Ok(cwd) if matcher.under.iter().any(|root| cwd.starts_with(root)) => {
                     return Some(true)
                 }
                 Ok(_) => {}
                 Err(error) if process_disappeared(&error) => continue,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
                 Err(_) => return None,
             }
             match fs::read_link(process.join("exe")) {
@@ -643,6 +648,7 @@ fn process_running_at(matcher: &ProcessMatcher<'_>, proc_root: &Path) -> Option<
                 }
                 Ok(_) => {}
                 Err(error) if process_disappeared(&error) => continue,
+                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
                 Err(_) => return None,
             }
         }
