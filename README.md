@@ -57,7 +57,7 @@ and OpenCode conversation maintenance require their own explicit selection.
 | `--tmp` | Native cleanup of stale files and empty directories in `/tmp` (24-hour threshold) |
 | `--dev` | Guarded development-tool caches; expensive downloads require `--deep` |
 | `--projects-root DIR` | Rebuildable project artifacts older than 7 whole days by default, or in clean Git worktrees already merged into the default branch |
-| `--docker` | Stopped containers, unused networks, dangling images, build cache, and all unused volumes including named volumes and their data |
+| `--docker` | Stopped containers, unused networks, dangling images (every unused image with `--deep`), build cache, and all unused volumes including named volumes and their data |
 | `--trim` | SSD/NVMe TRIM for fstab-listed mounts; requires root |
 
 Package-manager detection covers Arch, Debian/Ubuntu, Fedora/RHEL, openSUSE,
@@ -66,7 +66,8 @@ and read-only system detection determine which actions can run. Unknown
 distributions can still use applicable universal cleanup operations. OSTree
 cleanup preserves pending and rollback deployments.
 
-`--docker` runs `docker system prune -f`, then `docker volume prune -a -f`.
+`--docker` runs `docker system prune -f` (`docker system prune -a -f` with
+`--deep`), then `docker volume prune -a -f`.
 Confirmation is required; `--yes` approves it, including in JSON mode. Volumes
 released by removing stopped containers are eligible for pruning. Volume
 pruning requires Docker API 1.42 or newer.

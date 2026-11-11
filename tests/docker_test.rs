@@ -37,7 +37,7 @@ case "$*" in
     [ "${FAKE_DOCKER_FAIL:-}" = preview ] && exit 8
     printf 'Images\t1.2GB (50%%)\nBuild Cache\t512.5kB\n'
     ;;
-  *" system prune -f") printf 'Total reclaimed space: 1.2GB\n' ;;
+  *" system prune -f"|*" system prune -a -f") printf 'Total reclaimed space: 1.2GB\n' ;;
   *" volume prune -a -f") printf 'Total reclaimed space: 512.5kB\n' ;;
   *) exit 9 ;;
 esac
@@ -114,6 +114,27 @@ fn docker_runs_only_the_two_pinned_prunes_and_accounts_local_bytes() {
         ]
     );
     assert_eq!(log.len(), 5, "unexpected Docker invocation: {log:?}");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn deep_docker_prunes_every_unused_image() {
+    let root = temp_root("deep_prune");
+    let bin = fake_docker(&root);
+    let output = docker_command(&root, &bin)
+        .args(["--docker", "--deep", "--yes", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let log = log_lines(&root);
+    assert_eq!(
+        &log[3..],
+        [
+            "--context local system prune -a -f",
+            "--context local volume prune -a -f",
+        ]
+    );
     fs::remove_dir_all(root).unwrap();
 }
 

@@ -8,7 +8,7 @@ struct DockerTarget {
     remote_explicitly_selected: bool,
 }
 
-pub fn run(dry_run: bool, yes: bool) -> u64 {
+pub fn run(dry_run: bool, yes: bool, deep: bool) -> u64 {
     utils::section("Docker");
     if !utils::which("docker") {
         utils::info("Docker is not installed — skipped");
@@ -42,8 +42,23 @@ pub fn run(dry_run: bool, yes: bool) -> u64 {
     utils::detail(&format!("Images reclaimable: {}", preview.0));
     utils::detail(&format!("Build cache reclaimable: {}", preview.1));
 
-    utils::detail("Will run docker system prune -f, then docker volume prune -a -f");
-    utils::warning("Removes stopped containers, unused networks, dangling images, build cache, and all unused volumes including named volumes and their data");
+    // Without --deep only dangling images go; --deep also removes tagged images
+    // no container uses, which have to be pulled or rebuilt again.
+    let system_prune: &[&str] = if deep {
+        &["system", "prune", "-a", "-f"]
+    } else {
+        &["system", "prune", "-f"]
+    };
+    utils::detail(&format!(
+        "Will run docker {}, then docker volume prune -a -f",
+        system_prune.join(" ")
+    ));
+    let images = if deep {
+        "all images not used by a container"
+    } else {
+        "dangling images"
+    };
+    utils::warning(&format!("Removes stopped containers, unused networks, {images}, build cache, and all unused volumes including named volumes and their data"));
     if dry_run {
         return 0;
     }
@@ -57,11 +72,7 @@ pub fn run(dry_run: bool, yes: bool) -> u64 {
         return 0;
     }
 
-    let system_args = docker_args(
-        target.context.as_deref(),
-        &target.host,
-        &["system", "prune", "-f"],
-    );
+    let system_args = docker_args(target.context.as_deref(), &target.host, system_prune);
     let volume_args = docker_args(
         target.context.as_deref(),
         &target.host,
