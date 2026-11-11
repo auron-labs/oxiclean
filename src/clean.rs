@@ -316,6 +316,7 @@ const PROTECTED_MODEL_DIRS: &[&str] = &["huggingface", "torch"];
 /// spared here and their presence prints a "use --dev" hint.
 const PROTECTED_DEV_DIRS: &[&str] = &[
     "uv", "pip", "pipenv", "pypoetry", "deno", "ccache", "yarn", "gh", "mise", "node", "opencode",
+    "aube",
 ];
 
 /// Cache-adjacent state that no cleaner owns. Keep it silently rather than

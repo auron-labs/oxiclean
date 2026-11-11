@@ -53,14 +53,57 @@ pub struct DevCache {
     /// Present only for directly removable cache contents. Each snapshot is
     /// tied to the validated canonical root captured during scanning.
     measured: Option<Vec<utils::MeasuredContents>>,
-    /// Installer lock and scan-time state for the Codex daemon release row.
-    codex_daemon: Option<CodexDaemonState>,
+    /// Scan-time state for a superseded agent-harness release row.
+    releases: Option<ReleaseState>,
 }
 
-struct CodexDaemonState {
-    lock: File,
-    lock_path: PathBuf,
-    lock_identity: (u64, u64),
+/// An agent harness install that keeps superseded releases beside the ones
+/// it can still select.
+struct ReleaseLayout {
+    name: &'static str,
+    releases_dir: &'static str,
+    /// Releases the harness may still select, or `None` when its pointers
+    /// cannot be read completely.
+    keep_set: fn(&Path, &Path) -> Option<Vec<OsString>>,
+    is_release: fn(&OsStr, &Metadata, &Path) -> bool,
+    /// Codex serialises installs through `install.lock`; the row holds it from
+    /// scan to cleanup.
+    install_lock: bool,
+}
+
+const CODEX_DAEMON_RELEASES: ReleaseLayout = ReleaseLayout {
+    name: "codex daemon releases",
+    releases_dir: "releases",
+    keep_set: codex_daemon_keep_set,
+    is_release: is_codex_release,
+    install_lock: true,
+};
+
+const T3_RUNTIME_VERSIONS: ReleaseLayout = ReleaseLayout {
+    name: "t3 runtime versions",
+    releases_dir: "versions",
+    keep_set: t3_runtime_keep_set,
+    is_release: is_t3_runtime_version,
+    install_lock: false,
+};
+
+const CLAUDE_VERSIONS: ReleaseLayout = ReleaseLayout {
+    name: "claude versions",
+    releases_dir: "versions",
+    keep_set: claude_keep_set,
+    is_release: is_claude_version,
+    install_lock: false,
+};
+
+struct InstallLock {
+    file: File,
+    path: PathBuf,
+    identity: (u64, u64),
+}
+
+struct ReleaseState {
+    layout: &'static ReleaseLayout,
+    lock: Option<InstallLock>,
     root_identity: (u64, u64),
     releases_identity: (u64, u64),
     keep: Vec<OsString>,
@@ -155,6 +198,120 @@ fn corepack_home_paths() -> Option<Vec<PathBuf>> {
     configured_path("COREPACK_HOME")
         .or_else(|| xdg_cache_join("node/corepack"))
         .map(|path| vec![path])
+}
+
+/// Install directories of tool versions no tracked mise config or stub selects.
+fn mise_prunable_paths() -> Option<Vec<PathBuf>> {
+    if !utils::which("mise") {
+        return None;
+    }
+    let output = utils::capture_user(
+        "mise",
+        &["ls", "--prunable", "--json"],
+        utils::OWNER_TIMEOUT,
+    )?;
+    parse_mise_prunable(&output)
+}
+
+fn parse_mise_prunable(output: &str) -> Option<Vec<PathBuf>> {
+    let tools: serde_json::Map<String, serde_json::Value> = serde_json::from_str(output).ok()?;
+    let mut paths = Vec::new();
+    for versions in tools.values() {
+        for version in versions.as_array()? {
+            if version.get("installed")?.as_bool()? {
+                let path = PathBuf::from(version.get("install_path")?.as_str()?);
+                if !path.is_absolute() {
+                    return None;
+                }
+                paths.push(path);
+            }
+        }
+    }
+    Some(paths)
+}
+
+/// aube's own dry-run plan: every root `aube store prune` may modify and the
+/// upper bound of bytes it would reclaim.
+struct AubePrunePlan {
+    roots: Vec<PathBuf>,
+    reclaimable: u64,
+}
+
+fn aube_prune_plan() -> Option<AubePrunePlan> {
+    if !utils::which("aube") {
+        return None;
+    }
+    let output = utils::capture_user(
+        "aube",
+        &["store", "prune", "--dry-run", "--json"],
+        utils::OWNER_TIMEOUT,
+    )?;
+    parse_aube_prune_plan(&output)
+}
+
+fn parse_aube_prune_plan(output: &str) -> Option<AubePrunePlan> {
+    let plan: serde_json::Value = serde_json::from_str(output).ok()?;
+    if plan.get("schemaVersion")?.as_u64()? != 1 {
+        return None;
+    }
+    let mut roots = Vec::new();
+    for root in plan.get("mutationRoots")?.as_array()? {
+        // The other kinds (lock files, the project registry, index and
+        // content directories) live inside these two trees.
+        if matches!(root.get("kind")?.as_str()?, "store" | "globalVirtualStore") {
+            let path = PathBuf::from(root.get("path")?.as_str()?);
+            if !path.is_absolute() {
+                return None;
+            }
+            roots.push(path);
+        }
+    }
+    Some(AubePrunePlan {
+        roots,
+        reclaimable: plan.get("reclaimableBytesUpperBound")?.as_u64()?,
+    })
+}
+
+fn aube_store_paths() -> Option<Vec<PathBuf>> {
+    aube_prune_plan().map(|plan| plan.roots)
+}
+
+const OPENCODE_SNAPSHOT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+
+/// opencode keeps one git repository per project worktree under
+/// `snapshot/<project>/<worktree>` for undo. A repository is prunable once
+/// its worktree is gone, or after a month without a new snapshot.
+fn prunable_opencode_snapshot(repo: &Path, metadata: &Metadata, now: SystemTime) -> bool {
+    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+        return false;
+    }
+    let Ok(config) = std::fs::read_to_string(repo.join("config")) else {
+        return false;
+    };
+    let Some(worktree) = config
+        .lines()
+        .find_map(|line| line.trim().strip_prefix("worktree = "))
+        .map(Path::new)
+        .filter(|worktree| worktree.is_absolute())
+    else {
+        return false;
+    };
+    match std::fs::symlink_metadata(worktree) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(_) => {}
+    }
+    ["", "index", "HEAD"]
+        .iter()
+        .filter_map(|name| {
+            std::fs::symlink_metadata(repo.join(name))
+                .ok()?
+                .modified()
+                .ok()
+        })
+        .max()
+        .and_then(|last_used| now.duration_since(last_used).ok())
+        .is_some_and(|age| age > OPENCODE_SNAPSHOT_RETENTION)
 }
 
 const CODEX_LOG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -764,7 +921,7 @@ fn scan_paths_with_measure(
         roots,
         action_roots,
         measured,
-        codex_daemon: None,
+        releases: None,
     })
 }
 
@@ -814,7 +971,7 @@ fn scan_nuget(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
             roots: roots.clone(),
             action_roots: transient_roots,
             measured: None,
-            codex_daemon: None,
+            releases: None,
         });
     }
     let global_size = global_roots.iter().map(|path| utils::dir_size(path)).sum();
@@ -827,7 +984,7 @@ fn scan_nuget(warnings: &mut ScopeWarnings) -> Vec<DevCache> {
             roots,
             action_roots: global_roots,
             measured: None,
-            codex_daemon: None,
+            releases: None,
         });
     }
     caches
@@ -897,7 +1054,7 @@ fn scan_codex_logs_at(
         action_roots: roots.clone(),
         roots,
         measured: Some(vec![snapshot]),
-        codex_daemon: None,
+        releases: None,
     })
 }
 
@@ -936,7 +1093,112 @@ fn scan_codex_marketplace_staging_at(
         action_roots: roots.clone(),
         roots,
         measured: Some(vec![snapshot]),
-        codex_daemon: None,
+        releases: None,
+    })
+}
+
+fn scan_opencode_snapshots_at(
+    root: Option<PathBuf>,
+    home: Option<&Path>,
+    now: SystemTime,
+    warnings: &mut ScopeWarnings,
+) -> Option<DevCache> {
+    let name = "opencode snapshots";
+    let Some(roots) = root.and_then(|root| validate_cache_roots(vec![root], home)) else {
+        warnings.report(name);
+        return None;
+    };
+    let snapshot_root = roots.first()?;
+    let mut projects = Vec::new();
+    for entry in std::fs::read_dir(snapshot_root).ok()? {
+        let entry = entry.ok()?;
+        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+        if metadata.is_dir() && !metadata.file_type().is_symlink() {
+            projects.push(entry.path());
+        }
+    }
+    projects.sort();
+
+    let mut action_roots = Vec::new();
+    let mut snapshots = Vec::new();
+    for project in projects {
+        let snapshot = match utils::MeasuredContents::scan_selected(&project, |repo, metadata| {
+            prunable_opencode_snapshot(&project.join(repo), metadata, now)
+        }) {
+            Ok(snapshot) => snapshot,
+            Err(_) => {
+                warnings.report(name);
+                return None;
+            }
+        };
+        if snapshot.bytes() > 0 {
+            action_roots.push(project);
+            snapshots.push(snapshot);
+        }
+    }
+    let size = snapshots.iter().map(utils::MeasuredContents::bytes).sum();
+    if size == 0 {
+        return None;
+    }
+    Some(DevCache {
+        name,
+        size,
+        needs_redownload: false,
+        note: "orphaned or idle 30+ days",
+        roots: action_roots.clone(),
+        action_roots,
+        measured: Some(snapshots),
+        releases: None,
+    })
+}
+
+fn scan_mise_prunable(warnings: &mut ScopeWarnings) -> Option<DevCache> {
+    let paths = mise_prunable_paths()?;
+    if paths.is_empty() {
+        return None;
+    }
+    let name = "mise unused versions";
+    let Some(roots) = validate_cache_roots(paths, utils::home_dir().as_deref().map(Path::new))
+    else {
+        warnings.report(name);
+        return None;
+    };
+    let size = roots.iter().map(|path| utils::dir_size(path)).sum();
+    if size == 0 {
+        return None;
+    }
+    Some(DevCache {
+        name,
+        size,
+        needs_redownload: false,
+        note: "mise prune",
+        action_roots: non_overlapping_roots(&roots),
+        roots,
+        measured: None,
+        releases: None,
+    })
+}
+
+fn scan_aube(warnings: &mut ScopeWarnings) -> Option<DevCache> {
+    let plan = aube_prune_plan()?;
+    if plan.reclaimable == 0 {
+        return None;
+    }
+    let name = "aube";
+    let Some(roots) = validate_cache_roots(plan.roots, utils::home_dir().as_deref().map(Path::new))
+    else {
+        warnings.report(name);
+        return None;
+    };
+    Some(DevCache {
+        name,
+        size: plan.reclaimable,
+        needs_redownload: false,
+        note: "store prune",
+        action_roots: non_overlapping_roots(&roots),
+        roots,
+        measured: None,
+        releases: None,
     })
 }
 
@@ -949,7 +1211,7 @@ fn release_pointer(releases: &Path, path: PathBuf) -> Option<OsString> {
         return None;
     }
     let metadata = std::fs::symlink_metadata(&path).ok()?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
+    if metadata.file_type().is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
         return None;
     }
     path.file_name().map(OsStr::to_os_string)
@@ -1001,6 +1263,112 @@ fn is_codex_release(name: &OsStr, metadata: &Metadata, releases: &Path) -> bool 
             .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
 }
 
+fn t3_runtime_root(t3_home: Option<PathBuf>, home: Option<&Path>) -> Option<PathBuf> {
+    t3_home
+        .or_else(|| home.map(|path| path.join(".t3")))
+        .map(|path| path.join("runtime"))
+}
+
+fn json_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
+    match value {
+        serde_json::Value::String(text) => out.push(text),
+        serde_json::Value::Array(items) => items.iter().for_each(|item| json_strings(item, out)),
+        serde_json::Value::Object(fields) => {
+            fields.values().for_each(|item| json_strings(item, out))
+        }
+        _ => {}
+    }
+}
+
+/// T3's service launcher records the running version in `service-state.json`;
+/// an update in flight names its source and target versions there as well.
+fn t3_runtime_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> {
+    let state: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(root.join("service-state.json")).ok()?)
+            .ok()?;
+    let active = state.get("activeVersion")?.as_str()?;
+    let mut keep = vec![release_pointer(releases, releases.join(active))?];
+    let mut named = Vec::new();
+    json_strings(&state, &mut named);
+    keep.extend(
+        named
+            .into_iter()
+            .filter(|name| !name.is_empty())
+            .filter_map(|name| release_pointer(releases, releases.join(name))),
+    );
+    keep.sort();
+    keep.dedup();
+    Some(keep)
+}
+
+fn is_t3_runtime_version(name: &OsStr, metadata: &Metadata, releases: &Path) -> bool {
+    metadata.is_dir()
+        && !metadata.file_type().is_symlink()
+        && !name.as_bytes().starts_with(b".")
+        && std::fs::symlink_metadata(releases.join(name).join(".install-complete"))
+            .is_ok_and(|metadata| metadata.is_file() && !metadata.file_type().is_symlink())
+}
+
+/// Claude Code's native installer keeps each version as a single executable in
+/// `~/.local/share/claude/versions` and selects one through the
+/// `~/.local/bin/claude` symlink; running sessions hold locks under
+/// `~/.local/state/claude/locks`.
+fn claude_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> {
+    // The release root is always `<home>/.local/share/claude`.
+    let local = root.parent()?.parent()?;
+    let launcher = local.join("bin/claude");
+    if !std::fs::symlink_metadata(&launcher)
+        .ok()?
+        .file_type()
+        .is_symlink()
+    {
+        return None;
+    }
+    let current = release_pointer(releases, std::fs::read_link(launcher).ok()?)?;
+    let current_modified = std::fs::symlink_metadata(releases.join(&current))
+        .ok()?
+        .modified()
+        .ok()?;
+    let mut keep = vec![current];
+
+    match std::fs::read_dir(local.join("state/claude/locks")) {
+        Ok(entries) => {
+            for entry in entries {
+                let name = entry.ok()?.file_name();
+                let version = name.to_str()?.strip_suffix(".lock")?.split('#').next()?;
+                if version.is_empty() {
+                    return None;
+                }
+                keep.push(OsString::from(version));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    // A version newer than the selected one is an update not yet switched to.
+    for entry in std::fs::read_dir(releases).ok()? {
+        let entry = entry.ok()?;
+        if std::fs::symlink_metadata(entry.path())
+            .ok()?
+            .modified()
+            .ok()?
+            > current_modified
+        {
+            keep.push(entry.file_name());
+        }
+    }
+    keep.sort();
+    keep.dedup();
+    Some(keep)
+}
+
+fn is_claude_version(name: &OsStr, metadata: &Metadata, _releases: &Path) -> bool {
+    metadata.is_file()
+        && !metadata.file_type().is_symlink()
+        && !name.as_bytes().starts_with(b".")
+        && metadata.permissions().mode() & 0o111 != 0
+}
+
 fn release_is_idle(release: &Path) -> bool {
     utils::process_running(&utils::ProcessMatcher {
         names: &[],
@@ -1016,17 +1384,39 @@ fn path_entry_exists(path: &Path) -> bool {
     }
 }
 
-fn scan_codex_daemon_at(
+/// Take Codex's installer lock, or `None` while an install is in progress.
+fn acquire_install_lock(root: &Path) -> Option<InstallLock> {
+    if path_entry_exists(&root.join("install.lock.d")) {
+        return None;
+    }
+    let path = root.join("install.lock");
+    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.file_type().is_symlink() {
+        return None;
+    }
+    let file = OpenOptions::new().read(true).write(true).open(&path).ok()?;
+    if file.try_lock().is_err() || file_identity(&file.metadata().ok()?) != file_identity(&metadata)
+    {
+        return None;
+    }
+    Some(InstallLock {
+        file,
+        path,
+        identity: file_identity(&metadata),
+    })
+}
+
+fn scan_releases_at(
+    layout: &'static ReleaseLayout,
     root: Option<PathBuf>,
     home: Option<&Path>,
     release_is_idle: fn(&Path) -> bool,
     warnings: &mut ScopeWarnings,
 ) -> Option<DevCache> {
-    let name = "codex daemon releases";
     let root = root?;
-    let releases = root.join("releases");
+    let releases = root.join(layout.releases_dir);
     let Some(roots) = validate_cache_roots(vec![root, releases], home) else {
-        warnings.report(name);
+        warnings.report(layout.name);
         return None;
     };
     if roots.len() != 2 {
@@ -1034,32 +1424,18 @@ fn scan_codex_daemon_at(
     }
     let root = roots[0].clone();
     let releases = roots[1].clone();
-    if path_entry_exists(&root.join("install.lock.d")) {
-        return None;
-    }
+    let lock = if layout.install_lock {
+        Some(acquire_install_lock(&root)?)
+    } else {
+        None
+    };
 
-    let lock_path = root.join("install.lock");
-    let lock_metadata = std::fs::symlink_metadata(&lock_path).ok()?;
-    if !lock_metadata.is_file() || lock_metadata.file_type().is_symlink() {
-        return None;
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(&lock_path)
-        .ok()?;
-    if lock.try_lock().is_err()
-        || file_identity(&lock.metadata().ok()?) != file_identity(&lock_metadata)
-    {
-        return None;
-    }
-
-    let keep = codex_daemon_keep_set(&root, &releases)?;
+    let keep = (layout.keep_set)(&root, &releases)?;
     let mut candidates = Vec::new();
     for entry in std::fs::read_dir(&releases).ok()? {
         let entry = entry.ok()?;
         let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-        if is_codex_release(&entry.file_name(), &metadata, &releases)
+        if (layout.is_release)(&entry.file_name(), &metadata, &releases)
             && !keep.contains(&entry.file_name())
             && release_is_idle(&entry.path())
         {
@@ -1082,17 +1458,16 @@ fn scan_codex_daemon_at(
         return None;
     }
     Some(DevCache {
-        name,
+        name: layout.name,
         size,
         needs_redownload: false,
         note: "superseded releases",
         roots: roots.clone(),
         action_roots: vec![releases.clone()],
         measured: Some(vec![snapshot]),
-        codex_daemon: Some(CodexDaemonState {
+        releases: Some(ReleaseState {
+            layout,
             lock,
-            lock_path,
-            lock_identity: file_identity(&lock_metadata),
             root_identity: file_identity(&std::fs::symlink_metadata(&root).ok()?),
             releases_identity: file_identity(&std::fs::symlink_metadata(&releases).ok()?),
             keep,
@@ -1132,7 +1507,7 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
                     action_roots: roots.clone(),
                     roots,
                     measured: None,
-                    codex_daemon: None,
+                    releases: None,
                 });
             }
         } else {
@@ -1198,6 +1573,9 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     if let Some(c) = scan_paths("pnpm", pnpm_store_paths(), "store prune", false, warnings) {
         out.push(c);
     }
+    if let Some(c) = scan_aube(warnings) {
+        out.push(c);
+    }
     if let Some(c) = scan_paths("deno", deno_dir_paths(), "safe", false, warnings) {
         out.push(c);
     }
@@ -1219,8 +1597,27 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     ) {
         out.push(c);
     }
-    if let Some(c) = scan_codex_daemon_at(
+    if let Some(c) = scan_releases_at(
+        &CODEX_DAEMON_RELEASES,
         codex_daemon_path(configured_path("CODEX_HOME"), home.as_deref()),
+        home.as_deref(),
+        release_is_idle,
+        warnings,
+    ) {
+        out.push(c);
+    }
+    if let Some(c) = scan_releases_at(
+        &T3_RUNTIME_VERSIONS,
+        t3_runtime_root(configured_path("T3CODE_HOME"), home.as_deref()),
+        home.as_deref(),
+        release_is_idle,
+        warnings,
+    ) {
+        out.push(c);
+    }
+    if let Some(c) = scan_releases_at(
+        &CLAUDE_VERSIONS,
+        home.as_ref().map(|path| path.join(".local/share/claude")),
         home.as_deref(),
         release_is_idle,
         warnings,
@@ -1235,6 +1632,14 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     ) {
         out.push(c);
     }
+    if let Some(c) = scan_opencode_snapshots_at(
+        xdg_data_join("opencode/snapshot"),
+        home.as_deref(),
+        SystemTime::now(),
+        warnings,
+    ) {
+        out.push(c);
+    }
 
     if let Some(c) = scan_paths_with_measure("gh", gh_cache_paths(), "safe", false, false, warnings)
     {
@@ -1243,6 +1648,9 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
     if let Some(c) =
         scan_paths_with_measure("mise", mise_cache_paths(), "safe", false, true, warnings)
     {
+        out.push(c);
+    }
+    if let Some(c) = scan_mise_prunable(warnings) {
         out.push(c);
     }
 
@@ -1348,7 +1756,7 @@ fn scan_all_with_warnings(deep: bool, warnings: &mut ScopeWarnings) -> Vec<DevCa
                     action_roots: roots.clone(),
                     roots,
                     measured: None,
-                    codex_daemon: None,
+                    releases: None,
                 });
             }
         } else {
@@ -1599,8 +2007,24 @@ fn clean_codex_marketplace_staging_at(
     })
 }
 
-fn clean_codex_daemon(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
-    let Some(state) = c.codex_daemon.take() else {
+fn clean_opencode_snapshots(
+    c: &mut DevCache,
+    now: SystemTime,
+    warnings: &mut ScopeWarnings,
+) -> u64 {
+    clean_scanned_selected(c, warnings, |repo, metadata| {
+        prunable_opencode_snapshot(repo, metadata, now)
+            // opencode drives each snapshot repository with `git --git-dir <repo>`.
+            && utils::process_running(&utils::ProcessMatcher {
+                names: &[],
+                argv: &[],
+                under: &[repo.to_path_buf()],
+            }) == Some(false)
+    })
+}
+
+fn clean_releases(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
+    let Some(state) = c.releases.take() else {
         warnings.report(c.name);
         return 0;
     };
@@ -1618,31 +2042,37 @@ fn clean_codex_daemon(c: &mut DevCache, warnings: &mut ScopeWarnings) -> u64 {
     }
     let root = &c.roots[0];
     let releases = &c.roots[1];
+    let layout = state.layout;
+    let lock_unchanged = state.lock.as_ref().is_none_or(|lock| {
+        !path_entry_exists(&root.join("install.lock.d"))
+            && std::fs::symlink_metadata(&lock.path)
+                .is_ok_and(|metadata| file_identity(&metadata) == lock.identity)
+            && lock
+                .file
+                .metadata()
+                .is_ok_and(|metadata| file_identity(&metadata) == lock.identity)
+    });
     let unchanged = c.action_roots == [releases.clone()]
         && snapshot.root() == releases
         && snapshot.bytes() == c.size
-        && !path_entry_exists(&root.join("install.lock.d"))
+        && lock_unchanged
         && std::fs::symlink_metadata(root)
             .is_ok_and(|metadata| file_identity(&metadata) == state.root_identity)
         && std::fs::symlink_metadata(releases)
             .is_ok_and(|metadata| file_identity(&metadata) == state.releases_identity)
-        && std::fs::symlink_metadata(&state.lock_path)
-            .is_ok_and(|metadata| file_identity(&metadata) == state.lock_identity)
-        && state
-            .lock
-            .metadata()
-            .is_ok_and(|metadata| file_identity(&metadata) == state.lock_identity)
-        && codex_daemon_keep_set(root, releases).is_some_and(|keep| keep == state.keep)
+        && (layout.keep_set)(root, releases).is_some_and(|keep| keep == state.keep)
         && state.candidates.iter().all(|(path, identity)| {
             std::fs::symlink_metadata(path).is_ok_and(|metadata| {
-                metadata.is_dir()
-                    && !metadata.file_type().is_symlink()
-                    && file_identity(&metadata) == *identity
-                    && is_codex_release(path.file_name().unwrap_or_default(), &metadata, releases)
+                file_identity(&metadata) == *identity
+                    && (layout.is_release)(
+                        path.file_name().unwrap_or_default(),
+                        &metadata,
+                        releases,
+                    )
             }) && (state.release_is_idle)(path)
         });
     if !unchanged {
-        utils::skip("codex daemon releases changed or are in use — skipped");
+        utils::skip(&format!("{} changed or are in use — skipped", c.name));
         return 0;
     }
     snapshot.remove()
@@ -1779,7 +2209,7 @@ fn clean_one_with_process_check(
     }
 
     match c.name {
-        "codex daemon releases" => clean_codex_daemon(c, warnings),
+        _ if c.releases.is_some() => clean_releases(c, warnings),
         "codex marketplace staging" => clean_codex_marketplace_staging_at(
             c,
             SystemTime::now(),
@@ -1804,6 +2234,33 @@ fn clean_one_with_process_check(
         | "mise"
         | "maven (.m2)" => clean_scanned(c, warnings),
 
+        "opencode snapshots" => clean_opencode_snapshots(c, SystemTime::now(), warnings),
+        "mise unused versions" => bytes_freed_if_command_ran(
+            c,
+            run_scoped_command_user(
+                c,
+                mise_prunable_paths,
+                "mise",
+                &["prune", "--tools"],
+                &[("MISE_YES", Path::new("1"))],
+                warnings,
+            ),
+        ),
+        "aube" => {
+            let before = bytes_remaining(c);
+            if run_scoped_command_user(
+                c,
+                aube_store_paths,
+                "aube",
+                &["store", "prune"],
+                &[],
+                warnings,
+            ) {
+                before.saturating_sub(bytes_remaining(c))
+            } else {
+                0
+            }
+        }
         "npm cache verify" => {
             let before = bytes_remaining(c);
             if run_scoped_command_user(
@@ -2119,7 +2576,8 @@ mod tests {
         }
 
         fn scan(&self) -> Option<DevCache> {
-            scan_codex_daemon_at(
+            scan_releases_at(
+                &CODEX_DAEMON_RELEASES,
                 Some(self.root.clone()),
                 Some(&self.home),
                 fixture_release_is_idle,
@@ -3191,7 +3649,8 @@ fi
             cmdline.split(|byte| *byte == 0).next(),
             Some(argv0.as_os_str().as_bytes())
         );
-        assert!(scan_codex_daemon_at(
+        assert!(scan_releases_at(
+            &CODEX_DAEMON_RELEASES,
             Some(fixture.root.clone()),
             Some(&fixture.home),
             release_is_idle,
@@ -3288,6 +3747,229 @@ fi
         }
     }
 
+    fn release_fixture_base(label: &str) -> PathBuf {
+        let id = NEXT_FIXTURE_ID.fetch_add(1, Ordering::Relaxed);
+        let base = PathBuf::from("/tmp/opencode").join(format!(
+            "oxiclean_{label}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("home")).unwrap();
+        base
+    }
+
+    fn set_modified(path: &Path, modified: SystemTime) {
+        File::open(path)
+            .unwrap()
+            .set_times(fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+    }
+
+    #[test]
+    fn test_t3_runtime_keeps_versions_named_by_service_state() {
+        let base = release_fixture_base("t3_runtime");
+        let home = base.join("home");
+        let root = home.join(".t3/runtime");
+        let versions = root.join("versions");
+        for version in ["0.1.0", "0.1.5", "0.1.6", "0.2.0", "incomplete"] {
+            fs::create_dir_all(versions.join(version)).unwrap();
+            fs::write(versions.join(version).join("t3"), b"x").unwrap();
+            if version != "incomplete" {
+                fs::write(versions.join(version).join(".install-complete"), b"").unwrap();
+            }
+        }
+        fs::write(
+            root.join("service-state.json"),
+            r#"{"protocol":3,"activeVersion":"0.1.6","pending":{"targetVersion":"0.2.0"}}"#,
+        )
+        .unwrap();
+        let scan = || {
+            scan_releases_at(
+                &T3_RUNTIME_VERSIONS,
+                Some(root.clone()),
+                Some(&home),
+                fixture_release_is_idle,
+                &mut ScopeWarnings::new(false),
+            )
+        };
+
+        let mut cache = scan().expect("superseded t3 versions are eligible");
+        assert_eq!(cache.size, 2);
+        assert_eq!(
+            clean_one(&mut cache, false, false, &mut ScopeWarnings::new(false)),
+            2
+        );
+        for removed in ["0.1.0", "0.1.5"] {
+            assert!(!versions.join(removed).exists(), "kept {removed}");
+        }
+        for kept in ["0.1.6", "0.2.0", "incomplete"] {
+            assert!(versions.join(kept).exists(), "removed {kept}");
+        }
+
+        fs::create_dir_all(versions.join("0.0.9")).unwrap();
+        fs::write(versions.join("0.0.9/.install-complete"), b"").unwrap();
+        fs::write(root.join("service-state.json"), r#"{"protocol":3}"#).unwrap();
+        assert!(scan().is_none(), "accepted state without an active version");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_claude_keeps_selected_locked_and_newer_versions() {
+        use std::os::unix::fs::symlink;
+
+        let base = release_fixture_base("claude_versions");
+        let home = base.join("home");
+        let root = home.join(".local/share/claude");
+        let versions = root.join("versions");
+        let locks = home.join(".local/state/claude/locks");
+        fs::create_dir_all(&versions).unwrap();
+        fs::create_dir_all(&locks).unwrap();
+        fs::create_dir_all(home.join(".local/bin")).unwrap();
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = SystemTime::now();
+        for (version, age_days) in [("1.0.0", 4), ("1.0.1", 3), ("1.0.2", 2), ("1.0.3", 1)] {
+            let path = versions.join(version);
+            fs::write(&path, b"x").unwrap();
+            fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+            set_modified(&path, now - day * age_days);
+        }
+        fs::write(versions.join("notes"), b"not a release").unwrap();
+        fs::write(locks.join("1.0.0#4242.lock"), b"").unwrap();
+        let launcher = home.join(".local/bin/claude");
+        symlink(versions.join("1.0.2"), &launcher).unwrap();
+        let scan = || {
+            scan_releases_at(
+                &CLAUDE_VERSIONS,
+                Some(root.clone()),
+                Some(&home),
+                fixture_release_is_idle,
+                &mut ScopeWarnings::new(false),
+            )
+        };
+
+        let mut cache = scan().expect("1.0.1 is superseded and unlocked");
+        assert_eq!(cache.size, 1);
+        assert_eq!(
+            clean_one(&mut cache, false, false, &mut ScopeWarnings::new(false)),
+            1
+        );
+        assert!(!versions.join("1.0.1").exists());
+        for kept in ["1.0.0", "1.0.2", "1.0.3", "notes"] {
+            assert!(versions.join(kept).exists(), "removed {kept}");
+        }
+
+        fs::remove_file(&launcher).unwrap();
+        fs::write(versions.join("0.9.0"), b"x").unwrap();
+        fs::set_permissions(
+            versions.join("0.9.0"),
+            std::fs::Permissions::from_mode(0o755),
+        )
+        .unwrap();
+        assert!(scan().is_none(), "pruned without a selected version");
+        let _ = fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn test_parse_mise_prunable_install_paths() {
+        assert_eq!(
+            parse_mise_prunable(
+                r#"{"zig":[{"version":"0.16.0","install_path":"/h/.local/share/mise/installs/zig/0.16.0","installed":true,"active":false}],
+                    "node":[{"version":"20","install_path":"/h/node/20","installed":false,"active":false}]}"#
+            ),
+            Some(vec![PathBuf::from(
+                "/h/.local/share/mise/installs/zig/0.16.0"
+            )])
+        );
+        assert_eq!(parse_mise_prunable("{}"), Some(Vec::new()));
+        assert!(
+            parse_mise_prunable(r#"{"zig":[{"install_path":"zig","installed":true}]}"#).is_none()
+        );
+        assert!(parse_mise_prunable("mise ERROR").is_none());
+    }
+
+    #[test]
+    fn test_parse_aube_prune_plan_keeps_store_trees_and_reclaimable_bytes() {
+        let plan = parse_aube_prune_plan(
+            r#"{"schemaVersion":1,"dryRun":true,
+                "mutationRoots":[
+                    {"kind":"store","path":"/h/.local/share/aube/store/v1"},
+                    {"kind":"contentStore","path":"/h/.local/share/aube/store/v1/files"},
+                    {"kind":"globalVirtualStore","path":"/h/.cache/aube/virtual-store/v1"},
+                    {"kind":"maintenanceLock","path":"/h/.local/share/aube/store/v1/.maintenance.lock"}],
+                "reclaimableBytesUpperBound":75966592,"warnings":[]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            plan.roots,
+            [
+                PathBuf::from("/h/.local/share/aube/store/v1"),
+                PathBuf::from("/h/.cache/aube/virtual-store/v1"),
+            ]
+        );
+        assert_eq!(plan.reclaimable, 75_966_592);
+        assert!(parse_aube_prune_plan(
+            r#"{"schemaVersion":2,"mutationRoots":[],"reclaimableBytesUpperBound":0}"#
+        )
+        .is_none());
+    }
+
+    #[test]
+    fn test_opencode_snapshots_prune_orphaned_and_idle_repositories_only() {
+        let base = release_fixture_base("opencode_snapshots");
+        let home = base.join("home");
+        let snapshot = base.join("data/opencode/snapshot");
+        let live = base.join("live");
+        fs::create_dir_all(&live).unwrap();
+        let now = SystemTime::now();
+        let repo = |project: &str, name: &str, worktree: Option<&Path>, age: Duration| {
+            let path = snapshot.join(project).join(name);
+            fs::create_dir_all(path.join("objects")).unwrap();
+            fs::write(path.join("index"), b"index").unwrap();
+            fs::write(path.join("HEAD"), b"ref: refs/heads/main\n").unwrap();
+            if let Some(worktree) = worktree {
+                fs::write(
+                    path.join("config"),
+                    format!(
+                        "[core]\n\tbare = false\n\tworktree = {}\n",
+                        worktree.display()
+                    ),
+                )
+                .unwrap();
+            }
+            for entry in ["index", "HEAD", ""] {
+                set_modified(&path.join(entry), now - age);
+            }
+            path
+        };
+        let fresh = Duration::from_secs(60);
+        let idle = Duration::from_secs(40 * 24 * 60 * 60);
+        let orphan = repo("p1", "orphan", Some(&base.join("missing")), fresh);
+        let active = repo("p1", "active", Some(&live), fresh);
+        let stale = repo("p2", "stale", Some(&live), idle);
+        let unknown = repo("p3", "unknown", None, idle);
+
+        let mut cache = scan_opencode_snapshots_at(
+            Some(snapshot.clone()),
+            Some(&home),
+            now,
+            &mut ScopeWarnings::new(false),
+        )
+        .expect("orphaned and idle snapshots are eligible");
+        assert_eq!(
+            cache.action_roots,
+            [snapshot.join("p1"), snapshot.join("p2")]
+        );
+        let size = cache.size;
+        assert_eq!(
+            clean_one(&mut cache, false, false, &mut ScopeWarnings::new(false)),
+            size
+        );
+        assert!(!orphan.exists() && !stale.exists());
+        assert!(active.exists() && unknown.exists());
+        let _ = fs::remove_dir_all(base);
+    }
+
     // ── cleanable_size: --deep gating ───────────────────
 
     #[test]
@@ -3301,7 +3983,7 @@ fi
                 roots: vec![],
                 action_roots: vec![],
                 measured: None,
-                codex_daemon: None,
+                releases: None,
             },
             DevCache {
                 name: "redl",
@@ -3311,7 +3993,7 @@ fi
                 roots: vec![],
                 action_roots: vec![],
                 measured: None,
-                codex_daemon: None,
+                releases: None,
             },
         ];
         assert_eq!(cleanable_size(&caches, false), 100);
@@ -4264,7 +4946,7 @@ fi
             roots: vec![cache.clone()],
             action_roots: vec![cache],
             measured: None,
-            codex_daemon: None,
+            releases: None,
         };
 
         assert!(!run_preflighted_commands(

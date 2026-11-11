@@ -642,7 +642,7 @@ fn fake_mise(root: &Path) -> PathBuf {
     let mise = bin.join("mise");
     fs::write(
         &mise,
-        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$MISE_LOG\"\n[ \"$*\" = 'cache path' ] || exit 8\n[ \"${MISE_FAKE_FAIL:-0}\" = 1 ] && exit 7\nprintf '%s' \"$MISE_FAKE_OUTPUT\"\n",
+        "#!/bin/sh\n[ \"$*\" = 'ls --prunable --json' ] && { printf '%s' \"${MISE_FAKE_PRUNABLE:-}\"; exit 0; }\nprintf '%s\\n' \"$*\" >> \"$MISE_LOG\"\ncase \"$*\" in 'prune --tools') /bin/rm -rf \"$MISE_FAKE_PRUNE_DIR\"; exit 0 ;; 'cache path') ;; *) exit 8 ;; esac\n[ \"${MISE_FAKE_FAIL:-0}\" = 1 ] && exit 7\nprintf '%s' \"$MISE_FAKE_OUTPUT\"\n",
     )
     .unwrap();
     fs::set_permissions(&mise, fs::Permissions::from_mode(0o755)).unwrap();
@@ -1135,6 +1135,43 @@ fn test_mise_cache_precedence_and_shallow_cleanup_preserve_state() {
     assert!(output.status.success(), "{output:?}");
     assert!(!xdg_entry.exists(), "missing mise did not use XDG fallback");
     assert!(xdg_cache.exists(), "XDG mise cache root was removed");
+    fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn test_mise_unused_versions_are_pruned_by_mise_outside_dry_run() {
+    let _lock = MISE_TEST.lock().unwrap();
+    let root = temp_root("mise_prune");
+    let unused = root.join("home/.local/share/mise/installs/zig/0.16.0");
+    fs::create_dir_all(&unused).unwrap();
+    fs::write(unused.join("zig"), b"fixture").unwrap();
+    let prunable = format!(
+        r#"{{"zig":[{{"version":"0.16.0","install_path":"{}","installed":true,"active":false}}]}}"#,
+        unused.display()
+    );
+    let bin = fake_mise(&root);
+    let command = |args: &[&str]| {
+        mise_dev_command(&root, &bin)
+            .env("MISE_FAKE_OUTPUT", root.join("home/mise-cache"))
+            .env("MISE_FAKE_PRUNABLE", &prunable)
+            .env("MISE_FAKE_PRUNE_DIR", &unused)
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let dry_run = command(&["--dev", "--dry-run"]);
+    assert!(dry_run.status.success(), "{dry_run:?}");
+    assert!(String::from_utf8_lossy(&dry_run.stdout).contains("mise unused versions"));
+    assert!(unused.exists());
+
+    let clean = command(&["--dev", "--yes"]);
+    assert!(clean.status.success(), "{clean:?}");
+    assert!(!unused.exists(), "mise prune was not run");
+    assert!(fs::read_to_string(root.join("mise.log"))
+        .unwrap()
+        .lines()
+        .any(|line| line == "prune --tools"));
     fs::remove_dir_all(root).unwrap();
 }
 
