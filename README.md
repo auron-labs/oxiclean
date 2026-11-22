@@ -105,9 +105,7 @@ Project cleanup recognizes build markers for Cargo, Node, Python, .NET,
 Composer, Gradle, Terragrunt, Dart, Zig, Swift, CMake, and Meson. It checks
 staleness, ownership, Git tracking, generated shape, and mount boundaries.
 Artifacts in a clean linked Git worktree whose commit is already on the
-default branch are removed regardless of age. When `cargo-sweep` is installed,
-it also trims build output older than the age threshold inside Rust target
-directories that are still in use.
+default branch are removed regardless of age.
 Uncertain candidates are preserved and an incomplete scan exits with failure.
 This operation never escalates privileges. Read the
 [project cleanup contract](docs/projects-cleanup.md) before enabling it.

@@ -1373,62 +1373,6 @@ fn is_merged_worktree(directory: &Path) -> bool {
             .is_some_and(|status| status.is_empty())
 }
 
-/// `cargo-sweep` keeps running past long builds of large workspaces.
-const CARGO_SWEEP_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum CargoSweep {
-    NotInstalled,
-    Failed,
-    /// Bytes cargo-sweep reported as removed (or removable in a dry run).
-    Swept(u64),
-}
-
-/// Trim build output older than the threshold inside Cargo target directories
-/// that are still in use, through `cargo-sweep` when it is installed.
-pub fn sweep_cargo_targets(root: &Path, min_age_days: u64, dry_run: bool) -> CargoSweep {
-    if !crate::utils::which("cargo-sweep") {
-        return CargoSweep::NotInstalled;
-    }
-    let Some(root) = root.to_str() else {
-        return CargoSweep::Failed;
-    };
-    let days = min_age_days.to_string();
-    // `--hidden` reaches projects under dot-directories such as `.worktrees`.
-    let mut args = vec!["sweep", "--recursive", "--hidden", "--time", &days];
-    if dry_run {
-        args.push("--dry-run");
-    }
-    args.push(root);
-    match crate::utils::capture_user("cargo-sweep", &args, CARGO_SWEEP_TIMEOUT) {
-        Some(output) => CargoSweep::Swept(parse_cargo_sweep_bytes(&output)),
-        None => CargoSweep::Failed,
-    }
-}
-
-/// Sum cargo-sweep's per-target lines, e.g. `[INFO] Cleaned 1.50 GiB from "…"`.
-fn parse_cargo_sweep_bytes(output: &str) -> u64 {
-    output
-        .lines()
-        .filter_map(|line| {
-            let (_, rest) = line
-                .split_once("Would clean: ")
-                .or_else(|| line.split_once("Cleaned "))?;
-            let (amount, _) = rest.split_once(" from ")?;
-            if amount == "nothing" {
-                return Some(0);
-            }
-            let (number, unit) = amount.split_once(' ')?;
-            let exponent = ["B", "KiB", "MiB", "GiB", "TiB"]
-                .iter()
-                .position(|known| *known == unit)?;
-            let number = number.parse::<f64>().ok()?;
-            (number.is_finite() && number >= 0.0)
-                .then(|| (number * 1024f64.powi(exponent as i32)).round() as u64)
-        })
-        .sum()
-}
-
 fn vcs_admin_present(path: &Path, project_marker: Option<&Path>) -> Option<bool> {
     // Do not let unrelated VCS markers in an ancestor of the temp root affect
     // this project. A discovered candidate supplies its project boundary;
@@ -3972,22 +3916,5 @@ mod tests {
         assert_eq!(outcome("dirty"), (CandidateStatus::Recent, false));
         assert_eq!(outcome("fresh"), (CandidateStatus::Recent, false));
         let _ = fs::remove_dir_all(root);
-    }
-
-    #[test]
-    fn cargo_sweep_output_is_summed_per_target() {
-        let output = "[INFO] Searching recursively for Rust project folders\n\
-            [INFO] Cleaned 1.50 GiB from \"/a/target\"\n\
-            [INFO] Cleaned nothing from \"/b/target\"\n\
-            [INFO] Total amount: 1.50 GiB\n";
-        assert_eq!(parse_cargo_sweep_bytes(output), 1_610_612_736);
-        assert_eq!(
-            parse_cargo_sweep_bytes("[INFO] Would clean: 2.00 KiB from \"/a/target\""),
-            2048
-        );
-        assert_eq!(
-            parse_cargo_sweep_bytes("[ERROR] Failed to clean \"/a/target\""),
-            0
-        );
     }
 }

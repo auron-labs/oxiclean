@@ -613,21 +613,6 @@ fn main() {
         }
         record("projects", bytes, &mut total_freed, &mut results);
         projects_report = Some(report);
-
-        match projects::sweep_cargo_targets(root, cli.projects_min_age, cli.dry_run) {
-            projects::CargoSweep::Swept(bytes) => {
-                let verb = if cli.dry_run { "would trim" } else { "trimmed" };
-                utils::success(&format!(
-                    "cargo-sweep {verb} {} of stale build output in active Rust targets",
-                    utils::format_size(bytes)
-                ));
-                record("cargo_sweep", bytes, &mut total_freed, &mut results);
-            }
-            projects::CargoSweep::Failed => utils::warning("cargo-sweep failed or timed out"),
-            projects::CargoSweep::NotInstalled => utils::info(
-                "Install cargo-sweep to also trim stale build output inside active Rust targets",
-            ),
-        }
     }
 
     // ── Summary ──
