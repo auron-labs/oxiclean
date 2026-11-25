@@ -1,0 +1,637 @@
+//! Measured directory removal and the file-identity type used to detect that a
+//! path was swapped between scanning and acting on it.
+
+use std::ffi::OsStr;
+use std::fs::{self, Metadata};
+use std::io;
+use std::os::unix::fs::MetadataExt;
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
+
+use rustix::fs::{FileType, Stat};
+
+/// Whether something last touched at `latest` is at least `threshold` old at
+/// `now`. A timestamp in the future is never stale.
+pub(crate) fn is_stale(now: SystemTime, latest: SystemTime, threshold: Duration) -> bool {
+    now.duration_since(latest).is_ok_and(|age| age >= threshold)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FileKind {
+    Directory,
+    Symlink,
+    File,
+    Other,
+}
+
+/// What a path pointed at when it was inspected: kind plus device/inode, taken
+/// without following symlinks. Two identities are equal only if the path still
+/// names the same filesystem object.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileIdentity {
+    kind: FileKind,
+    device: u64,
+    inode: u64,
+}
+
+impl FileIdentity {
+    pub(crate) fn from_metadata(metadata: &Metadata) -> Self {
+        let kind = if metadata.file_type().is_symlink() {
+            FileKind::Symlink
+        } else if metadata.is_dir() {
+            FileKind::Directory
+        } else if metadata.is_file() {
+            FileKind::File
+        } else {
+            FileKind::Other
+        };
+        Self {
+            kind,
+            device: metadata.dev(),
+            inode: metadata.ino(),
+        }
+    }
+
+    /// The same, from an `fstatat`-style result.
+    pub(crate) fn from_stat(stat: &Stat) -> Self {
+        let kind = match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Symlink => FileKind::Symlink,
+            FileType::Directory => FileKind::Directory,
+            FileType::RegularFile => FileKind::File,
+            _ => FileKind::Other,
+        };
+        Self {
+            kind,
+            device: stat.st_dev,
+            inode: stat.st_ino,
+        }
+    }
+
+    /// Whether `current` is this same object, and it is a regular file.
+    pub(crate) fn is_same_file(&self, current: &Self) -> bool {
+        self.kind == FileKind::File && self == current
+    }
+
+    /// Whether `current` is this same object, and it is a directory.
+    pub(crate) fn is_same_directory(&self, current: &Self) -> bool {
+        self.kind == FileKind::Directory && self == current
+    }
+
+    /// Whether `path` still names this object. An unreadable path does not.
+    pub(crate) fn is_at(&self, path: &Path) -> bool {
+        fs::symlink_metadata(path).is_ok_and(|metadata| Self::from_metadata(&metadata) == *self)
+    }
+}
+
+/// A [`FileIdentity`] plus the fields that change when the object is modified
+/// or re-owned: any difference between two stamps means the object was touched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FileStamp {
+    identity: FileIdentity,
+    ctime: i64,
+    ctime_nsec: i64,
+    mode: u32,
+    uid: u32,
+}
+
+impl From<&Metadata> for FileStamp {
+    fn from(metadata: &Metadata) -> Self {
+        Self {
+            identity: FileIdentity::from_metadata(metadata),
+            ctime: metadata.ctime(),
+            ctime_nsec: metadata.ctime_nsec(),
+            mode: metadata.mode(),
+            uid: metadata.uid(),
+        }
+    }
+}
+
+/// Bytes in the tree below the directory `root`. A symlink counts as its own
+/// length and is never followed, so the figure matches what removing the tree
+/// frees. With `lenient`, unreadable directories and entries are skipped
+/// instead of failing the walk. Iterative so a deep tree cannot overflow the
+/// stack.
+fn tree_bytes(root: &Path, lenient: bool) -> io::Result<u64> {
+    let mut total = 0u64;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Some(entries) = tolerate(fs::read_dir(&dir), lenient)? else {
+            continue;
+        };
+        for entry in entries {
+            let Some(entry) = tolerate(entry, lenient)? else {
+                continue;
+            };
+            // `DirEntry::metadata` is an lstat: it describes a link, never its
+            // target, and reuses the type the directory read already produced
+            // instead of re-statting the path (this walks `~/.cache`).
+            let Some(metadata) = tolerate(entry.metadata(), lenient)? else {
+                continue;
+            };
+            if metadata.is_dir() {
+                stack.push(entry.path());
+            } else {
+                total = total.saturating_add(metadata.len());
+            }
+        }
+    }
+    Ok(total)
+}
+
+fn tolerate<T>(result: io::Result<T>, lenient: bool) -> io::Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(_) if lenient => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Size of `path` in bytes: the tree below a directory (see [`tree_bytes`]),
+/// else the length of the file or link itself. Unreadable entries count as 0.
+pub(crate) fn dir_size(path: &Path) -> u64 {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => tree_bytes(path, true).unwrap_or(0),
+        Ok(metadata) => metadata.len(),
+        Err(_) => 0,
+    }
+}
+
+/// Remove everything inside `path`, keeping `path` itself, skipping entries
+/// that cannot be read or removed. Returns the bytes actually removed.
+pub(crate) fn rm_contents(path: &Path) -> u64 {
+    MeasuredContents::scan_selected_lenient(path, |_, _| true).map_or(0, MeasuredContents::remove)
+}
+
+/// A snapshot of the immediate children of a validated directory. Scan and
+/// removal must use the same root; this is not a substitute for validating an
+/// environment-derived cache root. Bytes are scan-time logical lengths, not a
+/// claim of exact space reclaimed under concurrent modification.
+pub(crate) struct MeasuredContents {
+    root: PathBuf,
+    root_identity: FileIdentity,
+    entries: Vec<MeasuredEntry>,
+    bytes: u64,
+    /// Whether unreadable entries were tolerated at scan time; removal then
+    /// measures what a failed directory removal left behind the same way.
+    lenient: bool,
+}
+
+struct MeasuredEntry {
+    path: PathBuf,
+    bytes: u64,
+    identity: FileIdentity,
+}
+
+/// A pure accounting rule: never credit an entry absent at removal time or one
+/// whose identity cannot be established. A failed directory removal can credit
+/// only the observed difference from its scan-time snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RemovalObservation {
+    Removed,
+    Partial { remaining_bytes: u64 },
+    Missing,
+    Changed,
+    Unknown,
+}
+
+fn credited_bytes(recorded: u64, observation: RemovalObservation) -> u64 {
+    match observation {
+        RemovalObservation::Removed => recorded,
+        RemovalObservation::Partial { remaining_bytes } => recorded.saturating_sub(remaining_bytes),
+        RemovalObservation::Missing | RemovalObservation::Changed | RemovalObservation::Unknown => {
+            0
+        }
+    }
+}
+
+impl MeasuredContents {
+    /// Take a complete scan or fail without a usable manifest. The root must
+    /// be a real directory; callers retain responsibility for root validation.
+    pub(crate) fn scan(root: &Path) -> io::Result<Self> {
+        Self::scan_selected(root, |_, _| true)
+    }
+
+    /// Take a complete scan of selected direct children or fail without a
+    /// usable manifest. Selection receives each child's no-follow metadata.
+    pub(crate) fn scan_selected(
+        root: &Path,
+        select: impl Fn(&OsStr, &Metadata) -> bool,
+    ) -> io::Result<Self> {
+        Self::scan_with(root, false, select)
+    }
+
+    /// Like [`Self::scan_selected`], but entries that cannot be read are left
+    /// out of the manifest (and unreadable subtrees measured as far as they
+    /// can be read) instead of failing the scan. For trees such as `~/.cache`
+    /// where one foreign-owned entry must not block cleaning the rest. Only
+    /// the root itself must be readable.
+    pub(crate) fn scan_selected_lenient(
+        root: &Path,
+        select: impl Fn(&OsStr, &Metadata) -> bool,
+    ) -> io::Result<Self> {
+        Self::scan_with(root, true, select)
+    }
+
+    fn scan_with(
+        root: &Path,
+        lenient: bool,
+        select: impl Fn(&OsStr, &Metadata) -> bool,
+    ) -> io::Result<Self> {
+        let metadata = fs::symlink_metadata(root)?;
+        if !metadata.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "measured root must be a real directory",
+            ));
+        }
+        let root_identity = FileIdentity::from_metadata(&metadata);
+        let mut entries = Vec::new();
+        let mut bytes = 0u64;
+        for entry in fs::read_dir(root)? {
+            let Some(entry) = tolerate(entry, lenient)? else {
+                continue;
+            };
+            let path = entry.path();
+            let Some(metadata) = tolerate(fs::symlink_metadata(&path), lenient)? else {
+                continue;
+            };
+            if !select(&entry.file_name(), &metadata) {
+                continue;
+            }
+            let identity = FileIdentity::from_metadata(&metadata);
+            let size = if identity.kind == FileKind::Directory {
+                tree_bytes(&path, lenient)?
+            } else {
+                metadata.len()
+            };
+            bytes = bytes.checked_add(size).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "measured size overflow")
+            })?;
+            entries.push(MeasuredEntry {
+                path,
+                bytes: size,
+                identity,
+            });
+        }
+        Ok(Self {
+            root: root.to_path_buf(),
+            root_identity,
+            entries,
+            bytes,
+            lenient,
+        })
+    }
+
+    /// Scan-time bytes, including link lengths (but not linked targets).
+    pub(crate) fn bytes(&self) -> u64 {
+        self.bytes
+    }
+
+    /// Remove matching entries only. Successful removals use recorded bytes
+    /// without a second recursive walk; failed directory removals are rescanned
+    /// only when the same directory remains and can be observed completely.
+    pub(crate) fn remove(self) -> u64 {
+        self.remove_selected(|_, _| true)
+    }
+
+    /// Remove matching entries accepted by a final no-follow metadata check.
+    pub(crate) fn remove_selected(self, mut remove: impl FnMut(&Path, &Metadata) -> bool) -> u64 {
+        let mut freed = 0u64;
+        for entry in self.entries {
+            if !self.root_identity.is_at(&self.root) {
+                break;
+            }
+            let observation = match fs::symlink_metadata(&entry.path) {
+                Ok(metadata)
+                    if FileIdentity::from_metadata(&metadata) == entry.identity
+                        && remove(&entry.path, &metadata) =>
+                {
+                    let result = if entry.identity.kind == FileKind::Directory {
+                        fs::remove_dir_all(&entry.path)
+                    } else {
+                        fs::remove_file(&entry.path)
+                    };
+                    if result.is_ok() {
+                        RemovalObservation::Removed
+                    } else if entry.identity.kind == FileKind::Directory
+                        && self.root_identity.is_at(&self.root)
+                        && entry.identity.is_at(&entry.path)
+                    {
+                        match tree_bytes(&entry.path, self.lenient) {
+                            Ok(remaining_bytes) => RemovalObservation::Partial { remaining_bytes },
+                            Err(_) => RemovalObservation::Unknown,
+                        }
+                    } else {
+                        RemovalObservation::Unknown
+                    }
+                }
+                Ok(_) => RemovalObservation::Changed,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    RemovalObservation::Missing
+                }
+                Err(_) => RemovalObservation::Unknown,
+            };
+            freed = freed.saturating_add(credited_bytes(entry.bytes, observation));
+        }
+        freed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn fixture() -> (TempDir, PathBuf) {
+        let base = tempfile::tempdir().unwrap();
+        let root = base.path().join("root");
+        fs::create_dir(&root).unwrap();
+        (base, root)
+    }
+
+    #[test]
+    fn test_file_identity_detects_a_replaced_path_and_does_not_follow_links() {
+        use std::os::unix::fs::symlink;
+        let (base, root) = fixture();
+        let identity = FileIdentity::from_metadata(&fs::symlink_metadata(&root).unwrap());
+        assert_eq!(identity.kind, FileKind::Directory);
+        assert!(identity.is_at(&root));
+
+        fs::rename(&root, base.path().join("moved")).unwrap();
+        fs::create_dir(&root).unwrap();
+        assert!(!identity.is_at(&root), "a new directory is a new identity");
+        assert!(identity.is_at(&base.path().join("moved")));
+
+        let link = base.path().join("link");
+        symlink(base.path().join("moved"), &link).unwrap();
+        assert!(
+            !identity.is_at(&link),
+            "a link to the object is not the object"
+        );
+        assert_eq!(
+            FileIdentity::from_metadata(&fs::symlink_metadata(&link).unwrap()).kind,
+            FileKind::Symlink
+        );
+    }
+
+    #[test]
+    fn test_file_stamp_changes_with_mode_but_identity_does_not() {
+        use std::os::unix::fs::PermissionsExt;
+        let (_base, root) = fixture();
+        let file = root.join("file");
+        fs::write(&file, b"x").unwrap();
+        let before = fs::symlink_metadata(&file).unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let after = fs::symlink_metadata(&file).unwrap();
+        assert_eq!(
+            FileIdentity::from_metadata(&before),
+            FileIdentity::from_metadata(&after)
+        );
+        assert_ne!(FileStamp::from(&before), FileStamp::from(&after));
+    }
+
+    #[test]
+    fn test_dir_size_nonexistent() {
+        let base = tempfile::tempdir().unwrap();
+        assert_eq!(dir_size(&base.path().join("missing")), 0);
+    }
+
+    #[test]
+    fn test_dir_size_and_rm() {
+        let base = tempfile::tempdir().unwrap();
+        let test_dir = base.path().to_path_buf();
+        fs::write(test_dir.join("a.txt"), "hello").unwrap();
+        fs::write(test_dir.join("b.txt"), "world!!!").unwrap();
+        let sub = test_dir.join("subdir");
+        fs::create_dir_all(&sub).unwrap();
+        fs::write(sub.join("c.txt"), "test data").unwrap();
+
+        assert_eq!(dir_size(&test_dir), 5 + 8 + 9);
+
+        let freed = rm_contents(&test_dir);
+        assert_eq!(freed, 5 + 8 + 9);
+        assert!(test_dir.exists());
+        assert_eq!(dir_size(&test_dir), 0);
+    }
+
+    #[test]
+    fn test_dir_size_and_rm_count_links_as_themselves_and_never_follow_them() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        let outside = base.path().join("outside");
+        let tree = base.path().join("tree");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(outside.join("big.bin"), vec![0u8; 100_000]).unwrap();
+        fs::write(tree.join("real.txt"), vec![0u8; 500]).unwrap();
+        fs::write(tree.join("sub/inner.txt"), vec![0u8; 300]).unwrap();
+        let links = [
+            (outside.join("big.bin"), tree.join("link_to_big")),
+            (outside.clone(), tree.join("link_to_dir")),
+            ("/nonexistent/xyz".into(), tree.join("broken")),
+        ];
+        let mut expected = 800;
+        for (target, link) in &links {
+            symlink(target, link).unwrap();
+            expected += fs::symlink_metadata(link).unwrap().len();
+        }
+
+        assert_eq!(dir_size(&tree), expected);
+        assert_eq!(rm_contents(&tree), expected);
+        assert!(tree.is_dir(), "the directory itself must survive");
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 0);
+        assert!(
+            outside.join("big.bin").is_file(),
+            "a symlink was followed and its target deleted"
+        );
+    }
+
+    #[test]
+    fn test_dir_size_of_a_symlink_is_its_own_length() {
+        use std::os::unix::fs::symlink;
+        let base = tempfile::tempdir().unwrap();
+        fs::write(base.path().join("target.bin"), vec![0u8; 50_000]).unwrap();
+        let link = base.path().join("thelink");
+        symlink(base.path().join("target.bin"), &link).unwrap();
+
+        assert_eq!(dir_size(&link), fs::symlink_metadata(&link).unwrap().len());
+        assert_eq!(dir_size(&base.path().join("target.bin")), 50_000);
+    }
+
+    #[test]
+    fn test_lenient_scan_survives_an_unreadable_entry_that_fails_a_strict_scan() {
+        if !crate::test_support::permissions_enforced() {
+            return;
+        }
+        let (_base, root) = fixture();
+        fs::write(root.join("readable"), vec![0; 10]).unwrap();
+        let locked = root.join("locked");
+        fs::create_dir(&locked).unwrap();
+        fs::write(locked.join("hidden"), vec![0; 99]).unwrap();
+        let _locked = crate::test_support::ModeGuard::set(&locked, 0o000, 0o755);
+
+        assert!(MeasuredContents::scan(&root).is_err());
+        let manifest = MeasuredContents::scan_selected_lenient(&root, |_, _| true).unwrap();
+        assert_eq!(manifest.bytes(), 10);
+        assert_eq!(manifest.remove(), 10);
+        assert!(!root.join("readable").exists());
+    }
+
+    #[test]
+    fn test_rm_contents_empty() {
+        let base = tempfile::tempdir().unwrap();
+        assert_eq!(rm_contents(base.path()), 0);
+    }
+
+    #[test]
+    fn test_measured_removal_accounting() {
+        let cases = [
+            (RemovalObservation::Removed, 100),
+            (
+                RemovalObservation::Partial {
+                    remaining_bytes: 40,
+                },
+                60,
+            ),
+            (
+                RemovalObservation::Partial {
+                    remaining_bytes: 100,
+                },
+                0,
+            ),
+            (
+                RemovalObservation::Partial {
+                    remaining_bytes: 150,
+                },
+                0,
+            ),
+            (RemovalObservation::Missing, 0),
+            (RemovalObservation::Changed, 0),
+            (RemovalObservation::Unknown, 0),
+        ];
+        for (observation, expected) in cases {
+            assert_eq!(
+                credited_bytes(100, observation),
+                expected,
+                "{observation:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_measured_contents_removes_matching_entries_without_following_links() {
+        use std::os::unix::fs::symlink;
+        let (base, root) = fixture();
+        let outside = base.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("untouched"), vec![0; 100_000]).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/data"), vec![0; 70]).unwrap();
+        symlink(&outside, root.join("nested/link")).unwrap();
+        symlink(&outside, root.join("link")).unwrap();
+        let expected = 70
+            + fs::symlink_metadata(root.join("nested/link"))
+                .unwrap()
+                .len()
+            + fs::symlink_metadata(root.join("link")).unwrap().len();
+
+        let manifest = MeasuredContents::scan(&root).unwrap();
+        assert_eq!(manifest.bytes(), expected);
+        assert_eq!(manifest.remove(), expected);
+        assert!(root.is_dir());
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert!(outside.join("untouched").exists());
+    }
+
+    #[test]
+    fn test_measured_contents_selects_direct_children_with_no_follow_metadata() {
+        use std::cell::RefCell;
+        use std::os::unix::fs::symlink;
+
+        let (base, root) = fixture();
+        let outside = base.path().join("outside");
+        fs::write(&outside, vec![0; 40]).unwrap();
+        fs::write(root.join("selected"), vec![0; 10]).unwrap();
+        fs::write(root.join("unselected"), vec![0; 20]).unwrap();
+        fs::create_dir(root.join("nested")).unwrap();
+        fs::write(root.join("nested/child"), vec![0; 30]).unwrap();
+        symlink(&outside, root.join("linked-file")).unwrap();
+
+        let observed = RefCell::new(Vec::new());
+        let manifest = MeasuredContents::scan_selected(&root, |name, metadata| {
+            observed.borrow_mut().push((
+                name.to_string_lossy().into_owned(),
+                metadata.is_file(),
+                metadata.file_type().is_symlink(),
+            ));
+            name == "selected"
+        })
+        .unwrap();
+
+        assert_eq!(manifest.bytes(), 10);
+        assert_eq!(manifest.remove(), 10);
+        assert!(!root.join("selected").exists());
+        assert!(root.join("unselected").exists());
+        assert!(root.join("nested/child").exists());
+        assert!(root.join("linked-file").is_symlink());
+        assert!(outside.exists());
+
+        let mut observed = observed.into_inner();
+        observed.sort_by(|left, right| left.0.cmp(&right.0));
+        assert_eq!(
+            observed
+                .iter()
+                .map(|entry| entry.0.as_str())
+                .collect::<Vec<_>>(),
+            ["linked-file", "nested", "selected", "unselected"]
+        );
+        let linked = observed
+            .iter()
+            .find(|entry| entry.0 == "linked-file")
+            .unwrap();
+        assert!(
+            !linked.1,
+            "symlink metadata must not describe its file target"
+        );
+        assert!(linked.2);
+    }
+
+    #[test]
+    fn test_measured_contents_skips_missing_and_replaced_entries() {
+        let (_base, root) = fixture();
+        let missing = root.join("missing");
+        let replaced = root.join("replaced");
+        let matching = root.join("matching");
+        fs::write(&missing, vec![0; 30]).unwrap();
+        fs::write(&replaced, vec![0; 40]).unwrap();
+        fs::write(&matching, vec![0; 50]).unwrap();
+        let manifest = MeasuredContents::scan(&root).unwrap();
+        fs::remove_file(&missing).unwrap();
+        fs::rename(&replaced, root.join("old")).unwrap();
+        fs::create_dir(&replaced).unwrap();
+        fs::write(replaced.join("keep"), vec![0; 100]).unwrap();
+
+        assert_eq!(manifest.remove_selected(|_, _| true), 50);
+        assert!(replaced.join("keep").exists());
+        assert!(root.join("old").exists());
+        assert!(!matching.exists());
+    }
+
+    #[test]
+    fn test_measured_contents_refuses_changed_root_and_symlink_root() {
+        use std::os::unix::fs::symlink;
+        let (base, root) = fixture();
+        fs::write(root.join("entry"), vec![0; 10]).unwrap();
+        let manifest = MeasuredContents::scan(&root).unwrap();
+        fs::rename(&root, base.path().join("original")).unwrap();
+        fs::create_dir(&root).unwrap();
+        fs::write(root.join("entry"), vec![0; 20]).unwrap();
+        assert_eq!(manifest.remove_selected(|_, _| true), 0);
+        assert!(root.join("entry").exists());
+        assert!(base.path().join("original/entry").exists());
+
+        let link = base.path().join("linked-root");
+        symlink(&root, &link).unwrap();
+        assert!(MeasuredContents::scan(&link).is_err());
+    }
+}

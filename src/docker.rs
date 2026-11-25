@@ -1,6 +1,7 @@
 use std::env;
 
-use crate::utils;
+use crate::cli::RunOptions;
+use crate::{exec, output};
 
 struct DockerTarget {
     context: Option<String>,
@@ -8,39 +9,59 @@ struct DockerTarget {
     remote_explicitly_selected: bool,
 }
 
-pub fn run(dry_run: bool, yes: bool, deep: bool) -> u64 {
-    utils::section("Docker");
-    if !utils::which("docker") {
-        utils::info("Docker is not installed — skipped");
+impl DockerTarget {
+    fn is_remote(&self) -> bool {
+        !self.host.starts_with("unix://")
+    }
+
+    /// Runs `docker <action>` pinned to the resolved context (or host), so a
+    /// later change to the environment cannot redirect it to another daemon.
+    fn docker(&self, action: &[&str]) -> Option<String> {
+        let mut args = Vec::with_capacity(action.len() + 2);
+        match &self.context {
+            Some(context) => args.extend(["--context", context.as_str()]),
+            None => args.extend(["--host", self.host.as_str()]),
+        }
+        args.extend_from_slice(action);
+        docker(&args)
+    }
+}
+
+fn docker(args: &[&str]) -> Option<String> {
+    exec::capture_user("docker", args, exec::OWNER_TIMEOUT)
+}
+
+pub(crate) fn run(opts: RunOptions) -> u64 {
+    let RunOptions {
+        dry_run, deep, yes, ..
+    } = opts;
+    output::section("Docker");
+    if !exec::which("docker") {
+        output::info("Docker is not installed — skipped");
         return 0;
     }
 
     let Some(target) = resolve_target() else {
-        utils::skip("Could not resolve the Docker target — skipped");
+        output::skip("Could not resolve the Docker target — skipped");
         return 0;
     };
     let context = target.context.as_deref().unwrap_or("DOCKER_HOST");
-    utils::info(&format!("Target: {context} ({})", target.host));
+    output::info(&format!("Target: {context} ({})", target.host));
 
-    let remote = !target.host.starts_with("unix://");
-    if remote && !target.remote_explicitly_selected {
-        utils::skip("Remote Docker target was not explicitly selected — skipped");
+    if target.is_remote() && !target.remote_explicitly_selected {
+        output::skip("Remote Docker target was not explicitly selected — skipped");
         return 0;
     }
 
-    let preview_args = docker_args(
-        target.context.as_deref(),
-        &target.host,
-        &["system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"],
-    );
-    let Some(preview) = utils::capture_user("docker", &preview_args, utils::OWNER_TIMEOUT)
+    let Some(preview) = target
+        .docker(&["system", "df", "--format", "{{.Type}}\t{{.Reclaimable}}"])
         .and_then(|output| parse_preview(&output))
     else {
-        utils::skip("Could not read Docker disk usage — skipped");
+        output::skip("Could not read Docker disk usage — skipped");
         return 0;
     };
-    utils::detail(&format!("Images reclaimable: {}", preview.0));
-    utils::detail(&format!("Build cache reclaimable: {}", preview.1));
+    output::detail(&format!("Images reclaimable: {}", preview.0));
+    output::detail(&format!("Build cache reclaimable: {}", preview.1));
 
     // Without --deep only dangling images go; --deep also removes tagged images
     // no container uses, which have to be pulled or rebuilt again.
@@ -49,7 +70,7 @@ pub fn run(dry_run: bool, yes: bool, deep: bool) -> u64 {
     } else {
         &["system", "prune", "-f"]
     };
-    utils::detail(&format!(
+    output::detail(&format!(
         "Will run docker {}, then docker volume prune -a -f",
         system_prune.join(" ")
     ));
@@ -58,44 +79,39 @@ pub fn run(dry_run: bool, yes: bool, deep: bool) -> u64 {
     } else {
         "dangling images"
     };
-    utils::warning(&format!("Removes stopped containers, unused networks, {images}, build cache, and all unused volumes including named volumes and their data"));
+    output::warning(&format!("Removes stopped containers, unused networks, {images}, build cache, and all unused volumes including named volumes and their data"));
     if dry_run {
         return 0;
     }
     if !yes
-        && !utils::confirm(&format!(
+        && !output::confirm(&format!(
             "Permanently remove stopped containers and unused Docker data, including named volumes, on {context} ({})? [y/N]:",
             target.host
         ))
     {
-        utils::skip("Docker cleanup declined");
+        output::skip("Docker cleanup declined");
         return 0;
     }
 
-    let system_args = docker_args(target.context.as_deref(), &target.host, system_prune);
-    let volume_args = docker_args(
-        target.context.as_deref(),
-        &target.host,
-        &["volume", "prune", "-a", "-f"],
-    );
     let outputs = [
-        utils::capture_user("docker", &system_args, utils::OWNER_TIMEOUT),
-        utils::capture_user("docker", &volume_args, utils::OWNER_TIMEOUT),
+        target.docker(system_prune),
+        target.docker(&["volume", "prune", "-a", "-f"]),
     ];
     if outputs.iter().any(Option::is_none) {
-        utils::warning("A Docker prune command failed or timed out");
+        output::warning("A Docker prune command failed or timed out");
     }
     let reclaimed = outputs
         .iter()
         .flatten()
         .map(|output| parse_reclaimed_bytes(output))
         .sum();
-    utils::success(&format!(
+    output::success(&format!(
         "Docker reported {} reclaimed",
-        utils::format_size(reclaimed)
+        output::format_size(reclaimed)
     ));
 
-    if remote {
+    // Space freed on a remote daemon is not space freed on this machine.
+    if target.is_remote() {
         0
     } else {
         reclaimed
@@ -115,21 +131,17 @@ fn resolve_target() -> Option<DockerTarget> {
         });
     }
 
-    let context = utils::capture_user("docker", &["context", "show"], utils::OWNER_TIMEOUT)?;
+    let context = docker(&["context", "show"])?;
     if context.is_empty() || context.chars().any(char::is_whitespace) {
         return None;
     }
-    let host = utils::capture_user(
-        "docker",
-        &[
-            "context",
-            "inspect",
-            &context,
-            "--format",
-            "{{.Endpoints.docker.Host}}",
-        ],
-        utils::OWNER_TIMEOUT,
-    )?;
+    let host = docker(&[
+        "context",
+        "inspect",
+        &context,
+        "--format",
+        "{{.Endpoints.docker.Host}}",
+    ])?;
     if !valid_host(&host) {
         return None;
     }
@@ -147,17 +159,6 @@ fn valid_host(host: &str) -> bool {
     host.split_once("://")
         .is_some_and(|(scheme, address)| !scheme.is_empty() && !address.is_empty())
         && !host.chars().any(char::is_whitespace)
-}
-
-fn docker_args<'a>(context: Option<&'a str>, host: &'a str, action: &[&'a str]) -> Vec<&'a str> {
-    let mut args = Vec::with_capacity(action.len() + 2);
-    if let Some(context) = context {
-        args.extend(["--context", context]);
-    } else {
-        args.extend(["--host", host]);
-    }
-    args.extend_from_slice(action);
-    args
 }
 
 fn parse_preview(output: &str) -> Option<(String, String)> {
@@ -181,22 +182,8 @@ fn parse_reclaimed_bytes(output: &str) -> u64 {
     output
         .lines()
         .filter_map(|line| line.trim().strip_prefix("Total reclaimed space:"))
-        .filter_map(parse_decimal_size)
+        .filter_map(|size| parse_size::parse_size(size.trim()).ok())
         .sum()
-}
-
-fn parse_decimal_size(value: &str) -> Option<u64> {
-    let value = value.trim();
-    let (number, multiplier) = [
-        ("GB", 1_000_000_000_u64),
-        ("MB", 1_000_000_u64),
-        ("kB", 1_000_u64),
-        ("B", 1_u64),
-    ]
-    .into_iter()
-    .find_map(|(unit, multiplier)| value.strip_suffix(unit).map(|n| (n, multiplier)))?;
-    let number = number.trim().parse::<f64>().ok()?;
-    (number.is_finite() && number >= 0.0).then(|| (number * multiplier as f64).round() as u64)
 }
 
 #[cfg(test)]
@@ -214,39 +201,16 @@ mod tests {
             parse_reclaimed_bytes("Total reclaimed space: 512.5kB"),
             512_500
         );
+        assert_eq!(
+            parse_reclaimed_bytes("Total reclaimed space: 2.5TB"),
+            2_500_000_000_000
+        );
     }
 
     #[test]
     fn reclaimed_space_parser_ignores_unrecognised_output() {
         assert_eq!(parse_reclaimed_bytes("Total reclaimed space: unknown"), 0);
         assert_eq!(parse_reclaimed_bytes("Reclaimed: 1GB"), 0);
-    }
-
-    #[test]
-    fn resolved_context_or_host_is_pinned() {
-        assert_eq!(
-            docker_args(
-                Some("work"),
-                "unix:///ignored.sock",
-                &["system", "prune", "-f"]
-            ),
-            ["--context", "work", "system", "prune", "-f"]
-        );
-        assert_eq!(
-            docker_args(
-                None,
-                "tcp://docker.example:2376",
-                &["volume", "prune", "-a", "-f"]
-            ),
-            [
-                "--host",
-                "tcp://docker.example:2376",
-                "volume",
-                "prune",
-                "-a",
-                "-f"
-            ]
-        );
     }
 
     #[test]

@@ -20,6 +20,16 @@ job() {
     ' "$workflow"
 }
 
+# Prints the `run: |` script of the step whose first line is "      - $2".
+step_script() {
+	awk -v step_line="      - $2" '
+        $0 == step_line { step = 1; next }
+        step && /^        run: \|$/ { script = 1; next }
+        script && /^          / { sub(/^          /, ""); print; next }
+        script { exit }
+    ' "$1"
+}
+
 has() {
 	grep -Fq -- "$2" "$1" || fail "missing $2 in $1"
 }
@@ -31,12 +41,7 @@ job release >"$tmp/release"
 [ -s "$tmp/validate" ] && [ -s "$tmp/build" ] && [ -s "$tmp/contract" ] && [ -s "$tmp/release" ] || fail 'missing job'
 
 # Execute the workflow's validation step, not a copy of its version rules.
-awk '
-    /^      - id: version$/ { step = 1; next }
-    step && /^        run: \|$/ { script = 1; next }
-    script && /^          / { sub(/^          /, ""); print; next }
-    script { exit }
-' "$tmp/validate" >"$tmp/version.sh"
+step_script "$tmp/validate" 'id: version' >"$tmp/version.sh"
 [ -s "$tmp/version.sh" ] || fail 'missing version validation script'
 has "$tmp/version.sh" 'VERSION=${GITHUB_REF_NAME#v}'
 has "$tmp/version.sh" 'cargo metadata --locked --no-deps --format-version 1'
@@ -109,12 +114,7 @@ has "$tmp/release" '      contents: write'
 [ "$(grep -c 'contents: write' "$workflow")" -eq 1 ] || fail 'only publication may write contents'
 
 # Exercise the publication arguments with a stub, never a live release.
-awk '
-    /^      - name: Publish release$/ { step = 1; next }
-    step && /^        run: \|$/ { script = 1; next }
-    script && /^          / { sub(/^          /, ""); print; next }
-    script { exit }
-' "$tmp/release" >"$tmp/publish.sh"
+step_script "$tmp/release" 'name: Publish release' >"$tmp/publish.sh"
 [ -s "$tmp/publish.sh" ] || fail 'missing publication script'
 cat >"$tmp/gh" <<'EOF'
 #!/bin/sh

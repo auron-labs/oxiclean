@@ -1,0 +1,685 @@
+use std::path::{Path, PathBuf};
+
+use colored::Colorize;
+
+use super::{elevated_delete_under, elevated_rm, nix, should_deep, Delete};
+use crate::cli::RunOptions;
+use crate::detect::{self, DiskType, Distro, SystemInfo};
+use crate::{exec, output, removal};
+
+const PACMAN_CACHE: &str = "/var/cache/pacman/pkg";
+const MAKE_CONF: &str = "/etc/portage/make.conf";
+
+/// `dnf` when it resolves from the trusted system paths, else `yum`.
+fn rpm_manager() -> &'static str {
+    if exec::which_trusted("dnf") {
+        "dnf"
+    } else {
+        "yum"
+    }
+}
+
+/// Remove partial-download leftovers from interrupted `pacman -Syu` runs.
+///
+/// Modern pacman (6.1+) downloads packages in a sandbox under the dedicated
+/// `alpm` user, so an interrupted run (Ctrl-C, lost network, power loss)
+/// leaves behind a *directory* like `/var/cache/pacman/pkg/download-XXXXXX`,
+/// owned by `alpm` and mode `0700`. Older pacman left `.part`-style files
+/// instead. Either way, `pacman -Sc` / `<helper> -Sc` later trip over the
+/// leftover and print `error: could not open file ... Error reading fd 7`
+/// for each one. We remove them quietly first.
+///
+/// The parent dir is world-readable, so we enumerate names as the invoking
+/// user; the leftovers themselves are root/`alpm`-owned, so the delete goes
+/// through `sudo rm -rf` (which handles both files and non-empty dirs).
+/// See https://forum.endeavouros.com/t/error-cleaning-package-cache/73965
+pub(super) fn cleanup_pacman_partial_downloads() {
+    let leftovers = find_partial_downloads(Path::new(PACMAN_CACHE));
+    if !leftovers.is_empty() {
+        elevated_rm(&leftovers, true);
+    }
+}
+
+/// Partial-download leftovers (files *or* directories) directly under
+/// `cache_dir`. Reads entry names only — never descends — so it works even when
+/// the leftovers are mode `0700` and owned by another user.
+///
+/// Real cached packages always end in `.pkg.tar.*`; the sandboxed downloader's
+/// leftovers never do — they are `download-` followed by a random suffix.
+fn find_partial_downloads(cache_dir: &Path) -> Vec<PathBuf> {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return Vec::new();
+    };
+    entries
+        .flatten()
+        .filter(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("download-") && !name.contains(".pkg.tar"))
+        })
+        .map(|entry| entry.path())
+        .collect()
+}
+
+/// Read one `KEY=value` assignment out of make.conf content. Later assignments
+/// win, matching shell/make semantics; comments and empty values are ignored.
+fn parse_make_conf_var(make_conf: &str, key: &str) -> Option<String> {
+    let prefix = format!("{key}=");
+    let mut found = None;
+    for line in make_conf.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(&prefix) {
+            let val = rest.trim().trim_matches('"').trim_matches('\'');
+            if !val.is_empty() {
+                found = Some(val.to_string());
+            }
+        }
+    }
+    found
+}
+
+fn make_conf_var(key: &str) -> Option<String> {
+    let make_conf = std::fs::read_to_string(MAKE_CONF).unwrap_or_default();
+    parse_make_conf_var(&make_conf, key)
+}
+
+/// Resolve Gentoo's `DISTDIR` — where portage stores downloaded source
+/// archives. `eclean distfiles` reads this from the live portage config, so
+/// hard-coding the default would measure the wrong tree on any system that
+/// overrides it (and Funtoo defaults it to `/var/cache/portage/distfiles`).
+///
+/// Asks `portageq` first because that is portage's own answer, then falls back
+/// to make.conf, then to the modern default. The old pre-2.3.8 default was
+/// `/usr/portage/distfiles`, so we accept that only if it actually exists.
+fn gentoo_distdir() -> PathBuf {
+    if let Some(out) = exec::capture_trusted("portageq", &["distdir"]).filter(|out| !out.is_empty())
+    {
+        return PathBuf::from(out);
+    }
+    if let Some(dir) = make_conf_var("DISTDIR") {
+        return PathBuf::from(dir);
+    }
+    let legacy = PathBuf::from("/usr/portage/distfiles");
+    if legacy.is_dir() && !Path::new("/var/cache/distfiles").is_dir() {
+        return legacy;
+    }
+    PathBuf::from("/var/cache/distfiles")
+}
+
+/// Portage builds under `$PORTAGE_TMPDIR/portage`, defaulting to `/var/tmp`.
+fn portage_build_dir() -> PathBuf {
+    let base = make_conf_var("PORTAGE_TMPDIR").unwrap_or_else(|| "/var/tmp".to_string());
+    PathBuf::from(base).join("portage")
+}
+
+/// Final safety gate before deleting anything under the portage build tree:
+/// the resolved path must end in a `portage` component AND be nested at least
+/// one directory below root. A malformed `PORTAGE_TMPDIR` (empty, or `/`) would
+/// otherwise expand to `/portage`; we reject that so an aim at a bare
+/// top-level dir can never slip through.
+fn portage_dir_is_safe(dir: &Path) -> bool {
+    dir.file_name().is_some_and(|name| name == "portage") && dir.components().count() >= 3
+}
+
+/// True when an `emerge` build is in progress. Deleting `/var/tmp/portage`
+/// mid-build corrupts the running compile, so this is a hard guard. Uses
+/// `pgrep -f emerge`: run without a shell, the only cmdlines containing
+/// "emerge" are real emerge processes (pgrep excludes its own PID). Fails
+/// *closed* — if we can't tell, we assume a build is running and skip.
+///
+/// Resolved through a trusted system path, not `$PATH`: a shadowed `pgrep` that
+/// exits non-zero would report "no build running" and hand this function's
+/// safety guarantee to whoever planted it — the sweep would then delete a live
+/// build tree. A `pgrep` we cannot vouch for is treated as unavailable, which
+/// fails closed.
+fn emerge_running() -> bool {
+    exec::status_trusted("pgrep", &["-f", "emerge"]).map_or(true, |status| status.success())
+}
+
+/// Remove failed-build leftovers under the portage build tree. These are the
+/// half-unpacked/half-compiled remnants of interrupted or failed `emerge` runs
+/// — pure garbage that portage does not reuse. We only ever delete the
+/// *contents*, never the `portage` dir itself, and only after the guards pass:
+/// the dir exists, no emerge is running, and the path ends in `/portage`.
+fn clean_portage_tmp() -> u64 {
+    let build_dir = portage_build_dir();
+
+    if !build_dir.exists() || !portage_dir_is_safe(&build_dir) {
+        return 0;
+    }
+    if emerge_running() {
+        output::skip("emerge is running — leaving build tmp untouched");
+        return 0;
+    }
+
+    let size = removal::dir_size(&build_dir);
+    if size == 0 {
+        return 0;
+    }
+
+    // The contents are root-owned (built via sudo emerge).
+    if !elevated_delete_under(&build_dir, Delete::Contents) {
+        output::error("Could not clear portage build leftovers");
+        return 0;
+    }
+    output::success(&format!(
+        "Cleared portage build leftovers ({})",
+        output::format_size(size).green()
+    ));
+    size
+}
+
+/// The directory the distro's clean command empties, measured before and after
+/// to report what was freed. `None` where there is nothing to measure.
+fn pkg_cache_dir(distro: &Distro) -> Option<PathBuf> {
+    match distro {
+        Distro::Arch => Some(PathBuf::from(PACMAN_CACHE)),
+        Distro::Debian => Some(PathBuf::from("/var/cache/apt/archives")),
+        // dnf5 keeps its cache under /var/cache/libdnf5; dnf4 and yum use
+        // /var/cache/dnf and /var/cache/yum. One directory, not their sum, so a
+        // stale sibling left from a dnf4→dnf5 migration is not double-counted.
+        Distro::Fedora => Some(if Path::new("/var/cache/libdnf5").is_dir() {
+            PathBuf::from("/var/cache/libdnf5")
+        } else {
+            PathBuf::from(format!("/var/cache/{}", rpm_manager()))
+        }),
+        // `zypper clean --all` clears downloaded packages (`packages/`) *and*
+        // repository metadata (`raw/`, `solv/`), so measure the whole tree.
+        Distro::Suse => Some(PathBuf::from("/var/cache/zypp")),
+        Distro::Void => Some(PathBuf::from("/var/cache/xbps")),
+        Distro::Alpine => Some(PathBuf::from("/var/cache/apk")),
+        Distro::Gentoo => Some(gentoo_distdir()),
+        // `eopkg delete-cache` clears the downloaded packages (`packages/`),
+        // the source archives (`archives/`) and the db `.cache` files beside
+        // them.
+        // https://github.com/solus-project/package-management/blob/master/man/eopkg.1.md
+        Distro::Solus => Some(PathBuf::from("/var/cache/eopkg")),
+        Distro::Nix | Distro::Clear | Distro::Unknown => None,
+    }
+}
+
+/// Clean the distro's package cache, plus Nix garbage on non-NixOS systems that
+/// have `/nix` (NixOS is handled by the package-cache step itself).
+pub(crate) fn pkg_cache(opts: RunOptions, sys: &SystemInfo) -> u64 {
+    let mut freed = clean_native_cache(opts, &sys.distro, sys.disk_type);
+    if sys.has_nix && sys.distro != Distro::Nix {
+        freed += nix::nix_gc(opts, sys.disk_type);
+    }
+    freed
+}
+
+fn clean_native_cache(opts: RunOptions, distro: &Distro, disk_type: DiskType) -> u64 {
+    output::section("Package Cache");
+
+    // Atomic / OSTree systems (Fedora Silverblue, Kinoite, Bazzite, …) report as
+    // Fedora by ID, but `dnf clean` is not how their storage is reclaimed — the
+    // OS is an ostree image and cached data is cleared with `rpm-ostree cleanup`.
+    // We only pass the non-destructive `-b` (temporary files) and `-m` (cached
+    // repo metadata) flags. `-p` (pending) and `-r` (rollback) alter *bootable
+    // deployments* — that's system state, not cache, so they are never touched.
+    if detect::is_ostree() {
+        if opts.dry_run {
+            output::info("[DRY RUN] Would run: rpm-ostree cleanup -bm");
+            return 0;
+        }
+        if exec::elevated_quiet("rpm-ostree", &["cleanup", "-bm"]) {
+            output::success("rpm-ostree cleaned (base deployments + cached metadata)");
+        } else {
+            output::error("rpm-ostree cleanup failed");
+        }
+        // rpm-ostree reclaims space across /sysroot and /var with no single
+        // measurable cache dir, so we report the action rather than a byte count.
+        return 0;
+    }
+
+    // An image-based system with a read-only rootfs (SteamOS, openSUSE MicroOS,
+    // …) manages its OS through atomic image swaps, not the package manager.
+    // These report as their base distro (Arch, SUSE…), so the code below would
+    // try `pacman -Sc` / `zypper clean` and fail — or fight the atomic update
+    // model. Checked before the Unknown case so an unrecognised *and*
+    // read-only system is still treated as immutable.
+    if detect::is_readonly_rootfs() {
+        output::skip("Immutable/read-only system — package cache managed by atomic updates");
+        return 0;
+    }
+
+    if opts.dry_run && *distro != Distro::Unknown {
+        output::info(&format!(
+            "[DRY RUN] Would clean {} cache{}",
+            distro.pkg_manager(),
+            if opts.deep { " (deep)" } else { "" }
+        ));
+        return 0;
+    }
+
+    let cache_dir = pkg_cache_dir(distro);
+    let measure = || cache_dir.as_deref().map_or(0, removal::dir_size);
+    let size_before = measure();
+    let extra_freed = run_cache_cleaners(distro, cache_dir.as_deref(), opts, disk_type);
+    let freed = size_before.saturating_sub(measure()) + extra_freed;
+
+    if freed > 0 {
+        output::success(&format!(
+            "Package cache freed: {}",
+            output::format_size(freed).green()
+        ));
+    }
+    freed
+}
+
+/// Run the distro's cache-clean commands. Returns bytes reclaimed outside the
+/// measured `cache_dir` (Nix's own report, Gentoo's build-tmp tree).
+fn run_cache_cleaners(
+    distro: &Distro,
+    cache_dir: Option<&Path>,
+    opts: RunOptions,
+    disk_type: DiskType,
+) -> u64 {
+    match distro {
+        Distro::Arch => {
+            cleanup_pacman_partial_downloads();
+
+            if exec::elevated_quiet("pacman", &["-Sc", "--noconfirm"]) {
+                output::success("pacman cache cleaned");
+            } else {
+                output::error("pacman -Sc failed");
+            }
+            if should_deep(
+                opts,
+                "Run pacman -Scc? (removes ALL cached packages) [y/N]:",
+            ) {
+                if exec::elevated_quiet("pacman", &["-Scc", "--noconfirm"]) {
+                    output::success("pacman deep clean done");
+                } else {
+                    output::error("pacman -Scc failed");
+                }
+            }
+        }
+
+        Distro::Debian => {
+            if exec::elevated_quiet("apt-get", &["clean"]) {
+                output::success("apt cache cleaned");
+            } else {
+                output::error("apt-get clean failed");
+            }
+            if should_deep(opts, "Run apt autoclean? (removes outdated debs) [y/N]:") {
+                if exec::elevated_quiet("apt-get", &["autoclean", "-y"]) {
+                    output::success("autoclean done");
+                } else {
+                    output::error("autoclean failed");
+                }
+            }
+        }
+
+        Distro::Fedora => {
+            let pm = rpm_manager();
+            if exec::elevated_quiet(pm, &["clean", "all"]) {
+                output::success(&format!("{pm} cache cleaned"));
+            } else {
+                output::error(&format!("{pm} clean failed"));
+            }
+        }
+
+        Distro::Suse => {
+            if exec::elevated_quiet("zypper", &["clean", "--all"]) {
+                output::success("zypper cache cleaned");
+            } else {
+                output::error("zypper clean failed");
+            }
+        }
+
+        Distro::Nix => return nix::collect_garbage(opts, disk_type),
+
+        Distro::Void => {
+            // `-O` only drops *outdated* cached packages; the current version of
+            // every installed package stays. On a freshly-installed system that
+            // is the whole cache, so `-O` frees nothing and still exits 0.
+            // `-OO` also removes cached packages that are no longer installed.
+            //
+            // Doubling the flag stays behind `--deep` because the xbps cache is
+            // what makes a downgrade possible: a version pulled from the repo
+            // index can still be reinstalled from /var/cache/xbps. Emptying it
+            // removes those rollback targets, so the user opts in.
+            // https://docs.voidlinux.org/xbps/index.html
+            let clean_all = should_deep(
+                opts,
+                "Also remove cached packages that are no longer installed? \
+                 (removes downgrade targets) [y/N]:",
+            );
+            let flag = if clean_all { "-OO" } else { "-O" };
+            if exec::elevated_quiet("xbps-remove", &[flag, "-y"]) {
+                output::success("xbps cache cleaned");
+                if !clean_all {
+                    output::skip("Cached current versions kept — remove them with --deep");
+                }
+            } else {
+                output::error(&format!("xbps-remove {flag} failed"));
+            }
+        }
+
+        Distro::Alpine => {
+            // `apk cache clean` only drops *superseded* versions; the cached
+            // package for every currently-installed version stays, as do the
+            // APKINDEX files. On a system that has never upgraded anything that
+            // is the entire cache, so the command frees nothing and still exits
+            // 0. (`--purge` is not the answer either: verified in a container,
+            // it also keeps the installed versions.)
+            //
+            // Clearing the rest means deleting the files ourselves, which costs
+            // a re-download, so it stays behind `--deep`. The APKINDEX files go
+            // with them and are refetched on the next `apk update`.
+            // https://wiki.alpinelinux.org/wiki/Alpine_Package_Keeper
+            let cleaned = exec::elevated_quiet("apk", &["cache", "clean"]);
+            if !cleaned {
+                output::error("apk cache clean failed");
+            }
+            let purge = should_deep(
+                opts,
+                "Also remove cached packages for installed versions? \
+                 (they re-download on next install) [y/N]:",
+            );
+            match cache_dir.filter(|dir| purge && dir.is_dir()) {
+                Some(dir) if elevated_delete_under(dir, Delete::Files) => {
+                    output::success("apk cache cleared")
+                }
+                Some(_) => output::error("apk cache purge failed"),
+                None => {
+                    if cleaned {
+                        output::success("apk cache cleaned");
+                    }
+                    if !purge {
+                        output::skip("Cached current versions kept — remove them with --deep");
+                    }
+                }
+            }
+        }
+
+        Distro::Gentoo => {
+            if exec::which_trusted("eclean") {
+                if exec::elevated_quiet("eclean", &["distfiles"]) {
+                    output::success("Distfiles cleaned");
+                } else {
+                    output::error("eclean distfiles failed");
+                }
+                if should_deep(opts, "Also clean binary packages? [y/N]:") {
+                    if exec::elevated_quiet("eclean", &["packages"]) {
+                        output::success("Binary packages cleaned");
+                    } else {
+                        output::error("eclean packages failed");
+                    }
+                }
+            } else {
+                output::warning("eclean not found — install app-portage/gentoolkit");
+                if let Some(distfiles) = cache_dir.filter(|dir| dir.is_dir()) {
+                    if elevated_delete_under(distfiles, Delete::Files) {
+                        output::success("Distfiles cleaned");
+                    } else {
+                        output::error("Could not clear distfiles");
+                    }
+                }
+            }
+            // Interrupted/failed emerges also leave gigabytes of half-built
+            // trees under $PORTAGE_TMPDIR/portage that portage never reuses;
+            // those sit outside the measured distfiles cache.
+            return clean_portage_tmp();
+        }
+
+        Distro::Solus => {
+            if exec::elevated_quiet("eopkg", &["delete-cache"]) {
+                output::success("eopkg cache cleaned");
+            } else {
+                output::error("eopkg delete-cache failed");
+            }
+        }
+
+        Distro::Clear => {
+            // swupd knows the version/age heuristics for what's safe to drop:
+            // `swupd clean` removes staged files and stale metadata; `--all`
+            // (deep) also drops recent manifests. Prefer it over a raw `rm` of
+            // the staged dir so we don't fight swupd's own bookkeeping.
+            if exec::which_trusted("swupd") {
+                let args: &[&str] = if opts.deep {
+                    &["clean", "--all"]
+                } else {
+                    &["clean"]
+                };
+                if exec::elevated_quiet("swupd", args) {
+                    output::success("swupd cache cleaned");
+                } else {
+                    output::error("swupd clean failed");
+                }
+            } else {
+                output::skip("swupd not found — skipped");
+            }
+        }
+
+        Distro::Unknown => output::skip("Unknown distribution — skipped"),
+    }
+    0
+}
+
+pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
+    output::section("Orphaned Packages");
+
+    // Atomic (OSTree) and image-based read-only systems don't have "orphans" in
+    // the traditional sense — packages are part of the OS image, not
+    // individually installed, so there's nothing to autoremove.
+    if detect::is_ostree() {
+        output::skip("Atomic system — packages are part of the OS image, no orphans to remove");
+        return 0;
+    }
+    if detect::is_readonly_rootfs() {
+        output::skip("Immutable/read-only system — package removal handled by atomic updates");
+        return 0;
+    }
+
+    match distro {
+        Distro::Arch => {
+            let out = exec::capture_trusted("pacman", &["-Qdtq"]).unwrap_or_default();
+            if out.is_empty() {
+                output::success("No orphans found");
+                return 0;
+            }
+            let pkgs: Vec<&str> = out.lines().collect();
+            output::info(&format!("Found {} orphan(s):", pkgs.len()));
+            for p in &pkgs {
+                output::detail(&format!("{} {}", "\u{2022}".dimmed(), p));
+            }
+            if opts.dry_run {
+                output::info("[DRY RUN] Would remove above packages");
+                return 0;
+            }
+            if opts.yes || output::confirm("Remove orphaned packages? [y/N]:") {
+                let mut args: Vec<&str> = vec!["-Rns", "--noconfirm"];
+                args.extend(&pkgs);
+                if exec::elevated("pacman", &args) {
+                    output::success("Orphans removed");
+                } else {
+                    output::error("Failed to remove some orphans");
+                }
+            }
+        }
+
+        Distro::Debian => {
+            if opts.dry_run {
+                output::info("[DRY RUN] Would run: apt-get autoremove");
+                return 0;
+            }
+            output::info("Running autoremove...");
+            if exec::elevated("apt-get", &["autoremove", "-y"]) {
+                output::success("Autoremove done");
+            } else {
+                output::error("Autoremove failed");
+            }
+        }
+
+        Distro::Fedora => {
+            let pm = rpm_manager();
+            if opts.dry_run {
+                output::info(&format!("[DRY RUN] Would run: {pm} autoremove"));
+                return 0;
+            }
+            output::info("Running autoremove...");
+            if exec::elevated(pm, &["autoremove", "-y"]) {
+                output::success("Autoremove done");
+            } else {
+                output::error("Autoremove failed");
+            }
+        }
+
+        Distro::Suse => {
+            let out =
+                exec::capture_trusted("zypper", &["packages", "--orphaned"]).unwrap_or_default();
+            let pkgs: Vec<&str> = out
+                .lines()
+                .filter(|l| l.contains('|') && !l.contains("---") && !l.contains("Name"))
+                .filter_map(|l| l.split('|').nth(2))
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .collect();
+
+            if pkgs.is_empty() {
+                output::success("No orphans found");
+                return 0;
+            }
+            output::info(&format!("Found {} orphan(s)", pkgs.len()));
+            if opts.dry_run {
+                output::info("[DRY RUN] Would remove above packages");
+                return 0;
+            }
+            if opts.yes || output::confirm("Remove orphaned packages? [y/N]:") {
+                let mut args: Vec<&str> = vec!["remove", "-y", "--clean-deps"];
+                args.extend(&pkgs);
+                if exec::elevated("zypper", &args) {
+                    output::success("Orphans removed");
+                } else {
+                    output::error("Failed to remove orphans");
+                }
+            }
+        }
+
+        Distro::Nix => {
+            output::info("NixOS handles orphans via garbage collection (already covered)");
+        }
+
+        Distro::Void => {
+            if opts.dry_run {
+                output::info("[DRY RUN] Would run: xbps-remove -o");
+                return 0;
+            }
+            output::info("Removing orphans...");
+            if exec::elevated("xbps-remove", &["-o", "-y"]) {
+                output::success("Orphans removed");
+            } else {
+                output::warning("No orphans found or removal failed");
+            }
+        }
+
+        Distro::Alpine => {
+            // apk has no separate "autoremove": it prunes now-unneeded
+            // dependencies automatically whenever a package is removed with
+            // `apk del`, so there is nothing to collect after the fact.
+            output::success(
+                "apk removes unused dependencies automatically on 'apk del' — nothing to clean",
+            );
+        }
+
+        Distro::Gentoo => {
+            if opts.dry_run {
+                output::info("[DRY RUN] Would run: emerge --depclean");
+                return 0;
+            }
+            output::info("Running depclean...");
+            if exec::elevated("emerge", &["--depclean"]) {
+                output::success("Depclean done");
+            } else {
+                output::error("Depclean failed");
+            }
+        }
+
+        Distro::Solus => {
+            if opts.dry_run {
+                output::info("[DRY RUN] Would remove orphans");
+                return 0;
+            }
+            output::info("Removing orphans...");
+            if exec::elevated("eopkg", &["remove-orphans", "-y"]) {
+                output::success("Orphans removed");
+            } else {
+                output::warning("No orphans or removal failed");
+            }
+        }
+
+        Distro::Clear => {
+            output::info("Clear Linux auto-manages dependencies via swupd bundles");
+        }
+
+        Distro::Unknown => output::skip("Unknown distribution — skipped"),
+    }
+
+    0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn test_find_partial_downloads_selects_files_and_dirs_and_spares_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        // The directory shape (pacman 6.1+), the older file shape, and real
+        // packages that must be left alone — including one that merely starts
+        // with "download".
+        fs::create_dir(cache.join("download-3kcUOv")).unwrap();
+        fs::write(cache.join("download-OldPart"), b"x").unwrap();
+        for keep in [
+            "vim-9.1-1-x86_64.pkg.tar.zst",
+            "download-manager-1.2-1-x86_64.pkg.tar.zst",
+            "downloads",
+        ] {
+            fs::write(cache.join(keep), b"x").unwrap();
+        }
+
+        let mut found: Vec<String> = find_partial_downloads(cache)
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+
+        assert_eq!(found, ["download-3kcUOv", "download-OldPart"]);
+    }
+
+    #[test]
+    fn test_parse_make_conf_var_forms() {
+        let get = |conf: &str| parse_make_conf_var(conf, "DISTDIR");
+        assert_eq!(get("DISTDIR=/d\n"), Some("/d".into()));
+        assert_eq!(get("DISTDIR=\"/d\"\n"), Some("/d".into()));
+        assert_eq!(get("DISTDIR='/d'\n"), Some("/d".into()));
+        assert_eq!(get("#DISTDIR=/commented\n"), None);
+        assert_eq!(get(""), None);
+        assert_eq!(get("DISTDIR=\n"), None);
+        assert_eq!(get("PORTAGE_TMPDIR=/var/tmp\n"), None);
+        assert_eq!(
+            get("DISTDIR=/first\n#DISTDIR=/ignored\nDISTDIR=\"/second\"\n"),
+            Some("/second".into())
+        );
+    }
+
+    #[test]
+    fn test_portage_dir_is_safe_requires_portage_leaf() {
+        assert!(portage_dir_is_safe(Path::new("/var/tmp/portage")));
+        assert!(portage_dir_is_safe(Path::new("/mnt/build/portage")));
+        // The paths a malformed PORTAGE_TMPDIR (empty, `/`) could expand to.
+        assert!(!portage_dir_is_safe(Path::new("/var/tmp")));
+        assert!(!portage_dir_is_safe(Path::new("/")));
+        assert!(!portage_dir_is_safe(Path::new("/portage")));
+        assert!(!portage_dir_is_safe(Path::new("//portage")));
+        assert!(!portage_dir_is_safe(Path::new("/var/tmp/portage-old")));
+    }
+}

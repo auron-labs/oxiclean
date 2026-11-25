@@ -1,24 +1,28 @@
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::os::fd::AsRawFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use crate::utils;
+use crate::cli::RunOptions;
+use crate::removal::{is_stale, FileIdentity};
+use crate::{output, roots};
+use rustix::fs::{
+    fstat, openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, Stat, CWD,
+};
 
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Remove stale regular files and inactive empty directories in `/tmp`, plus
 /// orphaned temporary files in the home directory.
 /// Returns bytes freed (zero for a dry run).
-pub fn run(dry_run: bool) -> u64 {
+pub(crate) fn run(opts: RunOptions) -> u64 {
+    let dry_run = opts.dry_run;
     let now = SystemTime::now();
     let mut freed = run_at(Path::new("/tmp"), dry_run, now).freed_bytes;
-    if let Some(home) = utils::home_dir() {
-        freed = freed.saturating_add(clean_home_tempfiles(Path::new(&home), dry_run, now));
+    if let Some(home) = roots::home_dir() {
+        freed = freed.saturating_add(clean_home_tempfiles(&home, dry_run, now));
     }
     freed
 }
@@ -33,44 +37,60 @@ fn is_orphan_tempfile_name(name: &OsStr) -> bool {
 }
 
 fn clean_home_tempfiles(home: &Path, dry_run: bool, now: SystemTime) -> u64 {
-    let (Ok(home_metadata), Ok(entries)) = (fs::symlink_metadata(home), fs::read_dir(home)) else {
+    // The home directory itself may legitimately be a symlink, so it is opened
+    // with symlinks followed; every entry below it is addressed no-follow.
+    let Ok(home_handle) = openat(
+        CWD,
+        home,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) else {
+        return 0;
+    };
+    let (Ok(home_stat), Ok(entries)) = (fstat(&home_handle), Dir::read_from(&home_handle)) else {
         return 0;
     };
     let mut outcome = ScanOutcome::default();
     for entry in entries.flatten() {
-        if !is_orphan_tempfile_name(&entry.file_name()) {
+        let name = OsStr::from_bytes(entry.file_name().to_bytes());
+        if !is_orphan_tempfile_name(name) {
             continue;
         }
-        let path = entry.path();
-        let Ok(metadata) = fs::symlink_metadata(&path) else {
+        let Ok(stat) = lstat_at(&home_handle, name) else {
             continue;
         };
         // A file still being written has a recent modification time even when
         // nothing has read it.
-        if !metadata.is_file()
-            || metadata.uid() != home_metadata.uid()
-            || !metadata
-                .modified()
-                .is_ok_and(|modified| is_stale(modified, now))
+        if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
+            || stat.st_uid != home_stat.st_uid
+            || !is_stale(now, modified(&stat), MAX_AGE)
         {
             continue;
         }
-        inspect_file(&path, &path, &metadata, dry_run, now, &mut outcome);
+        inspect_file(
+            &home_handle,
+            name,
+            &home.join(name),
+            &stat,
+            dry_run,
+            now,
+            &mut outcome,
+        );
     }
 
     if dry_run && outcome.candidates > 0 {
-        utils::success(&format!(
+        output::success(&format!(
             "[DRY RUN] Would remove {} orphaned temporary file(s) from {}, freeing {}",
             outcome.candidates,
             home.display(),
-            utils::format_size(outcome.candidate_bytes)
+            output::format_size(outcome.candidate_bytes)
         ));
     } else if outcome.removed > 0 {
-        utils::success(&format!(
+        output::success(&format!(
             "Removed {} orphaned temporary file(s) from {}, freed {}",
             outcome.removed,
             home.display(),
-            utils::format_size(outcome.freed_bytes)
+            output::format_size(outcome.freed_bytes)
         ));
     }
     outcome.freed_bytes
@@ -79,8 +99,8 @@ fn clean_home_tempfiles(home: &Path, dry_run: bool, now: SystemTime) -> u64 {
 /// Parameterized root and command time keep traversal behavior testable without
 /// ever running cleanup against the machine's real `/tmp` in tests.
 fn run_at(root: &Path, dry_run: bool, now: SystemTime) -> ScanOutcome {
-    utils::section("Temporary Files");
-    utils::info(&format!(
+    output::section("Temporary Files");
+    output::info(&format!(
         "Scanning {} for files not accessed in 24 hours and inactive empty directories...",
         root.display()
     ));
@@ -90,24 +110,24 @@ fn run_at(root: &Path, dry_run: bool, now: SystemTime) -> ScanOutcome {
 
     if dry_run {
         if outcome.candidates > 0 || outcome.directory_candidates > 0 {
-            utils::success(&format!(
+            output::success(&format!(
                 "[DRY RUN] Would remove {} file(s) and {} empty directories, freeing {}",
                 outcome.candidates,
                 outcome.directory_candidates,
-                utils::format_size(outcome.candidate_bytes)
+                output::format_size(outcome.candidate_bytes)
             ));
         } else if outcome.failures == 0 {
-            utils::success("No stale files or empty directories found");
+            output::success("No stale files or empty directories found");
         }
     } else if outcome.removed > 0 || outcome.directories_removed > 0 {
-        utils::success(&format!(
+        output::success(&format!(
             "Removed {} stale file(s) and {} empty directories, freed {}",
             outcome.removed,
             outcome.directories_removed,
-            utils::format_size(outcome.freed_bytes)
+            output::format_size(outcome.freed_bytes)
         ));
     } else if outcome.failures == 0 {
-        utils::success("No stale files or empty directories found");
+        output::success("No stale files or empty directories found");
     }
 
     outcome
@@ -125,24 +145,46 @@ struct ScanOutcome {
 }
 
 struct DirectoryFrame {
-    handle: File,
+    handle: OwnedFd,
     display_path: PathBuf,
     name_in_parent: Option<OsString>,
-    scanned_metadata: fs::Metadata,
+    scanned: FileIdentity,
     inactive: bool,
     would_be_empty: bool,
-    entries: fs::ReadDir,
+    entries: Dir,
+}
+
+impl DirectoryFrame {
+    /// Starts a frame for an opened directory with nothing seen in it yet.
+    fn new(
+        handle: OwnedFd,
+        display_path: PathBuf,
+        name_in_parent: Option<OsString>,
+        scanned: FileIdentity,
+        inactive: bool,
+    ) -> io::Result<Self> {
+        let entries = Dir::read_from(&handle)?;
+        Ok(Self {
+            handle,
+            display_path,
+            name_in_parent,
+            scanned,
+            inactive,
+            would_be_empty: true,
+            entries,
+        })
+    }
 }
 
 fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutcome) {
-    let root_metadata = match fs::symlink_metadata(root) {
-        Ok(metadata) => metadata,
+    let root_stat = match statat(CWD, root, AtFlags::SYMLINK_NOFOLLOW) {
+        Ok(stat) => stat,
         Err(error) => {
-            report_io_failure(outcome, root, "cannot inspect /tmp", &error);
+            report_io_failure(outcome, root, "cannot inspect /tmp", &error.into());
             return;
         }
     };
-    if !root_metadata.is_dir() {
+    if FileType::from_raw_mode(root_stat.st_mode) != FileType::Directory {
         report_issue(
             outcome,
             format!("{} is not a real directory; skipped", root.display()),
@@ -150,21 +192,23 @@ fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutc
         return;
     }
 
-    let root_handle = match open_directory(root) {
+    let root_handle = match open_directory(CWD, root) {
         Ok(handle) => handle,
         Err(error) => {
             report_io_failure(outcome, root, "cannot open /tmp", &error);
             return;
         }
     };
-    let opened_root_metadata = match root_handle.metadata() {
-        Ok(metadata) => metadata,
+    let opened_root_stat = match fstat(&root_handle) {
+        Ok(stat) => stat,
         Err(error) => {
-            report_io_failure(outcome, root, "cannot verify /tmp", &error);
+            report_io_failure(outcome, root, "cannot verify /tmp", &error.into());
             return;
         }
     };
-    if !same_directory(&root_metadata, &opened_root_metadata) {
+    if !FileIdentity::from_stat(&root_stat)
+        .is_same_directory(&FileIdentity::from_stat(&opened_root_stat))
+    {
         report_issue(
             outcome,
             format!("{} changed while opening; skipped", root.display()),
@@ -172,23 +216,21 @@ fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutc
         return;
     }
 
-    let root_device = opened_root_metadata.dev();
-    let root_entries = match fs::read_dir(fd_path(&root_handle)) {
-        Ok(entries) => entries,
+    let root_device = opened_root_stat.st_dev;
+    let root_frame = match DirectoryFrame::new(
+        root_handle,
+        root.to_path_buf(),
+        None,
+        FileIdentity::from_stat(&root_stat),
+        false,
+    ) {
+        Ok(frame) => frame,
         Err(error) => {
             report_io_failure(outcome, root, "cannot read directory", &error);
             return;
         }
     };
-    let mut directories = vec![DirectoryFrame {
-        handle: root_handle,
-        display_path: root.to_path_buf(),
-        name_in_parent: None,
-        scanned_metadata: root_metadata,
-        inactive: false,
-        would_be_empty: true,
-        entries: root_entries,
-    }];
+    let mut directories = vec![root_frame];
 
     // DFS drops completed frames before opening siblings; only active ancestors retain handles.
     while let Some(frame) = directories.last_mut() {
@@ -203,21 +245,28 @@ fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutc
             continue;
         };
         let parent_path = frame.display_path.clone();
-        let anchored_parent = fd_path(&frame.handle);
         let entry = match entry {
             Ok(entry) => entry,
             Err(error) => {
-                report_io_failure(outcome, &parent_path, "cannot read directory entry", &error);
+                report_io_failure(
+                    outcome,
+                    &parent_path,
+                    "cannot read directory entry",
+                    &error.into(),
+                );
                 frame.would_be_empty = false;
                 continue;
             }
         };
 
-        let name = entry.file_name();
-        let path = anchored_parent.join(&name);
+        let name_bytes = entry.file_name().to_bytes();
+        if name_bytes == b"." || name_bytes == b".." {
+            continue;
+        }
+        let name = OsStr::from_bytes(name_bytes).to_os_string();
         let display_path = parent_path.join(&name);
-        let metadata = match fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
+        let stat = match lstat_at(&frame.handle, &name) {
+            Ok(stat) => stat,
             Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
             Err(error) => {
                 report_io_failure(outcome, &display_path, "cannot inspect entry", &error);
@@ -226,76 +275,91 @@ fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutc
             }
         };
 
-        if metadata.is_dir() {
-            if metadata.dev() != root_device {
-                frame.would_be_empty = false;
-                continue;
-            }
-            match open_directory(&path) {
-                Ok(handle) => match handle.metadata() {
-                    Ok(opened_metadata) if same_directory(&metadata, &opened_metadata) => {
-                        let inactive =
-                            directory_is_inactive(&metadata, &display_path, now, outcome);
-                        match fs::read_dir(fd_path(&handle)) {
-                            Ok(entries) => directories.push(DirectoryFrame {
+        match FileType::from_raw_mode(stat.st_mode) {
+            FileType::Directory => {
+                if stat.st_dev != root_device {
+                    frame.would_be_empty = false;
+                    continue;
+                }
+                match open_directory(&frame.handle, &name) {
+                    Ok(handle) => match fstat(&handle) {
+                        Ok(opened)
+                            if FileIdentity::from_stat(&stat)
+                                .is_same_directory(&FileIdentity::from_stat(&opened)) =>
+                        {
+                            let inactive = is_stale(now, accessed(&stat), MAX_AGE)
+                                && is_stale(now, modified(&stat), MAX_AGE);
+                            let child = DirectoryFrame::new(
                                 handle,
-                                display_path,
-                                name_in_parent: Some(name),
-                                scanned_metadata: metadata,
+                                display_path.clone(),
+                                Some(name),
+                                FileIdentity::from_stat(&stat),
                                 inactive,
-                                would_be_empty: true,
-                                entries,
-                            }),
-                            Err(error) => {
-                                report_io_failure(
-                                    outcome,
-                                    &display_path,
-                                    "cannot read directory",
-                                    &error,
-                                );
-                                frame.would_be_empty = false;
+                            );
+                            match child {
+                                Ok(child) => directories.push(child),
+                                Err(error) => {
+                                    report_io_failure(
+                                        outcome,
+                                        &display_path,
+                                        "cannot read directory",
+                                        &error,
+                                    );
+                                    frame.would_be_empty = false;
+                                }
                             }
                         }
-                    }
-                    Ok(_) => {
-                        report_issue(
-                            outcome,
-                            format!("{} changed while opening; skipped", display_path.display()),
-                        );
-                        frame.would_be_empty = false;
-                    }
+                        Ok(_) => {
+                            report_issue(
+                                outcome,
+                                format!(
+                                    "{} changed while opening; skipped",
+                                    display_path.display()
+                                ),
+                            );
+                            frame.would_be_empty = false;
+                        }
+                        Err(error) => {
+                            report_io_failure(
+                                outcome,
+                                &display_path,
+                                "cannot verify directory",
+                                &error.into(),
+                            );
+                            frame.would_be_empty = false;
+                        }
+                    },
+                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(error) => {
-                        report_io_failure(
-                            outcome,
-                            &display_path,
-                            "cannot verify directory",
-                            &error,
-                        );
+                        report_io_failure(outcome, &display_path, "cannot open directory", &error);
                         frame.would_be_empty = false;
                     }
-                },
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    report_io_failure(outcome, &display_path, "cannot open directory", &error);
-                    frame.would_be_empty = false;
                 }
             }
-        } else if metadata.is_file() && metadata.dev() == root_device {
-            let absent = inspect_file(&path, &display_path, &metadata, dry_run, now, outcome);
-            frame.would_be_empty &= absent;
-        } else {
-            frame.would_be_empty = false;
+            FileType::RegularFile if stat.st_dev == root_device => {
+                let absent = inspect_file(
+                    &frame.handle,
+                    &name,
+                    &display_path,
+                    &stat,
+                    dry_run,
+                    now,
+                    outcome,
+                );
+                frame.would_be_empty &= absent;
+            }
+            _ => frame.would_be_empty = false,
         }
     }
 }
 
 fn finish_directory(
     directory: DirectoryFrame,
-    parent_handle: Option<&File>,
+    parent_handle: Option<&OwnedFd>,
     dry_run: bool,
     outcome: &mut ScanOutcome,
 ) -> bool {
-    let Some(name) = directory.name_in_parent.as_ref() else {
+    let Some(name) = directory.name_in_parent.as_deref() else {
         return false;
     };
     if !directory.inactive || !directory.would_be_empty {
@@ -305,9 +369,8 @@ fn finish_directory(
         return false;
     };
 
-    let anchored_path = fd_path(parent_handle).join(name);
-    let current = match fs::symlink_metadata(&anchored_path) {
-        Ok(metadata) => metadata,
+    let current = match lstat_at(parent_handle, name) {
+        Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
         Err(error) => {
             report_io_failure(
@@ -319,20 +382,23 @@ fn finish_directory(
             return false;
         }
     };
-    if !same_directory(&directory.scanned_metadata, &current) {
+    if !directory
+        .scanned
+        .is_same_directory(&FileIdentity::from_stat(&current))
+    {
         return false;
     }
 
     outcome.directory_candidates += 1;
     if dry_run {
-        utils::detail(&format!(
+        output::detail(&format!(
             "Would remove empty directory {}",
             directory.display_path.display()
         ));
         return true;
     }
 
-    match fs::remove_dir(&anchored_path) {
+    match unlinkat(parent_handle, name, AtFlags::REMOVEDIR).map_err(io::Error::from) {
         Ok(()) => {
             outcome.directories_removed += 1;
             true
@@ -351,72 +417,30 @@ fn finish_directory(
     }
 }
 
-fn directory_is_inactive(
-    metadata: &fs::Metadata,
-    display_path: &Path,
-    now: SystemTime,
-    outcome: &mut ScanOutcome,
-) -> bool {
-    let accessed = match metadata.accessed() {
-        Ok(accessed) => Some(accessed),
-        Err(error) => {
-            report_io_failure(
-                outcome,
-                display_path,
-                "cannot read directory access time; preserved",
-                &error,
-            );
-            None
-        }
-    };
-    let modified = match metadata.modified() {
-        Ok(modified) => Some(modified),
-        Err(error) => {
-            report_io_failure(
-                outcome,
-                display_path,
-                "cannot read directory modification time; preserved",
-                &error,
-            );
-            None
-        }
-    };
-    accessed.is_some_and(|time| is_stale(time, now))
-        && modified.is_some_and(|time| is_stale(time, now))
-}
-
+/// Re-stat `name` in `parent` right before removal and only unlink it if it is
+/// still the file that was scanned and has not been accessed since.
 fn inspect_file(
-    anchored_path: &Path,
+    parent: impl AsFd,
+    name: &OsStr,
     display_path: &Path,
-    scanned_metadata: &fs::Metadata,
+    scanned: &Stat,
     dry_run: bool,
     now: SystemTime,
     outcome: &mut ScanOutcome,
 ) -> bool {
-    let scanned_accessed = match scanned_metadata.accessed() {
-        Ok(accessed) if is_stale(accessed, now) => accessed,
-        Ok(_) => return false,
-        Err(error) => {
-            report_io_failure(
-                outcome,
-                display_path,
-                "cannot read access time; preserved",
-                &error,
-            );
-            return false;
-        }
-    };
+    let scanned_accessed = accessed(scanned);
+    if !is_stale(now, scanned_accessed, MAX_AGE) {
+        return false;
+    }
 
     if dry_run {
         outcome.candidates += 1;
-        outcome.candidate_bytes = outcome
-            .candidate_bytes
-            .saturating_add(scanned_metadata.len());
+        outcome.candidate_bytes = outcome.candidate_bytes.saturating_add(size(scanned));
         return true;
     }
 
-    let current = match fs::symlink_metadata(anchored_path) {
-        Ok(metadata) => metadata,
+    let current = match lstat_at(&parent, name) {
+        Ok(stat) => stat,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return true,
         Err(error) => {
             report_io_failure(
@@ -428,31 +452,20 @@ fn inspect_file(
             return false;
         }
     };
-    if !same_file(scanned_metadata, &current) {
+    if !FileIdentity::from_stat(scanned).is_same_file(&FileIdentity::from_stat(&current)) {
         return false;
     }
-    let current_accessed = match current.accessed() {
-        Ok(accessed) => accessed,
-        Err(error) => {
-            report_io_failure(
-                outcome,
-                display_path,
-                "cannot recheck access time; preserved",
-                &error,
-            );
-            return false;
-        }
-    };
-    if current_accessed != scanned_accessed || !is_stale(current_accessed, now) {
+    let current_accessed = accessed(&current);
+    if current_accessed != scanned_accessed || !is_stale(now, current_accessed, MAX_AGE) {
         return false;
     }
 
     outcome.candidates += 1;
-    outcome.candidate_bytes = outcome.candidate_bytes.saturating_add(current.len());
-    match fs::remove_file(anchored_path) {
+    outcome.candidate_bytes = outcome.candidate_bytes.saturating_add(size(&current));
+    match unlinkat(&parent, name, AtFlags::empty()).map_err(io::Error::from) {
         Ok(()) => {
             outcome.removed += 1;
-            outcome.freed_bytes = outcome.freed_bytes.saturating_add(current.len());
+            outcome.freed_bytes = outcome.freed_bytes.saturating_add(size(&current));
             true
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
@@ -463,37 +476,44 @@ fn inspect_file(
     }
 }
 
-fn is_stale(accessed: SystemTime, now: SystemTime) -> bool {
-    now.duration_since(accessed).is_ok_and(|age| age >= MAX_AGE)
+fn lstat_at(parent: impl AsFd, name: &OsStr) -> io::Result<Stat> {
+    Ok(statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?)
 }
 
-fn same_file(expected: &fs::Metadata, actual: &fs::Metadata) -> bool {
-    expected.is_file()
-        && actual.is_file()
-        && expected.dev() == actual.dev()
-        && expected.ino() == actual.ino()
+/// Open `name` below `parent` as a directory. `DIRECTORY` stops a raced
+/// replacement with a FIFO from blocking the cleaner; `NOFOLLOW` rejects a
+/// symlink substituted at the leaf.
+fn open_directory(parent: impl AsFd, name: impl rustix::path::Arg) -> io::Result<OwnedFd> {
+    Ok(openat(
+        parent,
+        name,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?)
 }
 
-fn same_directory(expected: &fs::Metadata, actual: &fs::Metadata) -> bool {
-    expected.is_dir()
-        && actual.is_dir()
-        && expected.dev() == actual.dev()
-        && expected.ino() == actual.ino()
+fn size(stat: &Stat) -> u64 {
+    u64::try_from(stat.st_size).unwrap_or(0)
 }
 
-fn fd_path(directory: &File) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{}", directory.as_raw_fd()))
+// The width and signedness of the `Stat` time fields differ by architecture.
+#[allow(clippy::unnecessary_cast)]
+fn accessed(stat: &Stat) -> SystemTime {
+    system_time(stat.st_atime as i64, stat.st_atime_nsec as u32)
 }
 
-fn open_directory(path: &Path) -> io::Result<File> {
-    // Linux O_DIRECTORY prevents a raced replacement with a FIFO from blocking
-    // the cleaner; O_NOFOLLOW rejects symlink substitutions at the leaf.
-    const O_DIRECTORY: i32 = 0o200000;
-    const O_NOFOLLOW: i32 = 0o400000;
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(O_DIRECTORY | O_NOFOLLOW)
-        .open(path)
+#[allow(clippy::unnecessary_cast)]
+fn modified(stat: &Stat) -> SystemTime {
+    system_time(stat.st_mtime as i64, stat.st_mtime_nsec as u32)
+}
+
+fn system_time(secs: i64, nanos: u32) -> SystemTime {
+    let nanos = Duration::new(0, nanos);
+    if secs >= 0 {
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64) + nanos
+    } else {
+        SystemTime::UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + nanos
+    }
 }
 
 fn report_io_failure(outcome: &mut ScanOutcome, path: &Path, action: &str, error: &io::Error) {
@@ -502,45 +522,35 @@ fn report_io_failure(outcome: &mut ScanOutcome, path: &Path, action: &str, error
 
 fn report_issue(outcome: &mut ScanOutcome, message: String) {
     outcome.failures += 1;
-    utils::warning(&message);
+    output::warning(&message);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::{self, File};
     use std::os::unix::fs::symlink;
     use std::os::unix::net::UnixListener;
     use std::process::Command;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use tempfile::TempDir;
 
-    static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
     const LOW_FD_ROOT_ENV: &str = "OXICLEAN_TMP_LOW_FD_ROOT";
     const SIBLING_COUNT: usize = 256;
     const NESTED_EVERY: usize = 8;
     const STALE_FILE_BYTES: u64 = 5;
     const NESTED_FILE_BYTES: u64 = 12;
 
-    struct Fixture(PathBuf);
+    /// A scratch directory whose `root()` is the tree under test, leaving room
+    /// beside it for files that must stay outside the scan.
+    struct Fixture(TempDir);
 
     impl Fixture {
         fn new() -> Self {
-            let base = PathBuf::from("/tmp/opencode");
-            fs::create_dir_all(&base).unwrap();
-            let id = NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed);
-            let path = base.join(format!("oxiclean_tmp_{}_{}", std::process::id(), id));
-            let _ = fs::remove_dir_all(&path);
-            fs::create_dir_all(&path).unwrap();
-            Self(path)
+            Self(tempfile::tempdir().unwrap())
         }
 
         fn root(&self) -> PathBuf {
-            self.0.join("root")
-        }
-    }
-
-    impl Drop for Fixture {
-        fn drop(&mut self) {
-            let _ = fs::remove_dir_all(&self.0);
+            self.0.path().join("root")
         }
     }
 
@@ -556,24 +566,18 @@ mod tests {
         set_times(path, accessed, modified);
     }
 
-    fn scanned_empty_directory(
-        path: &Path,
-        now: SystemTime,
-        outcome: &mut ScanOutcome,
-    ) -> DirectoryFrame {
-        let metadata = fs::symlink_metadata(path).unwrap();
-        let inactive = directory_is_inactive(&metadata, path, now, outcome);
-        let handle = open_directory(path).unwrap();
-        let entries = fs::read_dir(fd_path(&handle)).unwrap();
-        DirectoryFrame {
-            handle,
-            display_path: path.to_path_buf(),
-            name_in_parent: Some(path.file_name().unwrap().to_os_string()),
-            scanned_metadata: metadata,
+    fn scanned_empty_directory(path: &Path, now: SystemTime) -> DirectoryFrame {
+        let stat = statat(CWD, path, AtFlags::SYMLINK_NOFOLLOW).unwrap();
+        let inactive =
+            is_stale(now, accessed(&stat), MAX_AGE) && is_stale(now, modified(&stat), MAX_AGE);
+        DirectoryFrame::new(
+            open_directory(CWD, path).unwrap(),
+            path.to_path_buf(),
+            Some(path.file_name().unwrap().to_os_string()),
+            FileIdentity::from_stat(&stat),
             inactive,
-            would_be_empty: true,
-            entries,
-        }
+        )
+        .unwrap()
     }
 
     #[test]
@@ -642,10 +646,11 @@ mod tests {
     #[test]
     fn access_age_includes_the_24_hour_boundary_and_preserves_future_times() {
         let now = SystemTime::UNIX_EPOCH + Duration::from_secs(2_000_000);
-        assert!(is_stale(now - MAX_AGE, now));
-        assert!(is_stale(now - MAX_AGE - Duration::from_secs(1), now));
-        assert!(!is_stale(now - MAX_AGE + Duration::from_nanos(1), now));
-        assert!(!is_stale(now + Duration::from_secs(1), now));
+        let stale = |latest| is_stale(now, latest, MAX_AGE);
+        assert!(stale(now - MAX_AGE));
+        assert!(stale(now - MAX_AGE - Duration::from_secs(1)));
+        assert!(!stale(now - MAX_AGE + Duration::from_nanos(1)));
+        assert!(!stale(now + Duration::from_secs(1)));
     }
 
     #[test]
@@ -715,7 +720,7 @@ mod tests {
     #[test]
     fn directory_only_runs_report_counts_without_adding_file_bytes() {
         let fixture = Fixture::new();
-        let dry_root = fixture.0.join("dry-root");
+        let dry_root = fixture.0.path().join("dry-root");
         let actual_root = fixture.root();
         let dry_directory = dry_root.join("empty");
         let actual_directory = actual_root.join("empty");
@@ -789,7 +794,7 @@ mod tests {
         let now = SystemTime::now();
         let recent = directory.join("recent");
         stale_file(&recent, now - Duration::from_secs(60), now, b"keep");
-        let target = fixture.0.join("symlink-target");
+        let target = fixture.0.path().join("symlink-target");
         fs::write(&target, b"outside").unwrap();
         let link = directory.join("link");
         symlink(&target, &link).unwrap();
@@ -860,9 +865,9 @@ mod tests {
         set_times(&dry_directory, old, old);
         set_times(&actual_directory, old, old);
         let mut outcome = ScanOutcome::default();
-        let dry_frame = scanned_empty_directory(&dry_directory, now, &mut outcome);
-        let actual_frame = scanned_empty_directory(&actual_directory, now, &mut outcome);
-        let parent_handle = open_directory(&root).unwrap();
+        let dry_frame = scanned_empty_directory(&dry_directory, now);
+        let actual_frame = scanned_empty_directory(&actual_directory, now);
+        let parent_handle = open_directory(CWD, &root).unwrap();
 
         fs::rename(&dry_directory, root.join("scanned-dry-directory")).unwrap();
         fs::create_dir(&dry_directory).unwrap();
@@ -897,8 +902,8 @@ mod tests {
         let old = now - MAX_AGE - Duration::from_secs(30);
         set_times(&directory, old, old);
         let mut outcome = ScanOutcome::default();
-        let frame = scanned_empty_directory(&directory, now, &mut outcome);
-        let parent_handle = open_directory(&root).unwrap();
+        let frame = scanned_empty_directory(&directory, now);
+        let parent_handle = open_directory(CWD, &root).unwrap();
         let concurrent = directory.join("concurrent");
         fs::write(&concurrent, b"keep").unwrap();
 
@@ -958,9 +963,9 @@ mod tests {
         let fixture = Fixture::new();
         let root = fixture.root();
         fs::create_dir(&root).unwrap();
-        let outside_file = fixture.0.join("outside");
+        let outside_file = fixture.0.path().join("outside");
         let file_link = root.join("file-link");
-        let outside_dir = fixture.0.join("outside-dir");
+        let outside_dir = fixture.0.path().join("outside-dir");
         let outside_nested_file = outside_dir.join("old");
         let directory_link = root.join("directory-link");
         let now = SystemTime::now();
@@ -999,7 +1004,7 @@ mod tests {
     #[test]
     fn inspect_file_preserves_file_whose_access_time_changed_since_scan() {
         let fixture = Fixture::new();
-        let path = fixture.0.join("accessed-after-scan");
+        let path = fixture.0.path().join("accessed-after-scan");
         let now = SystemTime::now();
         stale_file(
             &path,
@@ -1007,11 +1012,13 @@ mod tests {
             now,
             b"recently accessed",
         );
-        let scanned_metadata = fs::symlink_metadata(&path).unwrap();
+        let parent = open_directory(CWD, fixture.0.path()).unwrap();
+        let name = OsStr::new("accessed-after-scan");
+        let scanned = lstat_at(&parent, name).unwrap();
         set_times(&path, now - Duration::from_secs(60), now);
         let mut outcome = ScanOutcome::default();
 
-        inspect_file(&path, &path, &scanned_metadata, false, now, &mut outcome);
+        inspect_file(&parent, name, &path, &scanned, false, now, &mut outcome);
 
         assert!(path.exists());
         assert_eq!(outcome.removed, 0);
@@ -1034,7 +1041,7 @@ mod tests {
     #[test]
     fn symlink_root_is_refused_without_traversing_its_target() {
         let fixture = Fixture::new();
-        let target = fixture.0.join("target");
+        let target = fixture.0.path().join("target");
         fs::create_dir(&target).unwrap();
         let outside = target.join("old");
         let now = SystemTime::now();

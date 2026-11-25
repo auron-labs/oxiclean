@@ -28,23 +28,55 @@ OxiClean is a single-binary Rust 2021 Linux CLI for cleaning distro/package-mana
 
 ## Repository Layout
 
-- `src/main.rs` parses CLI flags, resolves selected operations, orchestrates output, and owns JSON/quiet/verbose mode setup.
-- `src/detect.rs` detects distro family, AUR helpers, privilege helper, disk type, and read-only roots.
-- `src/clean.rs` contains system cleanup operations; many functions are safety-sensitive and unit-tested near the bottom of the file.
-- `src/dev.rs` owns opt-in `--dev` cache scanning/cleaning and its safety rules.
+- `src/main.rs` parses, runs the selected operations in order through one `match`, and exits; it holds no policy.
+- `src/cli.rs` owns the clap `Cli`, the `Op` enum (every operation once: name, `in_all`, `needs_privileges`), `Selection` (resolved operations plus the projects root), and `RunOptions` (`dry_run`, `deep`, `yes`, `explicit`) that every operation entry point takes.
+- `src/report.rs` owns the system header, totals block, the single `--json` object and `--json` error objects (all via `serde_json`).
+- `src/detect.rs` detects distro family, AUR helpers, disk type, and read-only roots, and bundles them as `SystemInfo` (mount facts come from `mounts`).
+- `src/mounts.rs` owns the one `/proc/self/mountinfo` parser (`MountTable`: covering mount, writability, nested mounts, octal-unescaped mount points).
+- `src/system/` contains system cleanup operations, one file per section: `packages.rs` (package cache and orphans per distro, portage helpers), `nix.rs`, `aur.rs`, `user_cache.rs`, `apps.rs` (Flatpak, Snap), `journal.rs`, `trash.rs`, `coredumps.rs`, `trim.rs`. `mod.rs` re-exports the entry points `main.rs` calls (each takes `RunOptions` and owns its "not installed" skip line, printed only when `opts.explicit`) and owns the shared privileged-delete helpers. Many functions are safety-sensitive and unit-tested inline.
+- `src/dev/` owns opt-in `--dev` cache scanning/cleaning and its safety rules. `mod.rs` holds the `Tool` descriptor (resolver, note, `--deep` gate, busy-process guard, scan/clean `Kind`), the `TOOLS` table in display order, the summary and `run`; `scope.rs` the shared root validation, sizing, measured removal and scope-checked owner-command runner; `paths.rs` the env → tool probe → default resolver; `node.rs`, `python.rs`, `nuget.rs`, `releases.rs`, `agents.rs` and `tools.rs` define the tools. A new tool is one `Tool` static plus an entry in `TOOLS`. `dev::protected_user_cache_paths()` lists every cache location `--dev` manages.
+- `src/projects/` owns `--projects-root` cleanup: `mod.rs` (report types, `run`), `family.rs` (`ArtifactFamily`: names, manifests, generated-shape guards), `discovery.rs`, `evaluate.rs` (the safety checks shared by evaluation and final revalidation), `activity.rs`, `git.rs`, `inspect.rs` (no-follow fs reads that return `CandidateReason`), `render.rs` (human report).
 - `src/update.rs` owns `oxiclean --update`; it must not overwrite package-manager-owned installs.
-- `src/utils.rs` centralizes command execution, privilege escalation, captured stderr, output modes, and filesystem helpers.
-- `tests/cli_test.rs` runs the compiled binary through Cargo's `CARGO_BIN_EXE_oxiclean` integration-test path.
+- `src/output.rs` owns quiet/JSON/verbose mode (JSON overrides verbose in `output::init`), status lines, banner, `confirm`, and `format_size`.
+- `src/exec.rs` owns command execution: trusted-directory resolution with a hardened `PATH`, captured stderr, user-`PATH` tools with timeout and process-group kill (`run_user_command` exposes the exit code), `Privilege`, and elevation. `main` records the escalator once with `exec::set_privilege(exec::find_privilege())`; everything else calls `exec::elevated*` and reads `exec::privilege()`.
+- `src/process.rs` answers "is this program running" from `/proc`, scoped to the invoking user.
+- `src/removal.rs` owns `dir_size`, `rm_contents`, `MeasuredContents`, the shared `FileIdentity`/`FileStamp` change-detection types, and `is_stale` (age against a threshold, a future timestamp never stale).
+- `src/roots.rs` owns home/XDG resolution, the effective uid, user-cache-root validation, and the protected-path policy (`is_protected_system_path` for cache roots, `is_protected_projects_root` for projects roots; one shared system-tree list and one `lib*` tree rule).
+- `tests/cli_test.rs` runs the compiled binary through Cargo's `CARGO_BIN_EXE_oxiclean` integration-test path. `tests/common/fixtures.rs` holds the fixtures shared by the integration tests and, through `#[path]`, by `src/test_support.rs`.
 
 ## Safety-Critical Behavior
 
 - Prefer `--dry-run` examples and tests; do not run real cleanup commands like `oxiclean --all`, `--dev`, `--deep`, `--trim`, or `--update` as verification unless explicitly requested.
-- `--all` must not imply `--dev` or `--trim`; this invariant is encoded in `Ops::resolve` tests.
-- `--skip` is only valid with `--all` and only for the skippable system operation names in `SKIPPABLE_OPS`.
+- `--all` must not imply `--dev` or `--trim`; this invariant is encoded in `Selection::resolve` tests.
+- `--skip` is only valid with `--all` and only for operations where `Op::in_all()` (the clap value parser enforces it).
+- `--json` declines every confirmation unless `--yes` is given (`output::confirm` returns false); `--deep` still gates deep steps.
 - JSON mode must print exactly one JSON object on stdout: no banner, colors, helper output, or prompts.
 - Quiet mode hides info/banner chatter but still prints action results; verbose mode restores helper output except JSON mode must own stdout.
 - Dev-cache cleanup must not delete installed binaries, virtualenvs, pnpm stores by hand, model weights, or caches that require redownload unless gated by `--deep`.
 - Self-update must verify a real ELF, expected version, libc-compatible execution, and package-manager ownership before replacing the binary atomically.
+
+## Reuse Map
+
+Look here before writing a helper; each capability has one owner.
+
+| Capability | Use |
+|---|---|
+| Effective uid | `roots::effective_uid()` (rustix `geteuid`); never parse `/proc/self/status` |
+| PATH lookup | `exec::resolve_user` / `exec::which` (user `PATH`), `exec::resolve_trusted` (trusted dirs); both use the `which` crate and require an executable file |
+| Trusted command exit status | `exec::status_trusted`; output via `exec::capture_trusted` (requires success) |
+| Privileged command, recorded escalator | `exec::elevated[_quiet]`, `exec::privilege()`; set once in `main` |
+| Age against a threshold | `removal::is_stale` |
+| Directory-relative no-follow file operations (`openat`/`statat`/`unlinkat`) | rustix (`rustix::fs`), as `tmp.rs` and `update.rs` do |
+| Process-group kill, open flags | rustix (`kill_process_group`, `OFlags`), not hand-declared FFI or numeric flags |
+| File identity ("is this still the same inode") | `removal::FileIdentity`; with ctime/mode/uid, `removal::FileStamp` |
+| Directory size, emptying a directory | `removal::dir_size`, `removal::rm_contents`, `removal::MeasuredContents` (`scan_selected_lenient` when unreadable entries must not block the rest, e.g. `~/.cache`) |
+| Home, XDG cache/data | `roots::home_dir`, `roots::xdg_cache_join`, `roots::xdg_data_join`; whole-cache root `roots::user_cache_base[_from_environment]` (relative `XDG_CACHE_HOME` refused); XDG data home `roots::data_home` / `roots::xdg_data_join` (relative `XDG_DATA_HOME` ignored) |
+| Privileged delete under a directory / of selected paths (system ops) | `system::elevated_delete_under`, `system::elevated_rm` |
+| Parse a human size (`48.1M`, `2.3 MiB`, `1.2GB`) | the `parse-size` crate: `system::BINARY_SIZE` for journalctl/Nix, `parse_size::parse_size` (decimal) for Docker |
+| Process running | `process::process_running` |
+| Mount table (backing mount, read-only, nested mounts) | `mounts::MountTable` |
+| Tool cache location (env, then probe, then default) | `dev::paths::locate`, `dev::paths::tool_home` |
+| Test fixtures: temp dirs, executable script, fake running tool, test run under a controlled environment | `tempfile::TempDir`, `test_support::{write_executable, busy_process, isolated}` |
 
 ## Testing Notes
 
