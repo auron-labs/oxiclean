@@ -1,23 +1,12 @@
-scope: project
+extends:
+    - core
+    - rust
 agent:
-  - codex
-  - opencode
-
+    - codex
+    - opencode
+    - claude-code
+scope: project
 skills:
-  - source: https://github.com/Jeffallan/claude-skills
-    skills:
-      - architecture-designer
-      - code-documenter
-      - rust-engineer
-      - test-master
-      - the-fool
-  - source: https://github.com/mattpocock/skills
-    skills:
-      - code-review
-      - codebase-design
-      - grill-with-docs
-      - implement
-      - to-spec
-      - to-tickets
-      - wait-what
-      - grilling
+    - source: /home/aaron/Code/agent-skills/skills
+      skills:
+        - untangle-codebase
