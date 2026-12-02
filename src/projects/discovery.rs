@@ -107,6 +107,24 @@ fn inspect_entry(entry: &DirEntry, root: &Path, mounts: &MountTable, discovery: 
         return;
     };
 
+    // Only `.terraform/providers` is removable; the rest of `.terraform` stays.
+    let path = if family == ArtifactFamily::Terraform {
+        if !metadata.is_dir() {
+            return;
+        }
+        let providers = path.join("providers");
+        match lstat(&providers) {
+            Ok(Some(_)) => providers,
+            Ok(None) => return,
+            Err(reason) => {
+                add_warning(&mut discovery.warnings, root, &providers, reason);
+                return;
+            }
+        }
+    } else {
+        path
+    };
+
     let (project_marker, marker_error) = match family.nearest_marker(&path, root) {
         Ok(marker) => (marker, None),
         Err(reason) => (None, Some(reason)),

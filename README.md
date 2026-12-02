@@ -110,7 +110,10 @@ Some caches are
 skipped while their owning tools are running.
 
 Project cleanup recognizes build markers for Cargo, Node, Python, .NET,
-Composer, Gradle, Terragrunt, Dart, Zig, Swift, CMake, and Meson. It checks
+Composer, Gradle, Terragrunt, Terraform/OpenTofu, Dart, Zig, Swift, CMake, and Meson.
+For Terraform and OpenTofu only a module's `.terraform/providers` downloads are
+removed (`terraform init` restores them); state, `modules/` and the rest of
+`.terraform` are kept. It checks
 staleness, ownership, Git tracking, generated shape, and mount boundaries.
 Artifacts in a clean linked Git worktree whose commit is already on the
 default branch are removed regardless of age. The worktree itself is removed

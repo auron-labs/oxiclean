@@ -27,6 +27,9 @@ pub(super) enum ArtifactFamily {
     Dart,
     Zig,
     Swift,
+    /// `.terraform` names the family; the candidate is its `providers` child,
+    /// since the rest of `.terraform` (backend state, modules) is not re-downloadable.
+    Terraform,
 }
 
 pub(super) enum MarkerMatch {
@@ -54,6 +57,7 @@ impl ArtifactFamily {
             ".dart_tool" => Self::Dart,
             ".zig-cache" | "zig-out" => Self::Zig,
             ".build" => Self::Swift,
+            ".terraform" => Self::Terraform,
             _ => return None,
         })
     }
@@ -66,6 +70,17 @@ impl ArtifactFamily {
         artifact: &Path,
         root: &Path,
     ) -> Result<Option<PathBuf>, CandidateReason> {
+        if self == Self::Terraform {
+            // `<module>/.terraform/providers`: only the module itself owns it.
+            let module = artifact.parent().and_then(Path::parent);
+            return match module.filter(|module| module.starts_with(root)) {
+                Some(module) => Ok(match terraform_marker(module)? {
+                    MarkerMatch::Found(marker) => Some(marker),
+                    _ => None,
+                }),
+                None => Ok(None),
+            };
+        }
         let mut current = artifact.parent();
         while let Some(directory) = current {
             if !directory.starts_with(root) {
@@ -89,6 +104,7 @@ impl ArtifactFamily {
     fn marker_in(self, directory: &Path) -> Result<MarkerMatch, CandidateReason> {
         let names: &[&str] = match self {
             Self::Dotnet => return dotnet_marker(directory),
+            Self::Terraform => return terraform_marker(directory),
             Self::Cargo => &["Cargo.toml"],
             Self::Cmake => &["CMakeLists.txt"],
             Self::CmakeOrMeson => &["CMakeLists.txt", "meson.build"],
@@ -128,6 +144,7 @@ impl ArtifactFamily {
         match self {
             Self::Dotnet => dotnet_generated_shape(artifact, marker, root, mounts),
             Self::CmakeOrMeson => cmake_build_evidence(artifact),
+            Self::Terraform => terraform_providers_shape(artifact),
             Self::Cargo
             | Self::Cmake
             | Self::Node
@@ -175,6 +192,55 @@ fn dotnet_marker(directory: &Path) -> Result<MarkerMatch, CandidateReason> {
         1 => MarkerMatch::Found(markers.remove(0)),
         _ => MarkerMatch::Ambiguous,
     })
+}
+
+/// A module holds `.tf`/`.tofu` sources or a dependency lock file.
+fn terraform_marker(directory: &Path) -> Result<MarkerMatch, CandidateReason> {
+    let Some(entries) = read_entries(directory)? else {
+        return Ok(MarkerMatch::None);
+    };
+    for entry in entries {
+        let name = entry.file_name();
+        let path = Path::new(&name);
+        let is_marker = name == ".terraform.lock.hcl"
+            || path
+                .extension()
+                .is_some_and(|extension| extension == "tf" || extension == "tofu");
+        if is_marker && lstat(&entry.path())?.is_some_and(|metadata| metadata.is_file()) {
+            return Ok(MarkerMatch::Found(entry.path()));
+        }
+    }
+    Ok(MarkerMatch::None)
+}
+
+/// `providers` holds only `<host>/<namespace>/<type>/<version>/<os_arch>`
+/// directories, where `<host>` is a registry hostname. A plain file or any
+/// other shape at those levels means it is not a pure provider download cache.
+fn terraform_providers_shape(providers: &Path) -> Result<bool, CandidateReason> {
+    const OS_ARCH_LEVEL: usize = 5;
+    fn layout(directory: &Path, level: usize) -> Result<bool, CandidateReason> {
+        if level == OS_ARCH_LEVEL {
+            return Ok(true);
+        }
+        let Some(entries) = read_entries(directory)? else {
+            return Ok(false);
+        };
+        if entries.is_empty() {
+            return Ok(false);
+        }
+        for entry in entries {
+            let child = entry.path();
+            if !lstat(&child)?.is_some_and(|metadata| metadata.is_dir()) {
+                return Ok(false);
+            }
+            let is_host = level != 0 || entry.file_name().to_str().is_some_and(|n| n.contains('.'));
+            if !is_host || !layout(&child, level + 1)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+    layout(providers, 0)
 }
 
 /// `bin` needs a build output named after the project; `obj` needs restore
@@ -264,7 +330,9 @@ mod tests {
     use super::*;
     use crate::projects::tests::dry_run_report;
     use crate::projects::{CandidateStatus, ProjectStatus};
-    use crate::test_support::projects::{canonical_tempdir, marker_project, old_dotnet_artifact};
+    use crate::test_support::projects::{
+        canonical_tempdir, make_old, marker_project, old_dotnet_artifact,
+    };
     use crate::test_support::{permissions_enforced, ModeGuard};
     use std::fs;
 
@@ -528,6 +596,92 @@ mod tests {
             }
             assert!(artifact_path.exists());
         }
+    }
+
+    #[test]
+    fn terraform_candidate_is_only_the_providers_directory_of_a_module() {
+        for (label, marker, top, valid) in [
+            ("tf-source", "main.tf", "registry.terraform.io", true),
+            ("tofu-source", "main.tofu", "registry.opentofu.org", true),
+            (
+                "lock-file",
+                ".terraform.lock.hcl",
+                "registry.terraform.io",
+                true,
+            ),
+            (
+                "no-module-files",
+                "notes.txt",
+                "registry.terraform.io",
+                false,
+            ),
+            ("non-host-top-level", "main.tf", "hashicorp", false),
+        ] {
+            let (_root_dir, root) = canonical_tempdir();
+            let module = marker_project(&root, "project", marker);
+            let terraform = module.join(".terraform");
+            let providers = terraform.join("providers");
+            let binary_dir = providers
+                .join(top)
+                .join("hashicorp/aws/5.35.0/darwin_arm64");
+            fs::create_dir_all(&binary_dir).unwrap();
+            let binary = binary_dir.join("terraform-provider-aws_v5.35.0");
+            fs::write(&binary, "generated").unwrap();
+            fs::write(terraform.join("terraform.tfstate"), "{}").unwrap();
+            let mut aged = vec![binary.as_path()];
+            aged.extend(binary.ancestors().skip(1).take_while(|p| *p != module));
+            make_old(&aged);
+
+            let report = dry_run_report(&root);
+            assert!(
+                !report
+                    .candidates
+                    .iter()
+                    .any(|c| c.path == "project/.terraform"),
+                "{label}"
+            );
+            let candidate = report
+                .candidates
+                .iter()
+                .find(|c| c.path == "project/.terraform/providers");
+            match (valid, candidate) {
+                (true, Some(c)) => assert_eq!(c.status, CandidateStatus::WouldRemove, "{label}"),
+                (false, Some(c)) => assert_eq!(
+                    c.reason,
+                    Some(CandidateReason::ArtifactGuardFailed),
+                    "{label}"
+                ),
+                (false, None) => {}
+                (true, None) => panic!("{label}: missing candidate"),
+            }
+            assert!(terraform.join("terraform.tfstate").exists(), "{label}");
+        }
+    }
+
+    #[test]
+    fn terraform_providers_with_plain_files_or_no_providers_are_not_removed() {
+        let (_root_dir, root) = canonical_tempdir();
+        let plain = marker_project(&root, "plain", "main.tf");
+        let providers = plain.join(".terraform/providers");
+        fs::create_dir_all(providers.join("registry.terraform.io/hashicorp/aws/5.0.0/linux_amd64"))
+            .unwrap();
+        fs::write(providers.join("stray.txt"), "x").unwrap();
+        let stateful = marker_project(&root, "stateful", "main.tf");
+        fs::create_dir_all(stateful.join(".terraform")).unwrap();
+        fs::write(stateful.join(".terraform/terraform.tfstate"), "{}").unwrap();
+
+        let report = dry_run_report(&root);
+        let stray = report
+            .candidates
+            .iter()
+            .find(|c| c.path == "plain/.terraform/providers")
+            .unwrap();
+        assert_eq!(stray.status, CandidateStatus::Skipped);
+        assert_eq!(stray.reason, Some(CandidateReason::ArtifactGuardFailed));
+        assert!(!report
+            .candidates
+            .iter()
+            .any(|c| c.path.starts_with("stateful")));
     }
 
     #[test]
