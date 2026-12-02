@@ -96,8 +96,8 @@ roots before direct deletion. It protects installed Cargo binaries, Poetry
 virtual environments, model weights, and other persistent state. pnpm store
 maintenance uses `pnpm store prune` rather than deleting the store directory,
 and aube uses `aube store prune`. Tool versions no mise config selects are
-removed with `mise prune --tools`. Superseded Codex daemon, T3 runtime, and
-Claude Code releases are removed when nothing runs from them and the tool no
+removed with `mise prune --tools`. Superseded Codex daemon, T3 runtime, local T3
+builds (`t3code-local/build-*`), and Claude Code releases are removed when nothing runs from them and the tool no
 longer points at them. OpenCode undo snapshots are removed once their project
 directory is gone or after 30 days without a new snapshot. Older cached versions
 of a package in the bun install cache are removed while bun is not running,

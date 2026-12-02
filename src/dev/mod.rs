@@ -333,6 +333,7 @@ static TOOLS: &[&Tool] = &[
     &agents::CODEX_STAGING,
     &releases::CODEX_DAEMON,
     &releases::T3_RUNTIME,
+    &releases::T3_LOCAL_BUILDS,
     &releases::CLAUDE,
     &agents::OPENCODE,
     &agents::OPENCODE_SNAPSHOTS,

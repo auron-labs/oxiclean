@@ -62,6 +62,16 @@ static T3_RUNTIME_LAYOUT: ReleaseLayout = ReleaseLayout {
     install_lock: false,
 };
 
+static T3_LOCAL_BUILDS_LAYOUT: ReleaseLayout = ReleaseLayout {
+    // The builds sit directly in `<xdg data home>/t3code-local`, so the data
+    // home is the root and `t3code-local` the release directory.
+    root: || roots::xdg_data_join(""),
+    releases_dir: "t3code-local",
+    keep_set: t3_local_builds_keep_set,
+    is_release: is_t3_local_build,
+    install_lock: false,
+};
+
 static CLAUDE_LAYOUT: ReleaseLayout = ReleaseLayout {
     // `claude_keep_set` derives `~/.local` from this root.
     root: || roots::home_join(".local/share/claude"),
@@ -85,6 +95,14 @@ pub(super) static T3_RUNTIME: Tool = Tool {
     redownload: false,
     busy: None,
     kind: Kind::Releases(&T3_RUNTIME_LAYOUT),
+};
+
+pub(super) static T3_LOCAL_BUILDS: Tool = Tool {
+    name: "t3 local builds",
+    note: "superseded releases",
+    redownload: false,
+    busy: None,
+    kind: Kind::Releases(&T3_LOCAL_BUILDS_LAYOUT),
 };
 
 pub(super) static CLAUDE: Tool = Tool {
@@ -199,6 +217,47 @@ fn is_t3_runtime_version(path: &Path, metadata: &Metadata) -> bool {
         && !metadata.file_type().is_symlink()
         && !is_hidden(path)
         && is_plain_file(&path.join(".install-complete"))
+}
+
+fn is_t3_local_build(path: &Path, metadata: &Metadata) -> bool {
+    metadata.is_dir()
+        && !metadata.file_type().is_symlink()
+        && path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"build-"))
+        && is_plain_file(&path.join("bin.mjs"))
+}
+
+/// Locally built T3 trees live in `t3code-local/build-*` and nothing prunes
+/// them. `current` selects the active build, whose `previous-current` link
+/// names the build to roll back to; the newest build may be an install not yet
+/// switched to.
+fn t3_local_builds_keep_set(_root: &Path, releases: &Path) -> Option<Vec<OsString>> {
+    let current = std::fs::read_link(releases.join("current")).ok()?;
+    let mut keep = vec![release_pointer(releases, current.clone())?];
+
+    match std::fs::read_link(current.join("previous-current")) {
+        Ok(target) => keep.push(release_pointer(releases, target)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+
+    let mut newest: Option<(std::time::SystemTime, OsString)> = None;
+    for entry in std::fs::read_dir(releases).ok()? {
+        let entry = entry.ok()?;
+        let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
+        if !is_t3_local_build(&entry.path(), &metadata) {
+            continue;
+        }
+        let modified = metadata.modified().ok()?;
+        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
+            newest = Some((modified, entry.file_name()));
+        }
+    }
+    keep.extend(newest.map(|(_, name)| name));
+    keep.sort();
+    keep.dedup();
+    Some(keep)
 }
 
 /// Claude Code's native installer keeps each version as a single executable in
@@ -655,6 +714,69 @@ mod tests {
         fs::write(versions.join("0.0.9/.install-complete"), b"").unwrap();
         fs::write(root.join("service-state.json"), r#"{"protocol":3}"#).unwrap();
         assert!(scan().is_none(), "accepted state without an active version");
+    }
+
+    #[test]
+    fn t3_local_builds_keep_current_rollback_and_newest() {
+        let base = tempfile::tempdir().unwrap();
+        let ctx = ctx_in(&base);
+        let root = base.path().join("share");
+        let builds = root.join("t3code-local");
+        let day = Duration::from_secs(24 * 60 * 60);
+        let now = SystemTime::now();
+        let ages = [
+            ("build-a", 5),
+            ("build-b", 4),
+            ("build-c", 3),
+            ("build-d", 2),
+        ];
+        for (name, _) in ages {
+            fs::create_dir_all(builds.join(name)).unwrap();
+            fs::write(builds.join(name).join("bin.mjs"), b"x").unwrap();
+        }
+        fs::create_dir_all(builds.join("build-incomplete")).unwrap();
+        let builds = builds.canonicalize().unwrap();
+        symlink(builds.join("build-c"), builds.join("current")).unwrap();
+        symlink(
+            builds.join("build-b"),
+            builds.join("build-c/previous-current"),
+        )
+        .unwrap();
+        // Set after the links: adding one touches its directory's mtime.
+        for (name, age_days) in ages {
+            File::open(builds.join(name))
+                .unwrap()
+                .set_times(FileTimes::new().set_modified(now - day * age_days))
+                .unwrap();
+        }
+        let scan = || {
+            scan(
+                &ctx,
+                &T3_LOCAL_BUILDS,
+                &T3_LOCAL_BUILDS_LAYOUT,
+                Some(root.clone()),
+            )
+        };
+
+        let mut cache = scan().expect("build-a is superseded");
+        assert_eq!(cache.size, 1);
+        assert_eq!(crate::dev::clean_row(&mut cache, &ctx), 1);
+        assert!(!builds.join("build-a").exists());
+        for kept in ["build-b", "build-c", "build-d", "build-incomplete"] {
+            assert!(builds.join(kept).exists(), "removed {kept}");
+        }
+
+        fs::create_dir_all(builds.join("build-old")).unwrap();
+        fs::write(builds.join("build-old/bin.mjs"), b"x").unwrap();
+        fs::remove_file(builds.join("build-c/previous-current")).unwrap();
+        symlink(
+            base.path().join("outside"),
+            builds.join("build-c/previous-current"),
+        )
+        .unwrap();
+        assert!(scan().is_none(), "pruned with an unreadable rollback link");
+        fs::remove_file(builds.join("current")).unwrap();
+        assert!(scan().is_none(), "pruned without a current build");
     }
 
     #[test]
