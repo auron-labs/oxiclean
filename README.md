@@ -56,7 +56,7 @@ and OpenCode conversation maintenance require their own explicit selection.
 | `--journal`, `--trash`, `--coredumps` | Journal retention, user trash, or saved crash reports |
 | `--tmp` | Native cleanup of stale files and empty directories in `/tmp`, plus orphaned `~/.tmpXXXXXX` temporary files (24-hour threshold) |
 | `--dev` | Guarded development-tool caches; expensive downloads require `--deep` |
-| `--projects-root DIR` | Rebuildable project artifacts older than 7 whole days by default, or in clean Git worktrees already merged into the default branch |
+| `--projects-root DIR` | Rebuildable project artifacts older than 7 whole days by default, or in clean Git worktrees already merged into the default branch; idle, clean, merged linked worktrees are removed whole |
 | `--docker` | Stopped containers, unused networks, dangling images and unused images created more than 30 days ago (every unused image with `--deep`), build cache, and all unused volumes including named volumes and their data |
 | `--trim` | SSD/NVMe TRIM for fstab-listed mounts; requires root |
 
@@ -113,7 +113,11 @@ Project cleanup recognizes build markers for Cargo, Node, Python, .NET,
 Composer, Gradle, Terragrunt, Dart, Zig, Swift, CMake, and Meson. It checks
 staleness, ownership, Git tracking, generated shape, and mount boundaries.
 Artifacts in a clean linked Git worktree whose commit is already on the
-default branch are removed regardless of age.
+default branch are removed regardless of age. The worktree itself is removed
+with `git worktree remove` (never `--force`, branches are kept) once it is
+unlocked, clean, owned by you, unused by any running process, and idle for the
+minimum age; its artifacts are then not listed separately. If Git refuses, the
+worktree is preserved and reported.
 Uncertain candidates are preserved and an incomplete scan exits with failure.
 This operation never escalates privileges. Read the
 [project cleanup contract](docs/projects-cleanup.md) before enabling it.

@@ -4,10 +4,12 @@ use super::inspect::{lstat, VCS_ADMIN_DIRS};
 use crate::exec::{self, UserCommandOutput};
 use std::ffi::OsStr;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const GIT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Removing a worktree deletes its whole tree, build output included.
+const WORKTREE_REMOVE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// Whether a candidate holds files Git tracks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -98,6 +100,16 @@ pub(super) fn tracking(candidate: &Path, marker: &Path) -> Tracking {
 /// holds finished work, so its build output is removable however recently it
 /// was built. A worktree still at a default-branch tip is treated as new work.
 pub(super) fn is_merged_worktree(directory: &Path) -> bool {
+    is_clean_and_landed(directory, false)
+}
+
+/// Like [`is_merged_worktree`], but a worktree sitting at a default-branch tip
+/// also counts: it holds no work of its own, and callers gate on idleness.
+pub(super) fn is_landed_worktree(directory: &Path) -> bool {
+    is_clean_and_landed(directory, true)
+}
+
+fn is_clean_and_landed(directory: &Path, allow_tip: bool) -> bool {
     let Some(dirs) = git_stdout(
         directory,
         &[
@@ -155,7 +167,7 @@ pub(super) fn is_merged_worktree(directory: &Path) -> bool {
             .map(|tip| (reference.as_str(), tip))
         })
         .collect();
-    if tips.is_empty() || tips.iter().any(|(_, tip)| *tip == head) {
+    if tips.is_empty() || (!allow_tip && tips.iter().any(|(_, tip)| *tip == head)) {
         return false;
     }
     tips.iter().any(|(reference, _)| {
@@ -169,6 +181,59 @@ pub(super) fn is_merged_worktree(directory: &Path) -> bool {
         &["status", "--porcelain", "--untracked-files=normal"],
     )
     .is_some_and(|status| status.is_empty())
+}
+
+/// A linked worktree as the main repository sees it.
+pub(super) struct LinkedWorktree {
+    /// The main worktree's directory.
+    pub(super) main: PathBuf,
+    pub(super) locked: bool,
+}
+
+/// What `git worktree list` says about `directory` when it is a linked
+/// worktree of a non-bare repository; `None` for a main worktree, a bare
+/// repository, or when Git cannot say.
+pub(super) fn linked_worktree(directory: &Path) -> Option<LinkedWorktree> {
+    let listing = git_stdout(directory, &["worktree", "list", "--porcelain"])?;
+    let canonical = fs::canonicalize(directory).ok()?;
+    let mut records = listing.split("\n\n").map(|record| {
+        let path = record
+            .lines()
+            .find_map(|line| line.strip_prefix("worktree "));
+        let flag = |name: &str| {
+            record
+                .lines()
+                .any(|line| line == name || line.starts_with(&format!("{name} ")))
+        };
+        (path.map(PathBuf::from), flag("bare"), flag("locked"))
+    });
+    let (Some(main), false, _) = records.next()? else {
+        return None;
+    };
+    let locked = records.find_map(|(path, _, locked)| {
+        let path = fs::canonicalize(path?).ok()?;
+        (path == canonical).then_some(locked)
+    })?;
+    Some(LinkedWorktree { main, locked })
+}
+
+/// Remove a linked worktree with plain `git worktree remove`: Git refuses
+/// when the tree is dirty or locked, and that refusal is final.
+pub(super) fn remove_worktree(main: &Path, worktree: &Path) -> bool {
+    exec::run_user_command(
+        "git",
+        &[
+            "-C".as_ref(),
+            main.as_os_str(),
+            "worktree".as_ref(),
+            "remove".as_ref(),
+            "--".as_ref(),
+            worktree.as_os_str(),
+        ],
+        WORKTREE_REMOVE_TIMEOUT,
+        &[("LC_ALL", Path::new("C"))],
+    )
+    .is_some_and(|output| output.success)
 }
 
 /// Whether any VCS admin directory sits in `path` or an ancestor up to the

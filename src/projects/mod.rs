@@ -17,7 +17,10 @@ use crate::mounts::MountTable;
 use crate::removal::FileStamp;
 use crate::roots;
 use activity::{age_days, Activity};
-use evaluate::{evaluate_candidate, revalidate_candidate, MountState, Revalidated, RunContext};
+use evaluate::{
+    evaluate_candidate, evaluate_worktree, revalidate_candidate, MountState, Revalidated,
+    RunContext,
+};
 use family::ArtifactFamily;
 use serde::Serialize;
 use std::fmt;
@@ -80,6 +83,7 @@ pub(crate) enum CandidateReason {
     IncompleteScan,
     DeletionFailed,
     CandidateDisappeared,
+    WorktreeRemoveRefused,
 }
 
 impl CandidateReason {
@@ -101,10 +105,29 @@ pub(crate) enum ProjectStatus {
     Failed,
 }
 
+/// What a candidate record removes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CandidateKind {
+    /// A rebuildable artifact directory inside a project.
+    Artifact,
+    /// A whole linked Git worktree, removed through `git worktree remove`.
+    Worktree,
+}
+
+impl CandidateKind {
+    fn is_artifact(&self) -> bool {
+        *self == Self::Artifact
+    }
+}
+
 /// A stable, root-relative report record.
 #[derive(Debug, Clone, Serialize)]
 pub(crate) struct ProjectCandidate {
     path: String,
+    /// Omitted for artifacts so existing records keep their shape.
+    #[serde(skip_serializing_if = "CandidateKind::is_artifact")]
+    kind: CandidateKind,
     status: CandidateStatus,
     age_days: Option<u64>,
     threshold_days: u64,
@@ -121,8 +144,12 @@ pub(crate) struct ProjectCandidate {
     parent_abs: PathBuf,
     #[serde(skip)]
     project_marker: Option<PathBuf>,
+    /// `None` for a worktree, which no artifact family describes.
     #[serde(skip)]
-    family: ArtifactFamily,
+    family: Option<ArtifactFamily>,
+    /// The repository's main worktree, for a worktree candidate.
+    #[serde(skip)]
+    worktree_main: Option<PathBuf>,
     #[serde(skip)]
     identity: Option<FileStamp>,
     #[serde(skip)]
@@ -276,7 +303,27 @@ pub(crate) fn run(
     let discovery = discovery::discover(root, &mounts);
     report.warnings = discovery.warnings;
 
-    for discovered in discovery.candidates {
+    // Worktrees go first so the artifacts inside a removed one are not listed
+    // and counted a second time.
+    let mut claimed = Vec::new();
+    for path in discovery.worktrees {
+        let Some(mut candidate) = evaluate_worktree(path, &context, &mut report.warnings) else {
+            continue;
+        };
+        if candidate.eligible {
+            settle(&mut candidate, opts.dry_run, &context, &mut report.warnings);
+        }
+        if candidate.status.is_action() {
+            claimed.push(candidate.path_abs.clone());
+        }
+        report.candidates.push(candidate);
+    }
+
+    let unclaimed = discovery
+        .candidates
+        .into_iter()
+        .filter(|discovered| !claimed.iter().any(|path| discovered.path.starts_with(path)));
+    for discovered in unclaimed {
         let mut candidate = evaluate_candidate(discovered, &context, &mut report.warnings);
         if candidate.eligible {
             settle(&mut candidate, opts.dry_run, &context, &mut report.warnings);
@@ -341,6 +388,10 @@ impl ProjectCandidate {
             .ok_or(CandidateReason::ArtifactGuardFailed)
     }
 
+    fn family(&self) -> Result<ArtifactFamily, CandidateReason> {
+        self.family.ok_or(CandidateReason::ArtifactGuardFailed)
+    }
+
     fn record_activity(&mut self, activity: Activity, now: SystemTime) {
         self.age_days = Some(age_days(now, activity.latest));
         self.bytes = activity.bytes;
@@ -364,6 +415,15 @@ impl ProjectCandidate {
     }
 
     fn remove(&mut self, root: &Path, warnings: &mut Vec<ProjectWarning>) {
+        if let (CandidateKind::Worktree, Some(main)) = (self.kind, &self.worktree_main) {
+            if git::remove_worktree(main, &self.path_abs) {
+                self.status = CandidateStatus::Removed;
+                self.reason = None;
+            } else {
+                self.reject(CandidateReason::WorktreeRemoveRefused, root, warnings);
+            }
+            return;
+        }
         match fs::remove_dir_all(&self.path_abs) {
             Ok(()) => {
                 self.status = CandidateStatus::Removed;
@@ -703,5 +763,152 @@ mod tests {
         assert_eq!(outcome("merged"), (CandidateStatus::WouldRemove, true));
         assert_eq!(outcome("dirty"), (CandidateStatus::Recent, false));
         assert_eq!(outcome("fresh"), (CandidateStatus::Recent, false));
+    }
+
+    /// A repository with `.worktrees/` and `target/` ignored and one initial commit.
+    fn worktree_repo(root: &Path) -> PathBuf {
+        let repo = root.join("repo");
+        fs::create_dir(&repo).unwrap();
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fs::write(repo.join(".gitignore"), ".worktrees/\ntarget/\n").unwrap();
+        git(&repo, &["add", "."]);
+        git(&repo, &["commit", "-q", "-m", "init"]);
+        repo
+    }
+
+    /// A linked worktree holding one commit, merged into `main` when `merged`.
+    fn worktree_with_commit(repo: &Path, name: &str, merged: bool) -> PathBuf {
+        let worktree = repo.join(".worktrees").join(name);
+        git(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                name,
+                worktree.to_str().unwrap(),
+            ],
+        );
+        fs::write(worktree.join("change.txt"), name).unwrap();
+        git(&worktree, &["add", "change.txt"]);
+        git(&worktree, &["commit", "-q", "-m", name]);
+        if merged {
+            git(repo, &["merge", "-q", "--no-ff", "-m", "merge", name]);
+        }
+        fs::create_dir_all(worktree.join("target")).unwrap();
+        fs::write(worktree.join("target/out"), "artifact").unwrap();
+        worktree
+    }
+
+    fn git_output(dir: &Path, args: &[&str]) -> String {
+        let output = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .unwrap();
+        String::from_utf8(output.stdout).unwrap()
+    }
+
+    fn worktree_record<'a>(report: &'a ProjectsReport, name: &str) -> Option<&'a ProjectCandidate> {
+        let path = format!("repo/.worktrees/{name}");
+        report
+            .candidates
+            .iter()
+            .find(|candidate| candidate.path == path)
+    }
+
+    #[test]
+    fn idle_merged_worktrees_are_removed_whole_without_listing_their_artifacts() {
+        let (_root_dir, root) = canonical_tempdir();
+        let repo = worktree_repo(&root);
+        let merged = worktree_with_commit(&repo, "merged", true);
+        // Still at the default-branch tip: no work of its own.
+        let tip = repo.join(".worktrees/at-tip");
+        git(
+            &repo,
+            &["worktree", "add", "-q", "--detach", tip.to_str().unwrap()],
+        );
+
+        let dry = dry_run_report(&root);
+        for name in ["merged", "at-tip"] {
+            let record = worktree_record(&dry, name).unwrap();
+            assert_eq!(record.status, CandidateStatus::WouldRemove);
+            assert_eq!(record.kind, CandidateKind::Worktree);
+        }
+        assert!(dry.candidates.iter().all(|c| !c.path.ends_with("/target")));
+        assert!(merged.exists());
+
+        let report = run_report(&root, false, stale_now());
+        assert_eq!(
+            worktree_record(&report, "merged").unwrap().status,
+            CandidateStatus::Removed
+        );
+        assert!(!merged.exists() && !tip.exists());
+        assert!(report.bytes() > 0);
+        // The branch survives and the repository no longer lists the worktree.
+        assert!(!git_output(&repo, &["branch", "--list", "merged"]).is_empty());
+        assert!(!git_output(&repo, &["worktree", "list"]).contains("merged"));
+    }
+
+    #[test]
+    fn worktrees_that_are_unmerged_dirty_locked_or_in_use_are_kept() {
+        let (_root_dir, root) = canonical_tempdir();
+        let repo = worktree_repo(&root);
+        worktree_with_commit(&repo, "unmerged", false);
+        let dirty = worktree_with_commit(&repo, "dirty", true);
+        fs::write(dirty.join("scratch.txt"), "untracked").unwrap();
+        let locked = worktree_with_commit(&repo, "locked", true);
+        git(&repo, &["worktree", "lock", locked.to_str().unwrap()]);
+        let busy = worktree_with_commit(&repo, "busy", true);
+        let mut process = std::process::Command::new("sleep")
+            .arg("30")
+            .current_dir(&busy)
+            .spawn()
+            .unwrap();
+
+        let report = run_report(&root, false, stale_now());
+        process.kill().unwrap();
+        process.wait().unwrap();
+
+        for name in ["unmerged", "dirty", "locked", "busy"] {
+            assert!(worktree_record(&report, name).is_none(), "{name}");
+            assert!(repo.join(".worktrees").join(name).exists(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_worktree_idle_for_less_than_the_threshold_is_retained() {
+        let (_root_dir, root) = canonical_tempdir();
+        let repo = worktree_repo(&root);
+        let worktree = worktree_with_commit(&repo, "recent", true);
+
+        let report = run_report(&root, false, SystemTime::now());
+        let record = worktree_record(&report, "recent").unwrap();
+        assert_eq!(record.status, CandidateStatus::Recent);
+        assert_eq!(record.kind, CandidateKind::Worktree);
+        assert!(worktree.exists());
+    }
+
+    #[test]
+    fn the_main_worktree_is_never_a_worktree_candidate() {
+        let (_root_dir, root) = canonical_tempdir();
+        let repo = worktree_repo(&root);
+        let side = root.join("side");
+        git(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "side",
+                side.to_str().unwrap(),
+            ],
+        );
+        let report = dry_run_report(&root);
+        assert!(report.candidates.iter().all(|c| c.path != "repo"));
+        assert!(repo.join(".git").is_dir());
     }
 }

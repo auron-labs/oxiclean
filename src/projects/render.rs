@@ -1,7 +1,7 @@
 //! Human-readable rendering of a projects report. The JSON form is the
 //! report's `Serialize` output.
 
-use super::{CandidateReason, CandidateStatus, ProjectStatus, ProjectsReport};
+use super::{CandidateKind, CandidateReason, CandidateStatus, ProjectStatus, ProjectsReport};
 use crate::output;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -16,6 +16,18 @@ pub(crate) fn print_report(report: &ProjectsReport) {
             .unwrap_or_else(|| "n/a".to_string());
         let reason = candidate.reason.unwrap_or(CandidateReason::IncompleteScan);
         match candidate.status {
+            CandidateStatus::Removed if candidate.kind == CandidateKind::Worktree => {
+                output::success(&format!(
+                    "{} — worktree removed; merged; age={}d; bytes={}",
+                    candidate.path, age, candidate.bytes
+                ))
+            }
+            CandidateStatus::WouldRemove if candidate.kind == CandidateKind::Worktree => {
+                output::success(&format!(
+                    "{} — would remove worktree; merged; age={}d; bytes={}",
+                    candidate.path, age, candidate.bytes
+                ))
+            }
             CandidateStatus::Removed if candidate.merged_worktree => output::success(&format!(
                 "{} — removed; merged worktree; bytes={}",
                 candidate.path, candidate.bytes

@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 #[derive(Debug)]
 pub(super) struct Discovery {
     pub(super) candidates: Vec<DiscoveredCandidate>,
+    /// Directories holding a `.git` file: linked worktrees, or submodules that
+    /// later checks rule out.
+    pub(super) worktrees: Vec<PathBuf>,
     pub(super) warnings: Vec<ProjectWarning>,
 }
 
@@ -30,6 +33,7 @@ pub(super) struct DiscoveredCandidate {
 pub(super) fn discover(root: &Path, mounts: &MountTable) -> Discovery {
     let mut discovery = Discovery {
         candidates: Vec::new(),
+        worktrees: Vec::new(),
         warnings: Vec::new(),
     };
     walk_directory(root, root, mounts, &mut discovery);
@@ -96,6 +100,9 @@ fn inspect_entry(entry: &DirEntry, root: &Path, mounts: &MountTable, discovery: 
         return;
     }
     let Some(family) = family else {
+        if lstat(&path.join(".git")).is_ok_and(|git| git.is_some_and(|git| git.is_file())) {
+            discovery.worktrees.push(path.clone());
+        }
         walk_directory(&path, root, mounts, discovery);
         return;
     };

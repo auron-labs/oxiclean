@@ -3,15 +3,19 @@
 
 use super::activity::{assess, Activity};
 use super::discovery::DiscoveredCandidate;
-use super::git::{is_merged_worktree, tracking, Tracking};
+use super::git::{is_landed_worktree, is_merged_worktree, linked_worktree, tracking, Tracking};
 use super::inspect::lstat;
-use super::{relative_path, CandidateReason, CandidateStatus, ProjectCandidate, ProjectWarning};
+use super::{
+    relative_path, CandidateKind, CandidateReason, CandidateStatus, ProjectCandidate,
+    ProjectWarning,
+};
 use crate::mounts::MountTable;
+use crate::process::{process_running, ProcessMatcher};
 use crate::removal::{is_stale, FileStamp};
 use std::fs::{self, Metadata};
 use std::io;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 /// What one run knows that every candidate decision needs.
@@ -45,31 +49,104 @@ pub(super) fn evaluate_candidate(
     context: &RunContext,
     warnings: &mut Vec<ProjectWarning>,
 ) -> ProjectCandidate {
-    let parent_abs = discovered
-        .path
+    let mut candidate = new_candidate(discovered.path, CandidateKind::Artifact, context);
+    candidate.project_marker = discovered.project_marker;
+    candidate.family = Some(discovered.family);
+    if let Err(reason) = evaluate(&mut candidate, discovered.marker_error, context) {
+        candidate.reject(reason, context.root, warnings);
+    }
+    candidate
+}
+
+fn new_candidate(path: PathBuf, kind: CandidateKind, context: &RunContext) -> ProjectCandidate {
+    let parent_abs = path
         .parent()
         .map_or_else(|| context.root.to_path_buf(), Path::to_path_buf);
-    let mut candidate = ProjectCandidate {
-        path: relative_path(context.root, &discovered.path),
+    ProjectCandidate {
+        path: relative_path(context.root, &path),
+        kind,
         status: CandidateStatus::Skipped,
         age_days: None,
         threshold_days: context.threshold_days,
         bytes: 0,
         reason: None,
         merged_worktree: false,
-        path_abs: discovered.path,
+        path_abs: path,
         parent_abs,
-        project_marker: discovered.project_marker,
-        family: discovered.family,
+        project_marker: None,
+        family: None,
+        worktree_main: None,
         identity: None,
         parent_identity: None,
         mount: None,
         eligible: false,
-    };
-    if let Err(reason) = evaluate(&mut candidate, discovered.marker_error, context) {
+    }
+}
+
+/// Decide a directory holding a `.git` file. `None` unless it is a linked
+/// worktree that is unlocked, clean, landed on the default branch and unused;
+/// anything else is not a worktree candidate and its artifacts are judged on
+/// their own.
+pub(super) fn evaluate_worktree(
+    path: PathBuf,
+    context: &RunContext,
+    warnings: &mut Vec<ProjectWarning>,
+) -> Option<ProjectCandidate> {
+    let main = removable_worktree_main(&path)?;
+    let mut candidate = new_candidate(path, CandidateKind::Worktree, context);
+    candidate.worktree_main = Some(main);
+    if let Err(reason) = evaluate_worktree_dir(&mut candidate, context) {
         candidate.reject(reason, context.root, warnings);
     }
-    candidate
+    Some(candidate)
+}
+
+fn evaluate_worktree_dir(
+    candidate: &mut ProjectCandidate,
+    context: &RunContext,
+) -> Result<(), CandidateReason> {
+    let metadata = lstat(&candidate.path_abs)?.ok_or(CandidateReason::CandidateDisappeared)?;
+    let (identity, parent_identity) = check_location(candidate, &metadata, context)?;
+    let (mount, activity) = assess_worktree_dir(candidate, context)?;
+    candidate.identity = Some(identity);
+    candidate.parent_identity = Some(parent_identity);
+    candidate.mount = Some(mount);
+
+    candidate.record_activity(activity, context.now);
+    if is_stale(context.now, activity.latest, context.threshold) {
+        candidate.status = CandidateStatus::WouldRemove;
+        candidate.eligible = true;
+    } else {
+        candidate.status = CandidateStatus::Recent;
+        candidate.reason = Some(CandidateReason::NewerThanThreshold);
+    }
+    Ok(())
+}
+
+/// The worktree sits on a writable mount and can be fully measured.
+fn assess_worktree_dir(
+    candidate: &ProjectCandidate,
+    context: &RunContext,
+) -> Result<(MountState, Activity), CandidateReason> {
+    let mount = mount_state(context.mounts, &candidate.path_abs)?;
+    let activity = assess(&candidate.path_abs, context.root, context.mounts)?
+        .ok_or(CandidateReason::CandidateDisappeared)?;
+    Ok((mount, activity))
+}
+
+/// The main worktree of the repository `path` is a removable linked worktree
+/// of. A process using the tree, or one that cannot be ruled out, blocks it.
+fn removable_worktree_main(path: &Path) -> Option<PathBuf> {
+    let linked = linked_worktree(path)?;
+    if linked.locked || !is_landed_worktree(path) {
+        return None;
+    }
+    let in_use = process_running(&ProcessMatcher {
+        names: &[],
+        argv: &[],
+        under: &[path.to_path_buf()],
+    });
+    (in_use == Some(false)).then_some(linked.main)
 }
 
 fn evaluate(
@@ -125,14 +202,25 @@ pub(super) fn revalidate_candidate(
     if candidate.identity != Some(identity) || candidate.parent_identity != Some(parent_identity) {
         return Err(CandidateReason::ChangedDuringScan);
     }
-    let marker = candidate
-        .family
-        .nearest_marker(&candidate.path_abs, context.root)?;
-    if marker != candidate.project_marker {
-        return Err(CandidateReason::ArtifactGuardFailed);
+    let is_worktree = candidate.kind == CandidateKind::Worktree;
+    if is_worktree {
+        if removable_worktree_main(&candidate.path_abs) != candidate.worktree_main {
+            return Err(CandidateReason::ChangedDuringScan);
+        }
+    } else {
+        let marker = candidate
+            .family()?
+            .nearest_marker(&candidate.path_abs, context.root)?;
+        if marker != candidate.project_marker {
+            return Err(CandidateReason::ArtifactGuardFailed);
+        }
     }
 
-    let (mount, activity) = check_contents(candidate, &context)?;
+    let (mount, activity) = if is_worktree {
+        assess_worktree_dir(candidate, &context)?
+    } else {
+        check_contents(candidate, &context)?
+    };
     if candidate.mount.as_ref() != Some(&mount) {
         return Err(CandidateReason::ChangedDuringScan);
     }
@@ -186,7 +274,7 @@ fn check_contents(
     let marker = candidate.marker()?;
     let mount = mount_state(context.mounts, &candidate.path_abs)?;
 
-    if !candidate.family.has_generated_shape(
+    if !candidate.family()?.has_generated_shape(
         &candidate.path_abs,
         marker,
         context.root,
