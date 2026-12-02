@@ -10,6 +10,7 @@ mod evaluate;
 mod family;
 mod git;
 mod inspect;
+mod logs;
 mod render;
 
 use crate::cli::RunOptions;
@@ -366,7 +367,7 @@ fn settle(
                 candidate.status = CandidateStatus::WouldRemove;
                 candidate.reason = None;
             } else {
-                candidate.remove(context.root, warnings);
+                candidate.remove(context, warnings);
             }
         }
     }
@@ -414,7 +415,12 @@ impl ProjectCandidate {
         }
     }
 
-    fn remove(&mut self, root: &Path, warnings: &mut Vec<ProjectWarning>) {
+    fn remove(&mut self, context: &RunContext, warnings: &mut Vec<ProjectWarning>) {
+        let root = context.root;
+        if self.family == Some(ArtifactFamily::LaravelLogs) {
+            self.remove_stale_logs(context, warnings);
+            return;
+        }
         if let (CandidateKind::Worktree, Some(main)) = (self.kind, &self.worktree_main) {
             if git::remove_worktree(main, &self.path_abs) {
                 self.status = CandidateStatus::Removed;
@@ -443,6 +449,33 @@ impl ProjectCandidate {
                     &self.path_abs,
                     CandidateReason::DeletionFailed,
                 );
+            }
+        }
+    }
+}
+
+impl ProjectCandidate {
+    /// Remove only the stale log files; the directory itself stays.
+    fn remove_stale_logs(&mut self, context: &RunContext, warnings: &mut Vec<ProjectWarning>) {
+        let freed = self
+            .marker()
+            .and_then(|marker| logs::remove_stale(&self.path_abs, marker, context));
+        match freed {
+            Err(reason) => self.reject(reason, context.root, warnings),
+            Ok(freed) if freed == 0 && self.bytes > 0 => {
+                self.status = CandidateStatus::Failed;
+                self.reason = Some(CandidateReason::DeletionFailed);
+                add_warning(
+                    warnings,
+                    context.root,
+                    &self.path_abs,
+                    CandidateReason::DeletionFailed,
+                );
+            }
+            Ok(freed) => {
+                self.status = CandidateStatus::Removed;
+                self.reason = None;
+                self.bytes = freed;
             }
         }
     }

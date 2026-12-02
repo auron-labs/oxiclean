@@ -110,10 +110,14 @@ Some caches are
 skipped while their owning tools are running.
 
 Project cleanup recognizes build markers for Cargo, Node, Python, .NET,
-Composer, Gradle, Terragrunt, Terraform/OpenTofu, Dart, Zig, Swift, CMake, and Meson.
+Composer, Gradle, Terragrunt, Terraform/OpenTofu, Dart, Zig, Swift, CMake, Meson, and
+Laravel logs.
 For Terraform and OpenTofu only a module's `.terraform/providers` downloads are
 removed (`terraform init` restores them); state, `modules/` and the rest of
-`.terraform` are kept. It checks
+`.terraform` are kept. For a Laravel project (`artisan` beside `composer.json`)
+only `storage/logs/*.log` files older than the minimum age are removed one by
+one, skipping Git-tracked files and symlinks; the directory and its other
+contents stay. It checks
 staleness, ownership, Git tracking, generated shape, and mount boundaries.
 Artifacts in a clean linked Git worktree whose commit is already on the
 default branch are removed regardless of age. The worktree itself is removed

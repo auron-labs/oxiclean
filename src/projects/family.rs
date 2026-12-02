@@ -30,6 +30,9 @@ pub(super) enum ArtifactFamily {
     /// `.terraform` names the family; the candidate is its `providers` child,
     /// since the rest of `.terraform` (backend state, modules) is not re-downloadable.
     Terraform,
+    /// `logs` names the family; it is only a candidate as a Laravel project's
+    /// `storage/logs`, and only its stale `.log` files go (see `logs.rs`).
+    LaravelLogs,
 }
 
 pub(super) enum MarkerMatch {
@@ -58,6 +61,7 @@ impl ArtifactFamily {
             ".zig-cache" | "zig-out" => Self::Zig,
             ".build" => Self::Swift,
             ".terraform" => Self::Terraform,
+            "logs" => Self::LaravelLogs,
             _ => return None,
         })
     }
@@ -75,6 +79,21 @@ impl ArtifactFamily {
             let module = artifact.parent().and_then(Path::parent);
             return match module.filter(|module| module.starts_with(root)) {
                 Some(module) => Ok(match terraform_marker(module)? {
+                    MarkerMatch::Found(marker) => Some(marker),
+                    _ => None,
+                }),
+                None => Ok(None),
+            };
+        }
+        if self == Self::LaravelLogs {
+            // `<project>/storage/logs`: only the project itself owns it.
+            let project = artifact
+                .parent()
+                .filter(|storage| storage.file_name() == Some(OsStr::new("storage")))
+                .and_then(Path::parent)
+                .filter(|project| project.starts_with(root));
+            return match project {
+                Some(project) => Ok(match laravel_marker(project)? {
                     MarkerMatch::Found(marker) => Some(marker),
                     _ => None,
                 }),
@@ -105,6 +124,7 @@ impl ArtifactFamily {
         let names: &[&str] = match self {
             Self::Dotnet => return dotnet_marker(directory),
             Self::Terraform => return terraform_marker(directory),
+            Self::LaravelLogs => return laravel_marker(directory),
             Self::Cargo => &["Cargo.toml"],
             Self::Cmake => &["CMakeLists.txt"],
             Self::CmakeOrMeson => &["CMakeLists.txt", "meson.build"],
@@ -155,7 +175,8 @@ impl ArtifactFamily {
             | Self::Terragrunt
             | Self::Dart
             | Self::Zig
-            | Self::Swift => Ok(true),
+            | Self::Swift
+            | Self::LaravelLogs => Ok(true),
         }
     }
 }
@@ -191,6 +212,18 @@ fn dotnet_marker(directory: &Path) -> Result<MarkerMatch, CandidateReason> {
         0 => MarkerMatch::None,
         1 => MarkerMatch::Found(markers.remove(0)),
         _ => MarkerMatch::Ambiguous,
+    })
+}
+
+/// A Laravel project has an `artisan` entry point beside its `composer.json`.
+fn laravel_marker(directory: &Path) -> Result<MarkerMatch, CandidateReason> {
+    let is_file = |name: &str| -> Result<bool, CandidateReason> {
+        Ok(lstat(&directory.join(name))?.is_some_and(|metadata| metadata.is_file()))
+    };
+    Ok(if is_file("artisan")? && is_file("composer.json")? {
+        MarkerMatch::Found(directory.join("composer.json"))
+    } else {
+        MarkerMatch::None
     })
 }
 

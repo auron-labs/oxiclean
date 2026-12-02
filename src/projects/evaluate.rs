@@ -3,8 +3,10 @@
 
 use super::activity::{assess, Activity};
 use super::discovery::DiscoveredCandidate;
+use super::family::ArtifactFamily;
 use super::git::{is_landed_worktree, is_merged_worktree, linked_worktree, tracking, Tracking};
 use super::inspect::lstat;
+use super::logs;
 use super::{
     relative_path, CandidateKind, CandidateReason, CandidateStatus, ProjectCandidate,
     ProjectWarning,
@@ -174,7 +176,11 @@ fn evaluate(
 
     candidate.record_activity(activity, context.now);
     let stale = is_stale(context.now, activity.latest, context.threshold);
-    candidate.merged_worktree = !stale && is_merged_worktree(&candidate.parent_abs);
+    // A log directory is never removed whole, so a merged worktree does not
+    // exempt its recent logs from the age rule.
+    candidate.merged_worktree = !stale
+        && candidate.family != Some(ArtifactFamily::LaravelLogs)
+        && is_merged_worktree(&candidate.parent_abs);
     if stale || candidate.merged_worktree {
         candidate.status = CandidateStatus::WouldRemove;
         candidate.eligible = true;
@@ -281,6 +287,12 @@ fn check_contents(
         context.mounts,
     )? {
         return Err(CandidateReason::ArtifactGuardFailed);
+    }
+    if candidate.family()? == ArtifactFamily::LaravelLogs {
+        return Ok((
+            mount,
+            logs::stale_activity(&candidate.path_abs, marker, context)?,
+        ));
     }
     match tracking(&candidate.path_abs, marker) {
         Tracking::Tracked => return Err(CandidateReason::TrackedByGit),

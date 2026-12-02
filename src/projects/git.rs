@@ -2,8 +2,10 @@
 
 use super::inspect::{lstat, VCS_ADMIN_DIRS};
 use crate::exec::{self, UserCommandOutput};
-use std::ffi::OsStr;
+use std::collections::HashSet;
+use std::ffi::{OsStr, OsString};
 use std::fs;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -94,6 +96,19 @@ pub(super) fn tracking(candidate: &Path, marker: &Path) -> Tracking {
     } else {
         Tracking::Uncertain
     }
+}
+
+/// Names Git tracks directly in `directory`, or `None` if Git cannot say.
+pub(super) fn tracked_names(directory: &Path) -> Option<HashSet<OsString>> {
+    let output = git(directory, &["ls-files", "--cached", "-z"]).filter(|output| output.success)?;
+    Some(
+        output
+            .stdout
+            .split(|byte| *byte == 0)
+            .filter(|name| !name.is_empty())
+            .map(|name| OsString::from_vec(name.to_vec()))
+            .collect(),
+    )
 }
 
 /// A clean linked worktree whose commit already landed on the default branch
