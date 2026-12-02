@@ -25,6 +25,7 @@ mod nuget;
 mod paths;
 mod python;
 mod releases;
+mod rustup;
 mod scope;
 mod tools;
 
@@ -96,6 +97,8 @@ enum Kind {
     Releases(&'static releases::ReleaseLayout),
     /// NuGet's transient locals and global packages, cleaned as one group.
     Nuget,
+    /// Pinned Rust toolchains that nothing selects, removed through rustup.
+    Toolchains,
 }
 
 /// A command a tool uses to clean its own cache.
@@ -206,6 +209,7 @@ impl Kind {
             Kind::Snapshots(root) => agents::scan_snapshots(ctx, tool, root()),
             Kind::Releases(layout) => releases::scan(ctx, tool, layout, (layout.root)()),
             Kind::Nuget => return nuget::scan(ctx, tool),
+            Kind::Toolchains => rustup::scan(ctx, tool),
         };
         row.into_iter().collect()
     }
@@ -231,6 +235,7 @@ impl Kind {
             Kind::Releases(layout) => releases::clean(c, ctx, layout),
             // Cleaned as one group by `clean_group`.
             Kind::Nuget => 0,
+            Kind::Toolchains => rustup::clean(c, ctx),
         }
     }
 
@@ -252,6 +257,8 @@ impl Kind {
             Kind::Selected { root, .. } | Kind::Snapshots(root) => root().into_iter().collect(),
             Kind::Releases(layout) => (layout.root)().into_iter().collect(),
             Kind::Nuget => nuget::locals().map(|l| l.roots).unwrap_or_default(),
+            // Toolchains live in the rustup home, not a cache.
+            Kind::Toolchains => Vec::new(),
         })
     }
 }
@@ -343,6 +350,7 @@ static TOOLS: &[&Tool] = &[
     &tools::CARGO_GIT_CHECKOUTS,
     &tools::CARGO_REGISTRY_CACHE,
     &tools::CARGO_GIT_DB,
+    &rustup::TOOLCHAINS,
     &tools::GO,
     &tools::GEM,
     &tools::COMPOSER,
@@ -489,17 +497,6 @@ fn clean_group(rows: &mut [DevCache], ctx: &Ctx) -> u64 {
     }
 }
 
-fn note_rust_toolchains() {
-    if let Some(list) = exec::capture_user("rustup", &["toolchain", "list"], exec::PROBE_TIMEOUT) {
-        let count = list.lines().filter(|line| !line.trim().is_empty()).count();
-        if count > 1 {
-            output::info(&format!(
-                "{count} Rust toolchains installed — review with `rustup toolchain list`"
-            ));
-        }
-    }
-}
-
 pub(crate) fn run(opts: RunOptions) -> u64 {
     let RunOptions {
         dry_run, deep, yes, ..
@@ -510,7 +507,6 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
     let ctx = Ctx::new(deep, process::process_running);
     let mut caches = scan_all(&ctx);
     print_summary(&caches, deep);
-    note_rust_toolchains();
     if caches.is_empty() {
         return 0;
     }

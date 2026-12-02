@@ -101,6 +101,10 @@ longer points at them. OpenCode undo snapshots are removed once their project
 directory is gone or after 30 days without a new snapshot. Older cached versions
 of a package in the bun install cache are removed while bun is not running,
 keeping the newest version of each package; `--deep` clears the whole cache.
+With `--deep`, pinned Rust toolchains (`1.95.0`, `1.95`) that are not the
+default, an override, or selected for the current directory are removed with
+`rustup toolchain uninstall`; `stable`, `beta` and `nightly` toolchains are
+kept, and nothing is removed if any rustup probe fails.
 Some caches are
 skipped while their owning tools are running.
 
