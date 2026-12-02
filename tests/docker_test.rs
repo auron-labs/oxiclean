@@ -24,6 +24,7 @@ case "$*" in
     printf 'Images\t1.2GB (50%%)\nBuild Cache\t512.5kB\n'
     ;;
   *" system prune -f"|*" system prune -a -f") printf 'Total reclaimed space: 1.2GB\n' ;;
+  *" image prune -a -f --filter until=720h") printf 'Total reclaimed space: 300MB\n' ;;
   *" volume prune -a -f") printf 'Total reclaimed space: 512.5kB\n' ;;
   *) exit 9 ;;
 esac
@@ -77,7 +78,7 @@ fn docker_dry_run_only_resolves_and_previews_and_json_is_single_object() {
 }
 
 #[test]
-fn docker_runs_only_the_two_pinned_prunes_and_accounts_local_bytes() {
+fn docker_runs_only_the_pinned_prunes_and_accounts_local_bytes() {
     let root = temp_root();
     let bin = fake_docker(&root);
     let output = docker_command(&root, &bin)
@@ -87,12 +88,13 @@ fn docker_runs_only_the_two_pinned_prunes_and_accounts_local_bytes() {
 
     assert!(output.status.success(), "{output:?}");
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(report["operations"]["docker"], 1_200_512_500_u64);
-    assert_eq!(report["total_freed_bytes"], 1_200_512_500_u64);
+    assert_eq!(report["operations"]["docker"], 1_500_512_500_u64);
+    assert_eq!(report["total_freed_bytes"], 1_500_512_500_u64);
     assert_eq!(
         prune_lines(&root),
         [
             "--context local system prune -f",
+            "--context local image prune -a -f --filter until=720h",
             "--context local volume prune -a -f",
         ]
     );
@@ -140,6 +142,7 @@ fn implicit_remote_is_skipped_but_explicit_context_runs_without_local_credit() {
                 prune_lines(&root),
                 [
                     "--context remote system prune -f",
+                    "--context remote image prune -a -f --filter until=720h",
                     "--context remote volume prune -a -f",
                 ],
                 "{label}"
@@ -169,6 +172,7 @@ fn docker_host_overrides_context_and_pins_every_targeted_command() {
         [
             "--host tcp://host.example:2376 system df --format {{.Type}}\t{{.Reclaimable}}",
             "--host tcp://host.example:2376 system prune -f",
+            "--host tcp://host.example:2376 image prune -a -f --filter until=720h",
             "--host tcp://host.example:2376 volume prune -a -f",
         ]
     );

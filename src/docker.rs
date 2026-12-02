@@ -63,21 +63,27 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
     output::detail(&format!("Images reclaimable: {}", preview.0));
     output::detail(&format!("Build cache reclaimable: {}", preview.1));
 
-    // Without --deep only dangling images go; --deep also removes tagged images
-    // no container uses, which have to be pulled or rebuilt again.
-    let system_prune: &[&str] = if deep {
+    // `until` filters by creation time and would also hold back the
+    // containers, networks and build cache that `system prune` already clears,
+    // so the age-limited image prune runs separately and only without --deep.
+    let mut prunes: Vec<&[&str]> = vec![if deep {
         &["system", "prune", "-a", "-f"]
     } else {
         &["system", "prune", "-f"]
-    };
-    output::detail(&format!(
-        "Will run docker {}, then docker volume prune -a -f",
-        system_prune.join(" ")
-    ));
+    }];
+    if !deep {
+        prunes.push(&["image", "prune", "-a", "-f", "--filter", "until=720h"]);
+    }
+    prunes.push(&["volume", "prune", "-a", "-f"]);
+    let commands: Vec<String> = prunes
+        .iter()
+        .map(|args| format!("docker {}", args.join(" ")))
+        .collect();
+    output::detail(&format!("Will run {}", commands.join(", then ")));
     let images = if deep {
         "all images not used by a container"
     } else {
-        "dangling images"
+        "dangling images and unused images created more than 30 days ago"
     };
     output::warning(&format!("Removes stopped containers, unused networks, {images}, build cache, and all unused volumes including named volumes and their data"));
     if dry_run {
@@ -93,10 +99,7 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
         return 0;
     }
 
-    let outputs = [
-        target.docker(system_prune),
-        target.docker(&["volume", "prune", "-a", "-f"]),
-    ];
+    let outputs: Vec<_> = prunes.iter().map(|args| target.docker(args)).collect();
     if outputs.iter().any(Option::is_none) {
         output::warning("A Docker prune command failed or timed out");
     }
