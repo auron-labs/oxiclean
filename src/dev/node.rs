@@ -1,10 +1,13 @@
 //! The Node ecosystem: npm, npx, yarn, bun, corepack, pnpm, aube and deno.
 
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use super::paths::{locate, tool_home, Probe};
 use super::scope::{self, Ctx, Invocation, Sizing};
-use super::{Busy, DevCache, Kind, Owner, OwnerEnv, Plan, Planned, Tool};
+use super::{Busy, DevCache, Held, Kind, Owner, OwnerEnv, Plan, Planned, Tool};
+use crate::removal::MeasuredContents;
 use crate::{exec, roots};
 
 const NO_PROMPT_VAR: &str = "COREPACK_ENABLE_DOWNLOAD_PROMPT";
@@ -157,6 +160,129 @@ pub(super) static BUN: Tool = Tool {
         },
     ),
 };
+
+/// bun keeps every version it ever installed as `<name>@<version>@@@<n>`
+/// (`@scope/<name>@...` for scoped packages), so a cache grows with each
+/// upgrade. Removing superseded versions never forces a download for the
+/// versions projects still resolve to, so the row is shallow; `--deep` clears
+/// the whole cache through the `bun` row. Bun hardlinks cache files into
+/// `node_modules`, so the space actually freed can be less than measured.
+pub(super) static BUN_SUPERSEDED: Tool = Tool {
+    name: "bun superseded versions",
+    note: "superseded versions",
+    redownload: false,
+    busy: Some(Busy {
+        names: &["bun"],
+        argv: &[],
+        under_roots: false,
+    }),
+    kind: Kind::Superseded(bun_cache),
+};
+
+/// The package name and version of a `<name>@<version>@@@<n>` cache entry.
+/// Entries of any other shape (metadata files, git or tarball sources) and
+/// versions that are not semver are `None`, so they are never removed.
+fn parse_bun_entry(name: &str) -> Option<(&str, semver::Version)> {
+    let (head, counter) = name.rsplit_once("@@@")?;
+    if counter.is_empty() || !counter.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let (package, version) = head.rsplit_once('@')?;
+    if package.is_empty() || package == "@" {
+        return None;
+    }
+    Some((package, semver::Version::parse(version).ok()?))
+}
+
+/// Names of the entries of `dir` whose package has a newer cached version.
+fn superseded_bun_entries(dir: &Path) -> std::io::Result<HashSet<OsString>> {
+    let mut by_package: HashMap<String, Vec<(semver::Version, OsString)>> = HashMap::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let Some((package, version)) = file_name.to_str().and_then(parse_bun_entry) else {
+            continue;
+        };
+        by_package
+            .entry(package.to_string())
+            .or_default()
+            .push((version, file_name));
+    }
+    Ok(by_package
+        .into_values()
+        .flat_map(|versions| {
+            let newest = versions.iter().map(|(version, _)| version).max().cloned();
+            versions
+                .into_iter()
+                .filter(move |(version, _)| Some(version) < newest.as_ref())
+                .map(|(_, name)| name)
+        })
+        .collect())
+}
+
+/// The cache root and its `@scope` directories, which hold the scoped
+/// packages' entries.
+fn bun_entry_dirs(root: &Path) -> std::io::Result<Vec<PathBuf>> {
+    let mut dirs = vec![root.to_path_buf()];
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let is_scope = name
+            .to_str()
+            .and_then(|name| name.strip_prefix('@'))
+            .is_some_and(|scope| !scope.contains('@'));
+        if is_scope && entry.file_type()?.is_dir() {
+            dirs.push(entry.path());
+        }
+    }
+    Ok(dirs)
+}
+
+pub(super) fn scan_superseded(
+    ctx: &Ctx,
+    tool: &'static Tool,
+    paths: Option<Vec<PathBuf>>,
+) -> Option<DevCache> {
+    let Some(roots) = paths.and_then(|paths| ctx.validate(paths)) else {
+        ctx.warn(tool.name);
+        return None;
+    };
+    let snapshots = (|| {
+        let mut snapshots = Vec::new();
+        for dir in bun_entry_dirs(roots.first()?).ok()? {
+            let superseded = superseded_bun_entries(&dir).ok()?;
+            snapshots.push(
+                MeasuredContents::scan_selected(&dir, |name, _| superseded.contains(name)).ok()?,
+            );
+        }
+        Some(snapshots)
+    })();
+    let Some(snapshots) = snapshots else {
+        ctx.warn(tool.name);
+        return None;
+    };
+    let size: u64 = snapshots.iter().map(MeasuredContents::bytes).sum();
+    (size > 0).then(|| DevCache::new(tool, size, roots.clone(), roots, Held::Measured(snapshots)))
+}
+
+/// Removes only entries that are still superseded when they are reached, so a
+/// newer version that has since disappeared keeps its older sibling.
+pub(super) fn clean_superseded(c: &mut DevCache, ctx: &Ctx) -> u64 {
+    let mut superseded: HashMap<PathBuf, Option<HashSet<OsString>>> = HashMap::new();
+    scope::clean_measured(c, ctx, |path, _| {
+        let Some((dir, name)) = path.parent().zip(path.file_name()) else {
+            return false;
+        };
+        superseded
+            .entry(dir.to_path_buf())
+            .or_insert_with(|| superseded_bun_entries(dir).ok())
+            .as_ref()
+            .is_some_and(|names| names.contains(name))
+    })
+}
 
 pub(super) static COREPACK: Tool = Tool {
     name: "corepack",
@@ -374,6 +500,7 @@ pub(super) static DENO: Tool = Tool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::scope::tests::{cache_in, ctx, idle};
     use super::*;
     use crate::test_support::{isolated, write_executable};
     use std::fs;
@@ -665,5 +792,77 @@ fi
             .all(|(_, bytes)| *bytes == 0));
         assert!(referenced.exists() && orphan.exists() && npx.exists() && log.exists());
         assert_eq!(verifies(), 0, "npm ran while npm was running");
+    }
+
+    #[test]
+    fn bun_superseded_keeps_newest_version_per_package() {
+        let base = tempfile::tempdir().unwrap();
+        let entries = [
+            "codex@0.9.0-ecbb@@@1",
+            "codex@0.10.0-ecbb@@@1",
+            "codex@0.10.0@@@1",
+            "left-pad@1.0.0@@@1",
+            "left-pad@1.3.0@@@1",
+            "left-pad@1.2.0@@@1",
+            "@openai/codex@0.1.0@@@1",
+            "@openai/codex@0.2.0@@@1",
+            "@openai/codex-sdk@0.1.0@@@1",
+            "dep@github:owner/repo@@@1",
+            "dep@1.0.0@@@1",
+            "odd@not-semver@@@1",
+            "odd@1.0.0@@@1",
+            "left-pad@0.1.0@@@1.npm",
+        ];
+        let files: Vec<(String, &[u8])> = entries
+            .iter()
+            .map(|entry| (format!("{entry}/package.json"), b"{}" as &[u8]))
+            .collect();
+        let files: Vec<(&str, &[u8])> = files.iter().map(|(p, c)| (p.as_str(), *c)).collect();
+        let cache = cache_in(&base, "bun-cache", &files);
+        fs::create_dir_all(cache.join(".tmp")).unwrap();
+        let ctx = ctx(&base, idle);
+
+        let mut row = scan_superseded(&ctx, &BUN_SUPERSEDED, Some(vec![cache.clone()])).unwrap();
+        // codex 0.9.0-ecbb, 0.10.0-ecbb; left-pad 1.0.0, 1.2.0; scoped codex 0.1.0.
+        assert_eq!(clean_superseded(&mut row, &ctx), 5 * 2);
+
+        for kept in [
+            "codex@0.10.0@@@1",
+            "left-pad@1.3.0@@@1",
+            "@openai/codex@0.2.0@@@1",
+            "@openai/codex-sdk@0.1.0@@@1",
+            "dep@github:owner/repo@@@1",
+            "dep@1.0.0@@@1",
+            "odd@not-semver@@@1",
+            "odd@1.0.0@@@1",
+            "left-pad@0.1.0@@@1.npm",
+        ] {
+            assert!(cache.join(kept).exists(), "{kept}");
+        }
+        for gone in [
+            "codex@0.9.0-ecbb@@@1",
+            "codex@0.10.0-ecbb@@@1",
+            "left-pad@1.0.0@@@1",
+            "left-pad@1.2.0@@@1",
+            "@openai/codex@0.1.0@@@1",
+        ] {
+            assert!(!cache.join(gone).exists(), "{gone}");
+        }
+        assert!(cache.join(".tmp").exists());
+    }
+
+    #[test]
+    fn bun_superseded_keeps_older_version_when_the_newer_one_vanishes() {
+        let base = tempfile::tempdir().unwrap();
+        let cache = cache_in(
+            &base,
+            "bun-cache",
+            &[("a@1.0.0@@@1/f", b"x"), ("a@2.0.0@@@1/f", b"x")],
+        );
+        let ctx = ctx(&base, idle);
+        let mut row = scan_superseded(&ctx, &BUN_SUPERSEDED, Some(vec![cache.clone()])).unwrap();
+        fs::remove_dir_all(cache.join("a@2.0.0@@@1")).unwrap();
+        assert_eq!(clean_superseded(&mut row, &ctx), 0);
+        assert!(cache.join("a@1.0.0@@@1").exists());
     }
 }

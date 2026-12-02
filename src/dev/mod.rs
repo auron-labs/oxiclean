@@ -90,6 +90,8 @@ enum Kind {
     },
     /// opencode's per-project snapshot repositories.
     Snapshots(fn() -> Option<PathBuf>),
+    /// Bun's cached package versions that a newer cached version supersedes.
+    Superseded(Paths),
     /// Superseded releases of an agent harness install.
     Releases(&'static releases::ReleaseLayout),
     /// NuGet's transient locals and global packages, cleaned as one group.
@@ -194,6 +196,10 @@ impl Kind {
             } => (owner.program().is_some() && !(*shallow_only && ctx.deep))
                 .then(|| scope::scan_roots(ctx, tool, paths(), Sizing::Unsized))
                 .flatten(),
+            // The `--deep` whole-cache row covers these entries.
+            Kind::Superseded(paths) => (!ctx.deep)
+                .then(|| node::scan_superseded(ctx, tool, paths()))
+                .flatten(),
             Kind::Planned(planned) => planned.scan(tool, ctx),
             Kind::Pnpm => node::scan_pnpm(ctx, tool),
             Kind::Selected { root, stale } => agents::scan_selected(ctx, tool, root(), *stale),
@@ -218,6 +224,7 @@ impl Kind {
                 let current = (planned.plan)().map(|plan| plan.roots);
                 planned.owner.run(program, c, ctx, current)
             }),
+            Kind::Superseded(_) => node::clean_superseded(c, ctx),
             Kind::Pnpm => node::clean_pnpm(c, ctx),
             Kind::Selected { stale, .. } => agents::clean_selected(c, ctx, *stale),
             Kind::Snapshots(_) => agents::clean_snapshots(c, ctx),
@@ -238,6 +245,7 @@ impl Kind {
             Kind::Remove(paths)
             | Kind::OwnerOrRemove(paths, _)
             | Kind::Owner(paths, _)
+            | Kind::Superseded(paths)
             | Kind::Unsized { paths, .. } => paths().unwrap_or_default(),
             Kind::Planned(planned) => (planned.cache)().into_iter().collect(),
             Kind::Pnpm => node::pnpm_stores()?,
@@ -309,6 +317,7 @@ static TOOLS: &[&Tool] = &[
     &node::YARN_CLASSIC,
     &node::YARN_BERRY,
     &node::BUN,
+    &node::BUN_SUPERSEDED,
     &node::COREPACK,
     &node::PNPM,
     &node::AUBE,

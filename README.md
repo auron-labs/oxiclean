@@ -98,7 +98,10 @@ and aube uses `aube store prune`. Tool versions no mise config selects are
 removed with `mise prune --tools`. Superseded Codex daemon, T3 runtime, and
 Claude Code releases are removed when nothing runs from them and the tool no
 longer points at them. OpenCode undo snapshots are removed once their project
-directory is gone or after 30 days without a new snapshot. Some caches are
+directory is gone or after 30 days without a new snapshot. Older cached versions
+of a package in the bun install cache are removed while bun is not running,
+keeping the newest version of each package; `--deep` clears the whole cache.
+Some caches are
 skipped while their owning tools are running.
 
 Project cleanup recognizes build markers for Cargo, Node, Python, .NET,
