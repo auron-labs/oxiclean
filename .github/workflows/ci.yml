@@ -16,7 +16,7 @@ env:
 
 jobs:
   msrv:
-    name: Rust 1.89 compatibility
+    name: Rust 1.91 compatibility
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -25,7 +25,7 @@ jobs:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@e2a55d2ffb04f378e9626c28d38b36d230d1e12f # master
         with:
-          toolchain: '1.89'
+          toolchain: '1.91'
       - run: cargo check --locked
 
   test:

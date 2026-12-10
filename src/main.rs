@@ -16,10 +16,8 @@ mod test_support;
 mod tmp;
 mod update;
 
-use clap::error::ErrorKind;
-use clap::{CommandFactory, Parser};
-use clap_complete::aot::generate;
 use colored::Colorize;
+use std::ffi::{OsStr, OsString};
 use std::path::Path;
 use std::time::{Duration, Instant, SystemTime};
 
@@ -29,15 +27,22 @@ use crate::exec::Privilege;
 use crate::report::Summary;
 
 fn main() {
-    let cli = Cli::try_parse().unwrap_or_else(exit_parse_error);
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let words = args.get(1..).unwrap_or_default();
 
-    if let Some(shell) = cli.generate_completion {
-        generate(
-            shell,
-            &mut Cli::command(),
-            "oxiclean",
-            &mut std::io::stdout(),
-        );
+    // Answer the completion protocol before parsing: a request is not part of
+    // the CLI's grammar. `try_parse_from` does not intercept it, unlike `parse`.
+    if let Some(answer) = Cli::completion_request(words) {
+        print!("{answer}");
+        return;
+    }
+
+    let refs: Vec<&OsStr> = args.iter().map(OsString::as_os_str).collect();
+    let cli = Cli::try_parse_from(&refs).unwrap_or_else(|error| exit_parse_error(&refs, error));
+
+    if let Some(shell) = cli.generate_completion.as_deref() {
+        let shell = usage_rs::complete::Shell::from_name(shell).expect("the parser validates it");
+        print!("{}", Cli::completion_script(shell));
         return;
     }
 
@@ -101,7 +106,7 @@ fn main() {
         results.push((op, freed));
     }
     if let Some(root) = &projects_root {
-        let report = projects::run(cli.projects_min_age, opts, root, command_time);
+        let report = projects::run(cli.projects_min_age.0, opts, root, command_time);
         if !output::is_json() {
             projects::print_report(&report);
         }
@@ -157,20 +162,39 @@ fn acquire_privileges() {
 }
 
 /// An invalid option value under `--json` is reported as a JSON error object on
-/// stdout, like the other usage errors; everything else is clap's own output.
-fn exit_parse_error(error: clap::Error) -> Cli {
-    if error.kind() == ErrorKind::InvalidValue && std::env::args_os().any(|arg| arg == "--json") {
-        let rendered = error.to_string();
-        let message = rendered
-            .trim_start_matches("error: ")
-            .split("\n\n")
-            .next()
-            .unwrap_or_default()
-            .replace("\n  ", " ");
-        report::print_json_error(&message);
-        std::process::exit(2);
+/// stdout, like the other usage errors; everything else is usage's own output.
+fn exit_parse_error<'v>(argv: &[&'v OsStr], error: usage_rs::Error<'static, 'v>) -> ! {
+    match error {
+        usage_rs::Error::Help { cmd, long } => {
+            print!("{}", Cli::render_help(cmd, long).unwrap_or_default());
+            std::process::exit(0);
+        }
+        usage_rs::Error::Version { .. } => {
+            println!("oxiclean {}", env!("CARGO_PKG_VERSION"));
+            std::process::exit(0);
+        }
+        error => {
+            let json = argv.iter().any(|arg| *arg == OsStr::new("--json"));
+            if json
+                && matches!(
+                    error,
+                    usage_rs::Error::InvalidValue(_) | usage_rs::Error::InvalidChoice { .. }
+                )
+            {
+                let rendered = Cli::render_failure(argv, &error);
+                let message = rendered
+                    .trim_start_matches("error: ")
+                    .split("\n\n")
+                    .next()
+                    .unwrap_or_default()
+                    .replace("\n  ", " ");
+                report::print_json_error(&message);
+                std::process::exit(2);
+            }
+            eprint!("{}", Cli::render_failure(argv, &error));
+            std::process::exit(2);
+        }
     }
-    error.exit()
 }
 
 fn exit_user_error(message: &str) -> ! {
@@ -189,7 +213,7 @@ fn exit_invalid_projects_root(
 ) -> ! {
     if output::is_json() {
         let projects =
-            projects::ProjectsReport::for_invalid_root(requested_root, cli.projects_min_age);
+            projects::ProjectsReport::for_invalid_root(requested_root, cli.projects_min_age.0);
         report::print_summary(&Summary {
             distro: detect::distro().name(),
             opts: cli.run_options(),

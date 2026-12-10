@@ -1,16 +1,15 @@
 //! Command line: the flags, the operations they select, and the options every
 //! operation receives.
 
-use clap::builder::{PossibleValuesParser, TypedValueParser};
-use clap::Parser;
-use clap::ValueEnum;
-use clap_complete::aot::Shell;
 use std::path::PathBuf;
+use std::str::FromStr;
+
+use usage_rs::spec::ValueEnum as _;
 
 use crate::projects;
 
 /// One cleanup operation. Declaration order is the order they run in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, usage_rs::ValueEnum)]
 pub(crate) enum Op {
     Cache,
     Packages,
@@ -29,12 +28,43 @@ pub(crate) enum Op {
 }
 
 impl Op {
+    /// Every operation, in declaration order.
+    pub(crate) const ALL: [Op; 14] = [
+        Op::Cache,
+        Op::Packages,
+        Op::Orphans,
+        Op::Aur,
+        Op::Flatpak,
+        Op::Snap,
+        Op::Journal,
+        Op::Trash,
+        Op::Coredumps,
+        Op::Tmp,
+        Op::Dev,
+        Op::Docker,
+        Op::Trim,
+        Op::Projects,
+    ];
+
     /// Name used by `--skip` and as the key in the JSON report.
     pub(crate) fn name(self) -> String {
-        self.to_possible_value()
-            .expect("every operation has a name")
-            .get_name()
-            .to_owned()
+        match self {
+            Op::Cache => "cache",
+            Op::Packages => "packages",
+            Op::Orphans => "orphans",
+            Op::Aur => "aur",
+            Op::Flatpak => "flatpak",
+            Op::Snap => "snap",
+            Op::Journal => "journal",
+            Op::Trash => "trash",
+            Op::Coredumps => "coredumps",
+            Op::Tmp => "tmp",
+            Op::Dev => "dev",
+            Op::Docker => "docker",
+            Op::Trim => "trim",
+            Op::Projects => "projects",
+        }
+        .to_owned()
     }
 
     /// Whether `--all` enables it. Dev caches, Docker data and project
@@ -65,15 +95,26 @@ impl Op {
     }
 }
 
-/// `--skip` accepts exactly the operations `--all` enables.
-fn skippable_op() -> impl TypedValueParser<Value = Op> {
-    PossibleValuesParser::new(
-        Op::value_variants()
-            .iter()
-            .filter(|op| op.in_all())
-            .filter_map(|op| op.to_possible_value()),
-    )
-    .map(|name| Op::from_str(&name, false).expect("validated against the operation names"))
+/// A `--skip` value is converted through the same operation names the JSON
+/// report uses; the flag's choices are what limits it to `--all` operations.
+impl FromStr for Op {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::from_choice(value).ok_or_else(|| format!("unknown operation '{value}'"))
+    }
+}
+
+/// A whole number of days, as `--projects-min-age` accepts it.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct MinAge(pub(crate) u64);
+
+impl FromStr for MinAge {
+    type Err = String;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        projects::parse_min_age(value).map(MinAge)
+    }
 }
 
 /// Options every operation receives.
@@ -90,120 +131,149 @@ pub(crate) struct RunOptions {
 }
 
 /// ⚡ OxiClean — Fast Cross-Distribution Linux System Cleaner
-#[derive(Parser)]
-#[command(
-    name = "oxiclean",
+#[derive(usage_rs::Cli)]
+#[usage(
+    bin = "oxiclean",
     version,
     about = "Fast cross-distribution Linux system cleaner",
     long_about = "⚡ OxiClean — Fast Cross-Distribution Linux System Cleaner\n\n\
         A comprehensive system cleanup tool that works across all major Linux\n\
         distributions. Detects your distro automatically and runs the\n\
-        appropriate cleanup commands.\n\
-        \n\
-        EXAMPLES:\n  \
-        oxiclean --all                  Clean all system operations (with prompts)\n  \
-        oxiclean --all --yes            Clean all system operations (no prompts)\n  \
-        oxiclean --all --yes --deep     Aggressive clean (no prompts)\n  \
-        oxiclean --cache --trash        Only clean cache & trash\n  \
-        oxiclean --all --dry-run        Preview system cleanup\n  \
-        oxiclean --packages --orphans   Clean pkg cache & orphans only\n  \
-        oxiclean --dev                  Clean dev-tool caches (npm, cargo, ...)\n  \
-        oxiclean --all --dev --dry-run  Preview everything including dev caches\n  \
-        oxiclean --generate-completion bash > ~/.local/share/bash-completion/completions/oxiclean"
+        appropriate cleanup commands.",
+    example("oxiclean --all", help = "Clean all system operations (with prompts)"),
+    example(
+        "oxiclean --all --yes",
+        help = "Clean all system operations (no prompts)"
+    ),
+    example("oxiclean --all --yes --deep", help = "Aggressive clean (no prompts)"),
+    example("oxiclean --cache --trash", help = "Only clean cache & trash"),
+    example("oxiclean --all --dry-run", help = "Preview system cleanup"),
+    example(
+        "oxiclean --packages --orphans",
+        help = "Clean pkg cache & orphans only"
+    ),
+    example("oxiclean --dev", help = "Clean dev-tool caches (npm, cargo, ...)"),
+    example(
+        "oxiclean --all --dev --dry-run",
+        help = "Preview everything including dev caches"
+    ),
+    example(
+        "oxiclean --generate-completion bash > ~/.local/share/bash-completion/completions/oxiclean",
+        help = "Install bash completions"
+    ),
+    unknown_flags = "error",
+    args_override_self = false,
+    completion
 )]
 pub(crate) struct Cli {
     /// Clean user cache (~/.cache)
-    #[arg(short = 'c', long)]
+    #[usage(short = 'c', long)]
     pub(crate) cache: bool,
 
     /// Clean package manager cache
-    #[arg(short = 'p', long)]
+    #[usage(short = 'p', long)]
     pub(crate) packages: bool,
 
     /// Remove orphaned packages
-    #[arg(short = 'o', long)]
+    #[usage(short = 'o', long)]
     pub(crate) orphans: bool,
 
     /// Clean AUR helper cache (Arch-based only)
-    #[arg(short = 'a', long)]
+    #[usage(short = 'a', long)]
     pub(crate) aur: bool,
 
     /// Clean Flatpak unused runtimes & cache
-    #[arg(short = 'f', long)]
+    #[usage(short = 'f', long)]
     pub(crate) flatpak: bool,
 
     /// Clean Snap disabled revisions & cache
-    #[arg(short = 's', long)]
+    #[usage(short = 's', long)]
     pub(crate) snap: bool,
 
     /// Vacuum systemd journal logs
-    #[arg(short = 'j', long)]
+    #[usage(short = 'j', long)]
     pub(crate) journal: bool,
 
     /// Empty trash
-    #[arg(short = 't', long)]
+    #[usage(short = 't', long)]
     pub(crate) trash: bool,
 
     /// Clear saved crash dumps (systemd-coredump & Apport). May contain
     /// passwords/keys from crashed processes, so clearing them is a privacy win.
-    #[arg(short = 'C', long)]
+    #[usage(short = 'C', long)]
     pub(crate) coredumps: bool,
 
     /// Clean stale files and empty directories in /tmp, plus orphaned
     /// ~/.tmpXXXXXX temporary files (24 hours)
-    #[arg(long)]
+    #[usage(long)]
     pub(crate) tmp: bool,
 
     /// Clean dev-tool caches (npm, pnpm, yarn, bun, deno, pip, uv, poetry,
     /// cargo, go, gradle, maven, composer, gem). Safe by default — caches
     /// that trigger re-downloads need --deep.
-    #[arg(short = 'D', long)]
+    #[usage(short = 'D', long)]
     pub(crate) dev: bool,
 
     /// Prune stopped Docker containers, unused networks, dangling images (every
     /// unused image with --deep), build cache, and all unused volumes including
     /// named volumes (opt-in; deletes data)
-    #[arg(long)]
+    #[usage(long)]
     pub(crate) docker: bool,
 
     /// TRIM SSD/NVMe filesystems (fstrim). Filesystem maintenance, not cache
     /// cleanup, so it is NOT included in --all. Trims only fstab-listed mounts
     /// (removable/USB drives are skipped). Needs root.
-    #[arg(short = 'T', long)]
+    #[usage(short = 'T', long)]
     pub(crate) trim: bool,
 
     /// Run all system cleanup operations (not projects, dev, Docker, or trim)
-    #[arg(short = 'A', long)]
+    #[usage(short = 'A', long)]
     pub(crate) all: bool,
 
     /// Skip specific operations when using --all (comma-separated). Only
     /// meaningful together with --all; using it otherwise is an error.
-    #[arg(long, value_name = "OPS", value_delimiter = ',', value_parser = skippable_op())]
+    #[usage(
+        long,
+        value_name = "OPS",
+        delimiter = ',',
+        choices(
+            "cache",
+            "packages",
+            "orphans",
+            "aur",
+            "flatpak",
+            "snap",
+            "journal",
+            "trash",
+            "coredumps",
+            "tmp"
+        )
+    )]
     pub(crate) skip: Vec<Op>,
 
     /// Enable aggressive/deep cleaning mode
-    #[arg(short = 'd', long)]
+    #[usage(short = 'd', long)]
     pub(crate) deep: bool,
 
     /// Skip all confirmation prompts
-    #[arg(short = 'y', long)]
+    #[usage(short = 'y', long)]
     pub(crate) yes: bool,
 
     /// Preview actions without making changes
-    #[arg(short = 'n', long)]
+    #[usage(short = 'n', long)]
     pub(crate) dry_run: bool,
 
     /// Reduce output: only section headers and action results,
     /// no banner sub-lines, no "info" hints, no "skipped" lines.
     /// Useful for cron and CI runs.
-    #[arg(short = 'q', long)]
+    #[usage(short = 'q', long)]
     pub(crate) quiet: bool,
 
     /// Emit a single machine-readable JSON object instead of the human report
     /// (implies non-interactive: no banner, no colors, no prompts). For
     /// automation and cron. Destructive prompts are treated as declined unless
     /// --yes/--deep is also given.
-    #[arg(long, conflicts_with = "update")]
+    #[usage(long, conflicts("--update"))]
     pub(crate) json: bool,
 
     /// Show raw helper command output (captured by default)
@@ -213,33 +283,36 @@ pub(crate) struct Cli {
     /// readable. A command that fails replays its stderr either way, so this is
     /// for debugging a package manager that is misbehaving. Ignored with --json,
     /// which must own stdout.
-    #[arg(short = 'v', long)]
+    #[usage(short = 'v', long)]
     pub(crate) verbose: bool,
 
     /// Print shell completion script to stdout and exit.
-    /// Supported values come from clap_complete (bash, zsh, fish, elvish, powershell).
-    #[arg(long = "generate-completion", value_name = "SHELL")]
-    pub(crate) generate_completion: Option<Shell>,
+    /// Supported values are the shells usage knows (bash, elvish, fish, nu, powershell, zsh).
+    #[usage(
+        long = "generate-completion",
+        value_name = "SHELL",
+        choices("bash", "elvish", "fish", "nu", "powershell", "zsh")
+    )]
+    pub(crate) generate_completion: Option<String>,
 
     /// Update oxiclean to the latest GitHub release (prebuilt-binary installs
     /// only; package-manager installs are told to use their package manager).
-    #[arg(short = 'u', long)]
+    #[usage(short = 'u', long)]
     pub(crate) update: bool,
 
     /// Scan and clean stale project artifacts below DIR (opt-in; not included in --all)
-    #[arg(long, value_name = "DIR", conflicts_with = "update")]
+    #[usage(long, value_name = "DIR", conflicts("--update"))]
     pub(crate) projects_root: Option<PathBuf>,
 
     /// Minimum age in whole days for project artifacts (requires --projects-root)
-    #[arg(
+    #[usage(
         long,
         value_name = "DAYS",
-        default_value = "7",
-        value_parser = projects::parse_min_age,
-        requires = "projects_root",
-        conflicts_with = "update"
+        default = "7",
+        requires("--projects-root"),
+        conflicts("--update")
     )]
-    pub(crate) projects_min_age: u64,
+    pub(crate) projects_min_age: MinAge,
 }
 
 impl Cli {
@@ -300,7 +373,7 @@ impl Selection {
         if !cli.skip.is_empty() && !cli.all {
             return Err("--skip only works together with --all".to_string());
         }
-        let ops = Op::value_variants()
+        let ops = Op::ALL
             .iter()
             .filter(|&&op| op != Op::Projects)
             .filter_map(|&op| {
@@ -344,9 +417,28 @@ impl Selection {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::ffi::OsStr;
+
+    fn argv<'a>(args: &'a [&'a str]) -> Vec<&'a OsStr> {
+        args.iter().map(|arg| OsStr::new(*arg)).collect()
+    }
 
     fn parse(args: &[&str]) -> Cli {
-        Cli::parse_from(args)
+        Cli::parse_from_argv(&argv(args)).expect("valid command line")
+    }
+
+    fn rejects(args: &[&str]) -> bool {
+        let argv = argv(args);
+        Cli::parse_from_argv(&argv).is_err()
+    }
+
+    fn failure(args: &[&str]) -> String {
+        let argv = argv(args);
+        let error = match Cli::parse_from_argv(&argv) {
+            Ok(_) => panic!("must be rejected"),
+            Err(error) => error,
+        };
+        Cli::render_failure(&argv, &error)
     }
 
     fn resolve(args: &[&str]) -> Selection {
@@ -424,31 +516,80 @@ mod tests {
 
     #[test]
     fn test_skip_accepts_only_operations_that_all_enables() {
-        for op in ["dev", "docker", "trim", "projects", "bogus"] {
-            assert!(
-                Cli::try_parse_from(["oxiclean", "--all", "--skip", op]).is_err(),
-                "{op}"
-            );
+        for op in Op::ALL {
+            let name = op.name();
+            let accepted = !rejects(&["oxiclean", "--all", "--skip", name.as_str()]);
+            assert_eq!(accepted, op.in_all(), "{op:?}");
         }
+        assert!(rejects(&["oxiclean", "--all", "--skip", "bogus"]));
     }
 
     #[test]
     fn test_projects_min_age_requires_projects_root() {
-        let error = Cli::try_parse_from(["oxiclean", "--projects-min-age", "3"])
-            .err()
-            .expect("minimum age without a root must be rejected");
-        assert!(error.to_string().contains("--projects-root"));
+        let error = failure(&["oxiclean", "--projects-min-age", "3"]);
+        assert!(error.contains("--projects-root"), "{error}");
+    }
+
+    #[test]
+    fn test_projects_min_age_is_validated() {
+        for bad in ["0", "01", "abc"] {
+            assert!(
+                rejects(&[
+                    "oxiclean",
+                    "--projects-root",
+                    "/tmp",
+                    "--projects-min-age",
+                    bad
+                ]),
+                "{bad}"
+            );
+        }
+        let cli = parse(&[
+            "oxiclean",
+            "--projects-root",
+            "/tmp",
+            "--projects-min-age",
+            "3",
+        ]);
+        assert_eq!(cli.projects_min_age.0, 3);
+        assert_eq!(parse(&["oxiclean"]).projects_min_age.0, 7);
     }
 
     #[test]
     fn test_projects_flags_conflict_with_update() {
-        assert!(Cli::try_parse_from(["oxiclean", "--update", "--projects-root", "/tmp"]).is_err());
-        assert!(Cli::try_parse_from(["oxiclean", "--update", "--projects-min-age", "3"]).is_err());
+        assert!(rejects(&[
+            "oxiclean",
+            "--update",
+            "--projects-root",
+            "/tmp"
+        ]));
+        assert!(rejects(&[
+            "oxiclean",
+            "--update",
+            "--projects-min-age",
+            "3"
+        ]));
+        // The min-age default must not count as given and conflict on its own.
+        assert!(parse(&["oxiclean", "--update"]).update);
     }
 
     #[test]
     fn test_update_conflicts_with_json() {
-        assert!(Cli::try_parse_from(["oxiclean", "--update", "--json"]).is_err());
+        assert!(rejects(&["oxiclean", "--update", "--json"]));
+    }
+
+    #[test]
+    fn test_every_flag_in_the_spec_has_a_description() {
+        let kdl = Cli::to_kdl();
+        let flags: Vec<&str> = kdl
+            .lines()
+            .map(str::trim_start)
+            .filter(|line| line.starts_with("flag "))
+            .collect();
+        assert!(!flags.is_empty(), "{kdl}");
+        for flag in flags {
+            assert!(flag.contains("help="), "flag without a description: {flag}");
+        }
     }
 
     #[test]

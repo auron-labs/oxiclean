@@ -155,7 +155,7 @@ fn test_help_flag() {
     assert!(stdout.contains("--generate-completion"));
     assert!(stdout.contains("--projects-root <DIR>"));
     assert!(stdout.contains("--projects-min-age <DAYS>"));
-    assert!(stdout.contains("[default: 7]"));
+    assert!(stdout.contains("(default: 7)"));
     assert!(stdout.contains("not included in --all"));
 }
 

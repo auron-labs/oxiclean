@@ -6,7 +6,7 @@ filesystem checks before deletion.
 
 ## Install
 
-Build with Rust 1.89 or newer and a C compiler/linker:
+Build with Rust 1.91 or newer and a C compiler/linker:
 
 ```sh
 git clone https://github.com/auron-labs/oxiclean.git

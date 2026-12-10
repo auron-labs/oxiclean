@@ -31,7 +31,7 @@ awk '
         }
         if (toolchain_job == "msrv" && in_toolchain_with && $0 ~ /^          toolchain: [^[:space:]]+[[:space:]]*$/) {
             msrv_inputs++
-            if ($0 ~ /^          toolchain: '\''1\.89'\''[[:space:]]*$/) msrv_exact++
+            if ($0 ~ /^          toolchain: '\''1\.91'\''[[:space:]]*$/) msrv_exact++
         }
         if ($0 ~ /^      - run: cargo check([[:space:]]|$)/) {
             msrv_checks++
@@ -61,7 +61,7 @@ awk '
             failed = 1
         }
         if (msrv_jobs != 1 || msrv_toolchains != 1 || msrv_inputs != 1 || msrv_exact != 1 || msrv_checks != 1 || msrv_locked != 1) {
-            print "MSRV job must explicitly select Rust 1.89 and run cargo check --locked" > "/dev/stderr"
+            print "MSRV job must explicitly select Rust 1.91 and run cargo check --locked" > "/dev/stderr"
             failed = 1
         }
         if (stable_jobs != 1 || stable_toolchains != 1 || stable_inputs != 1 || stable_components != 1 || stable_commands["build"] != 1 || stable_commands["test"] != 1 || stable_commands["clippy"] != 1 || stable_format != 1) {
