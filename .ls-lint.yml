@@ -1,0 +1,13 @@
+ls:
+  .rs: snake_case
+  .sh: snake_case
+
+ignore:
+  - .git
+  - .agents
+  - .claude
+  - .codegraph
+  - .codex
+  - .opencode
+  - .pupdate
+  - "**/target"

@@ -2,10 +2,52 @@
 betterleaks = "1.8.1"
 hk = "2.0.1"
 "cargo:cargo-deny" = "0.20.2"
-"npm:ls-lint" = "0.1.2"
+ls-lint = "2.3.2"
 pkl = "0.32.1"
 rust = "1.98.1"
 shellcheck = "0.11.0"
 shfmt = "3.14.1"
 tombi = "1.5.5"
 zizmor = "1.30.1"
+
+[env]
+BETTERLEAKS_CONFIG = "{{ config_root }}/.betterleaks.toml"
+
+[tasks.setup]
+description = "Install dependencies and Git hooks"
+depends = ["deps"]
+run = "hk install --mise"
+
+[tasks.deps]
+description = "Fetch the locked Rust dependencies"
+run = "cargo fetch --locked"
+
+[tasks.build]
+description = "Build the release binary"
+run = "cargo build --release --locked"
+
+[tasks.run]
+description = "Run oxiclean from source"
+run = "cargo run --locked --"
+
+[tasks.test]
+description = "Run the Rust tests and shell contract tests"
+run = [
+  "cargo test --locked",
+  "sh tests/ci_msrv_test.sh",
+  "sh tests/install_test.sh",
+  "sh tests/release_workflow_test.sh",
+  "sh tests/distro-smoke/static_check.sh",
+]
+
+[tasks.check]
+description = "Run every lint and format check"
+run = "hk check --all"
+
+[tasks.fix]
+description = "Apply automatic lint and format fixes"
+run = "hk fix --all"
+
+[tasks.install]
+description = "Build and install oxiclean for the current user"
+run = "cargo install --locked --path ."

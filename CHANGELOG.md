@@ -1,6 +1,6 @@
 # Changelog
 
-For earlier release history and the comparison baseline, see [UPSTREAM.md](UPSTREAM.md).
+For earlier release history and the comparison baseline, see [croaky-fx/oxiclean](https://github.com/croaky-fx/oxiclean).
 
 ## Unreleased
 
@@ -8,7 +8,6 @@ For earlier release history and the comparison baseline, see [UPSTREAM.md](UPSTR
 - Add native stale temporary-file cleanup and explicit Docker cache cleanup.
 - Extend development-cache coverage and tighten root, process, and deep-mode guards.
 - Honor XDG trash roots and reuse validated deletion measurements.
-- Add explicitly consented OpenCode V2.0.29 conversation maintenance with retained recovery backups.
 - Harden installer resolution, self-update staging and replacement, and JSON output ownership.
 - Add installer, release artifact, and guarded distro smoke regression checks.
 - Rewrite repository documentation and CI/release configuration.

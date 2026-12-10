@@ -126,13 +126,7 @@ unlocked, clean, owned by you, unused by any running process, and idle for the
 minimum age; its artifacts are then not listed separately. If Git refuses, the
 worktree is preserved and reported.
 Uncertain candidates are preserved and an incomplete scan exits with failure.
-This operation never escalates privileges. Read the
-[project cleanup contract](docs/projects-cleanup.md) before enabling it.
-
-OpenCode V2.0.29 conversation pruning is a separate operation with explicit
-consent and a retained private recovery backup. See
-[OpenCode maintenance](docs/opencode-maintenance.md) for preview commands,
-prerequisites, and recovery limits.
+This operation never escalates privileges.
 
 ## Output and troubleshooting
 
@@ -153,16 +147,33 @@ Use `oxiclean --help` for the complete flag reference. To generate completions:
 oxiclean --generate-completion bash > oxiclean.bash
 ```
 
-Other supported shells are zsh, fish, elvish, and powershell.
+Other supported shells are zsh, fish, elvish, nu, and powershell.
 
 ## Development
 
-See [development and release instructions](docs/DEVELOPMENT.md) for the checks
-used by CI, safe test boundaries, and the four-binary release contract.
+With [mise](https://mise.jdx.dev/) installed:
+
+```sh
+mise trust && mise install
+mise run setup              # fetch dependencies and install Git hooks
+mise run build              # release binary
+mise run test               # Rust tests and shell contract tests
+mise run check              # lint and format checks
+mise run fix                # apply automatic fixes
+mise run run -- --help      # run from source
+mise run install            # install into Cargo's bin directory
+```
+
+When trying changes by hand, use `--dry-run`; the other modes delete files.
+
+To release, set the same version in `Cargo.toml`, `Cargo.lock`, and `PKGBUILD`,
+then push a matching `vX.Y.Z` tag. The release workflow publishes GNU and musl
+binaries for x86_64 and aarch64.
+
 [CHANGELOG.md](CHANGELOG.md) tracks changes. Report issues at
 [auron-labs/oxiclean](https://github.com/auron-labs/oxiclean/issues).
 
 ## License and attribution
 
-MIT licensed; see [LICENSE](LICENSE). See [UPSTREAM.md](UPSTREAM.md) for
-attribution, project history, and differences from upstream.
+MIT licensed; see [LICENSE](LICENSE). Forked from
+[croaky-fx/oxiclean](https://github.com/croaky-fx/oxiclean).
