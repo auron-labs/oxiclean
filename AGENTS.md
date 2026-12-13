@@ -8,7 +8,7 @@ OxiClean is a single-binary Rust 2021 Linux CLI for cleaning distro/package-mana
 
 - CLI package, dependencies, release profile: `Cargo.toml` and `Cargo.lock`.
 - CI gate: `.github/workflows/ci.yml` runs build, test, clippy, and rustfmt.
-- Release targets: `.github/workflows/release.yml` builds `x86_64`/`aarch64` for GNU and musl.
+- Release targets: `.goreleaser.yaml` builds `x86_64`/`aarch64` for GNU and musl with `cargo zigbuild`.
 - User-facing behavior and support matrix: `README.md`.
 - Arch packaging: `PKGBUILD`; keep its `pkgver` aligned with `Cargo.toml` releases.
 - Installer behavior: `install.sh` downloads GitHub release assets named `oxiclean-<arch>-linux-<libc>`.
@@ -87,8 +87,8 @@ Look here before writing a helper; each capability has one owner.
 
 ## Release And Packaging Gotchas
 
-- Release tags are `v*`; the workflow publishes four assets whose names must stay compatible with `install.sh` and `src/update.rs`.
-- Version bumps need coordinated edits in `Cargo.toml`, `Cargo.lock`, `README.md` examples/badges when applicable, and `PKGBUILD`.
+- Releases are drafted and tagged by release-please through `auron-labs/release-actions` (`.github/workflows/release.yml`); GoReleaser publishes four assets whose names must stay compatible with `install.sh` and `src/update.rs`.
+- Version bumps are release-please's job: it updates `Cargo.toml`, `Cargo.lock`, and `PKGBUILD` (via the `x-release-please-version` marker).
 - `PKGBUILD` disables LTO with `options=(!lto)` because `ring`/`rustls` assembly fails under makepkg LTO; do not remove without testing Arch packaging.
 
 ## Agent Workspace Notes

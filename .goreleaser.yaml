@@ -1,0 +1,31 @@
+version: 2
+
+project_name: oxiclean
+
+builds:
+  - id: linux
+    builder: rust
+    binary: oxiclean
+    targets:
+      - x86_64-unknown-linux-gnu
+      - aarch64-unknown-linux-gnu
+      - x86_64-unknown-linux-musl
+      - aarch64-unknown-linux-musl
+    hooks:
+      post: 'sh tests/release_artifact_check.sh "{{ .Path }}" "{{ .Target }}" "{{ .Version }}"'
+
+archives:
+  - id: linux
+    ids: [linux]
+    formats: [binary]
+    # install.sh and src/update.rs require these exact asset names.
+    name_template: 'oxiclean-{{ replace .Target "-unknown-linux-" "-linux-" }}'
+
+checksum:
+  name_template: checksums.txt
+
+release:
+  # release-actions creates the draft from release-please and publishes it.
+  draft: true
+  use_existing_draft: true
+  mode: keep-existing

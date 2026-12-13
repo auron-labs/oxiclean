@@ -166,9 +166,13 @@ mise run install            # install into Cargo's bin directory
 
 When trying changes by hand, use `--dry-run`; the other modes delete files.
 
-To release, set the same version in `Cargo.toml`, `Cargo.lock`, and `PKGBUILD`,
-then push a matching `vX.Y.Z` tag. The release workflow publishes GNU and musl
-binaries for x86_64 and aarch64.
+Releases are automated with [release-please](https://github.com/googleapis/release-please)
+and [GoReleaser](https://goreleaser.com). Write [Conventional
+Commits](https://www.conventionalcommits.org); release-please keeps a release
+pull request that bumps `Cargo.toml`, `Cargo.lock`, and `PKGBUILD`. Merging it
+tags the release, and the release workflow publishes GNU and musl binaries for
+x86_64 and aarch64. `.goreleaser.yaml` builds every target with `cargo zigbuild`;
+asset names are the contract `install.sh` and `src/update.rs` rely on.
 
 [CHANGELOG.md](CHANGELOG.md) tracks changes. Report issues at
 [auron-labs/oxiclean](https://github.com/auron-labs/oxiclean/issues).
