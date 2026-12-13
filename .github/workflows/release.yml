@@ -22,3 +22,6 @@ jobs:
       packager: goreleaser
       setup: mise
       runs-on: ubuntu-24.04
+    secrets:
+      APP_ID: ${{ secrets.APP_ID }}
+      APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}

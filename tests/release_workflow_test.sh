@@ -28,6 +28,8 @@ has "$workflow" 'branches: [main]'
 has "$workflow" 'contents: write'
 has "$workflow" 'issues: write'
 has "$workflow" 'pull-requests: write'
+has "$workflow" 'APP_ID: ${{ secrets.APP_ID }}'
+has "$workflow" 'APP_PRIVATE_KEY: ${{ secrets.APP_PRIVATE_KEY }}'
 
 # release-please owns the version bump in every versioned file.
 has release-please-config.json '"release-type": "rust"'
