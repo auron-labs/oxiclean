@@ -102,6 +102,8 @@ longer points at them. OpenCode undo snapshots are removed once their project
 directory is gone or after 30 days without a new snapshot. Older cached versions
 of a package in the bun install cache are removed while bun is not running,
 keeping the newest version of each package; `--deep` clears the whole cache.
+The Go build cache (`GOCACHE`) is cleared with `go clean -cache` while no `go`
+process is running.
 With `--deep`, pinned Rust toolchains (`1.95.0`, `1.95`) that are not the
 default, an override, or selected for the current directory are removed with
 `rustup toolchain uninstall`; `stable`, `beta` and `nightly` toolchains are
@@ -110,8 +112,10 @@ Some caches are
 skipped while their owning tools are running.
 
 Project cleanup recognizes build markers for Cargo, Node, Python, .NET,
-Composer, Gradle, Terragrunt, Terraform/OpenTofu, Dart, Zig, Swift, CMake, Meson, and
-Laravel logs.
+Composer, Gradle, Terragrunt, Terraform/OpenTofu, Dart, Zig, Swift, CocoaPods
+(`Pods` holding a `Manifest.lock`, owned by a `Podfile`), VS Code extension test
+downloads (`.vscode-test` holding a `vscode-*` build, owned by a `package.json`),
+CMake, Meson, and Laravel logs.
 For Terraform and OpenTofu only a module's `.terraform/providers` downloads are
 removed (`terraform init` restores them); state, `modules/` and the rest of
 `.terraform` are kept. For a Laravel project (`artisan` beside `composer.json`)

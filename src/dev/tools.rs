@@ -1,4 +1,4 @@
-//! Single-cache tools: gh, mise, ccache, cargo, go, gem, composer, gradle and
+//! Single-cache tools: gh, mise, ccache, cargo, go (modules and build cache), gem, composer, gradle and
 //! maven.
 
 use std::path::{Path, PathBuf};
@@ -216,6 +216,33 @@ pub(super) static GO: Tool = Tool {
             programs: &["go"],
             args: &["clean", "-modcache"],
             env: &[],
+        },
+    ),
+};
+
+fn go_build_cache() -> Option<Vec<PathBuf>> {
+    locate(
+        Some("GOCACHE"),
+        Some(Probe::single("go", &["env", "GOCACHE"])),
+        roots::xdg_cache_join("go-build"),
+    )
+}
+
+pub(super) static GO_BUILD: Tool = Tool {
+    name: "go build cache",
+    note: "safe",
+    redownload: false,
+    busy: Some(Busy {
+        names: &["go"],
+        argv: &[],
+        under_roots: false,
+    }),
+    kind: Kind::OwnerOrRemove(
+        go_build_cache,
+        Owner {
+            programs: &["go"],
+            args: &["clean", "-cache"],
+            env: &[OwnerEnv::Root("GOCACHE")],
         },
     ),
 };

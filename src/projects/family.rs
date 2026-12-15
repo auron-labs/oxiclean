@@ -27,6 +27,10 @@ pub(super) enum ArtifactFamily {
     Dart,
     Zig,
     Swift,
+    /// `Pods`, owned by a `Podfile`.
+    CocoaPods,
+    /// `.vscode-test`: the VS Code builds `@vscode/test-electron` downloads.
+    VscodeTest,
     /// `.terraform` names the family; the candidate is its `providers` child,
     /// since the rest of `.terraform` (backend state, modules) is not re-downloadable.
     Terraform,
@@ -60,6 +64,8 @@ impl ArtifactFamily {
             ".dart_tool" => Self::Dart,
             ".zig-cache" | "zig-out" => Self::Zig,
             ".build" => Self::Swift,
+            "Pods" => Self::CocoaPods,
+            ".vscode-test" => Self::VscodeTest,
             ".terraform" => Self::Terraform,
             "logs" => Self::LaravelLogs,
             _ => return None,
@@ -142,6 +148,8 @@ impl ArtifactFamily {
             Self::Dart => &["pubspec.yaml"],
             Self::Zig => &["build.zig"],
             Self::Swift => &["Package.swift"],
+            Self::CocoaPods => &["Podfile"],
+            Self::VscodeTest => &["package.json"],
         };
         for name in names {
             let marker = directory.join(name);
@@ -165,6 +173,8 @@ impl ArtifactFamily {
             Self::Dotnet => dotnet_generated_shape(artifact, marker, root, mounts),
             Self::CmakeOrMeson => cmake_build_evidence(artifact),
             Self::Terraform => terraform_providers_shape(artifact),
+            Self::CocoaPods => cocoapods_shape(artifact),
+            Self::VscodeTest => vscode_test_shape(artifact),
             Self::Cargo
             | Self::Cmake
             | Self::Node
@@ -274,6 +284,29 @@ fn terraform_providers_shape(providers: &Path) -> Result<bool, CandidateReason> 
         Ok(true)
     }
     layout(providers, 0)
+}
+
+/// `pod install` records what it installed in `Pods/Manifest.lock`.
+fn cocoapods_shape(pods: &Path) -> Result<bool, CandidateReason> {
+    Ok(lstat(&pods.join("Manifest.lock"))?.is_some_and(|metadata| metadata.is_file()))
+}
+
+/// `@vscode/test-electron` unpacks each download into a `vscode-<platform>-<version>`
+/// directory; without one the directory is not its download cache.
+fn vscode_test_shape(artifact: &Path) -> Result<bool, CandidateReason> {
+    let Some(entries) = read_entries(artifact)? else {
+        return Ok(false);
+    };
+    for entry in entries {
+        let is_download = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|name| name.starts_with("vscode-"));
+        if is_download && lstat(&entry.path())?.is_some_and(|metadata| metadata.is_dir()) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `bin` needs a build output named after the project; `obj` needs restore
@@ -628,6 +661,67 @@ mod tests {
                 );
             }
             assert!(artifact_path.exists());
+        }
+    }
+
+    #[test]
+    fn pods_and_vscode_test_require_their_generated_shape() {
+        for (label, marker, artifact, evidence, valid) in [
+            ("pods-manifest", "Podfile", "Pods", "Manifest.lock", true),
+            (
+                "pods-without-manifest",
+                "Podfile",
+                "Pods",
+                "Podfile.lock",
+                false,
+            ),
+            (
+                "vscode-download",
+                "package.json",
+                ".vscode-test",
+                "vscode-linux-x64-1.96.0",
+                true,
+            ),
+            (
+                "vscode-user-data-only",
+                "package.json",
+                ".vscode-test",
+                "user-data",
+                false,
+            ),
+        ] {
+            let (_root_dir, root) = canonical_tempdir();
+            let project = marker_project(&root, "project", marker);
+            let artifact_path = project.join(artifact);
+            let evidence_path = artifact_path.join(evidence);
+            let mut aged = Vec::new();
+            if artifact == "Pods" {
+                fs::create_dir(&artifact_path).unwrap();
+                fs::write(&evidence_path, "generated").unwrap();
+            } else {
+                fs::create_dir_all(&evidence_path).unwrap();
+                fs::write(evidence_path.join("code"), "generated").unwrap();
+                aged.push(evidence_path.join("code"));
+            }
+            aged.extend([evidence_path, artifact_path.clone()]);
+            make_old(&aged.iter().map(PathBuf::as_path).collect::<Vec<_>>());
+
+            let report = dry_run_report(&root);
+            let candidate = report
+                .candidates
+                .iter()
+                .find(|candidate| candidate.path == format!("project/{artifact}"))
+                .unwrap();
+            if valid {
+                assert_eq!(candidate.status, CandidateStatus::WouldRemove, "{label}");
+            } else {
+                assert_eq!(
+                    candidate.reason,
+                    Some(CandidateReason::ArtifactGuardFailed),
+                    "{label}"
+                );
+            }
+            assert!(artifact_path.exists(), "{label}");
         }
     }
 

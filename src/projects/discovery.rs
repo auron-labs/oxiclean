@@ -150,10 +150,8 @@ fn prune_discovery_subtree(path: &Path, root: &Path) -> bool {
     let Ok(relative) = path.strip_prefix(root) else {
         return false;
     };
-    matches!(
-        path.file_name().and_then(OsStr::to_str),
-        Some(".cache" | ".vscode-test" | "Pods")
-    ) || relative.ends_with("tmp/bun-cache")
+    path.file_name() == Some(OsStr::new(".cache"))
+        || relative.ends_with("tmp/bun-cache")
         || relative.ends_with(".tmp-go/gomodcache")
 }
 

@@ -353,6 +353,7 @@ static TOOLS: &[&Tool] = &[
     &tools::CARGO_GIT_DB,
     &rustup::TOOLCHAINS,
     &tools::GO,
+    &tools::GO_BUILD,
     &tools::GEM,
     &tools::COMPOSER,
     &tools::GRADLE_BUILD_CACHE,
@@ -371,7 +372,7 @@ fn scan_all(ctx: &Ctx) -> Vec<DevCache> {
 /// tool is relocated, because data left at the default still belongs to it.
 const DEFAULT_USER_CACHES: &[&str] = &[
     "uv", "pip", "pipenv", "pypoetry", "deno", "ccache", "yarn", "gh", "mise", "node", "opencode",
-    "aube", "composer",
+    "aube", "composer", "go-build",
 ];
 
 /// Every cache directory the `--dev` scan would resolve, wherever the tool is
@@ -667,6 +668,7 @@ mod tests {
                     ("DENO_DIR", at("deno")),
                     ("CCACHE_DIR", at("ccache")),
                     ("GOMODCACHE", at("gomod")),
+                    ("GOCACHE", at("gocache")),
                     ("CODEX_HOME", at("codex")),
                     ("T3CODE_HOME", at("t3")),
                     ("COREPACK_HOME", at("corepack")),
@@ -688,6 +690,7 @@ mod tests {
             root.join("deno"),
             root.join("ccache"),
             root.join("gomod"),
+            root.join("gocache"),
             root.join("codex/log"),
             root.join("t3/runtime"),
             root.join("corepack"),
@@ -702,6 +705,7 @@ mod tests {
             root.join("home/.cache/pypoetry/cache"),
             root.join("home/.cache/aube"),
             root.join("home/.cache/composer"),
+            root.join("home/.cache/go-build"),
             root.join("home/.npm/_cacache"),
         ] {
             assert!(
