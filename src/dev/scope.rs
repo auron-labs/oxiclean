@@ -40,9 +40,8 @@ impl Ctx {
         if self.warned.replace(true) {
             return;
         }
-        let mode = if self.deep { "deep" } else { "shallow" };
         output::warning(&format!(
-            "Skipped {name} dev-cache scope in {mode} mode: affected roots could not be validated"
+            "Skipped {name}: its cache location could not be verified as safe to clean"
         ));
     }
 

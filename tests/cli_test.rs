@@ -1156,7 +1156,7 @@ fn test_bun_invalid_discovery_warns_without_default_fallback() {
         .unwrap();
     assert!(result.status.success(), "{result:?}");
     let stdout = String::from_utf8_lossy(&result.stdout);
-    assert!(stdout.contains("Skipped bun dev-cache scope"), "{stdout}");
+    assert!(stdout.contains("Skipped bun:"), "{stdout}");
     assert!(default_entry.exists(), "output fell back to the default");
     assert_eq!(fs::read_to_string(&log).unwrap(), "pm cache\n");
 }
@@ -1329,7 +1329,7 @@ fn test_corepack_invalid_roots_are_rejected_without_fallback() {
 
         assert!(output.status.success(), "{label}: {output:?}");
         assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Skipped corepack dev-cache scope"),
+            String::from_utf8_lossy(&output.stdout).contains("Skipped corepack:"),
             "{label}: {}",
             String::from_utf8_lossy(&output.stdout)
         );
@@ -1559,10 +1559,10 @@ fn test_projects_output_modes_summarize_non_actions_and_explain_symlinks() {
                 assert_eq!(linked["reason"], "symlink");
             }
             Some("--verbose") => {
-                assert!(stdout.contains("app/target — retained"), "{stdout}");
-                assert!(stdout.contains("dotnet/bin — skipped"), "{stdout}");
+                assert!(stdout.contains("app/target — kept"), "{stdout}");
+                assert!(stdout.contains("dotnet/bin — excluded"), "{stdout}");
                 assert!(
-                    stdout.contains("linked/target — skipped; reason=symlink"),
+                    stdout.contains("linked/target — excluded: symlink"),
                     "{stdout}"
                 );
             }
@@ -1572,12 +1572,14 @@ fn test_projects_output_modes_summarize_non_actions_and_explain_symlinks() {
                 assert!(!stdout.contains("linked/target"), "{stdout}");
                 if mode.is_none() {
                     assert!(
-                        stdout.contains("1 recent artifacts retained; 2 safely excluded"),
+                        stdout.contains(
+                            "1 artifact newer than 7 days kept; 2 excluded by safety rules"
+                        ),
                         "{stdout}"
                     );
                     assert!(stdout.contains("--verbose"), "{stdout}");
                 } else {
-                    assert!(!stdout.contains("safely excluded"), "{stdout}");
+                    assert!(!stdout.contains("excluded by safety rules"), "{stdout}");
                 }
             }
         }
@@ -1689,15 +1691,15 @@ fn test_projects_git_warnings_are_not_printed_twice() {
             assert_eq!(json["projects"]["status"], "incomplete");
             assert_eq!(json["projects"]["warnings"].as_array().unwrap().len(), 2);
         } else if mode == Some("--verbose") {
-            assert_eq!(stdout.matches("git_check_failed").count(), 2, "{stdout}");
+            assert_eq!(stdout.matches("git check failed").count(), 2, "{stdout}");
             assert_eq!(stdout.matches("app/dist").count(), 1, "{stdout}");
             assert_eq!(stdout.matches("app/node_modules").count(), 1, "{stdout}");
         } else {
             assert!(
-                stdout.contains("Projects scan incomplete: app; reason=git_check_failed; count=2"),
+                stdout.contains("2 paths left in place: git check failed (app)"),
                 "{stdout}"
             );
-            assert_eq!(stdout.matches("git_check_failed").count(), 1, "{stdout}");
+            assert_eq!(stdout.matches("git check failed").count(), 1, "{stdout}");
         }
     }
     assert!(project.join("dist").exists() && project.join("node_modules").exists());
@@ -1718,6 +1720,7 @@ fn test_projects_dry_run_reports_nested_cargo_targets() {
             "--projects-min-age",
             "7",
             "--dry-run",
+            "--verbose",
         ])
         .output()
         .unwrap();
@@ -1726,7 +1729,7 @@ fn test_projects_dry_run_reports_nested_cargo_targets() {
     assert!(stdout.contains("━━▶ Projects"));
     assert!(stdout.contains("outer/target"));
     assert!(stdout.contains("outer/nested/target"));
-    assert!(stdout.contains("would remove"));
+    assert!(stdout.contains("Would remove 2 artifacts"));
     assert!(outer_target.exists() && nested_target.exists());
 }
 
@@ -1823,22 +1826,13 @@ fn test_projects_new_families_filesystem_uncertainty_is_quiet_and_preserved() {
     assert_eq!(output.status.code(), Some(1));
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert!(stdout.contains("Projects"));
-    assert!(stdout.contains("unreadable"));
+    assert!(
+        stdout.contains("3 paths left in place: unreadable (composer, gradle, terragrunt)"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("OxiClean"));
     for artifact in &artifacts {
-        let relative = artifact
-            .strip_prefix(&root)
-            .unwrap()
-            .to_str()
-            .unwrap()
-            .to_string();
-        assert!(
-            stdout.contains(&format!(
-                "Projects scan incomplete: {relative}; reason=unreadable"
-            )),
-            "missing warning for {relative}. stdout was:\n{stdout}"
-        );
-        assert!(artifact.exists(), "dry-run must preserve {relative}");
+        assert!(artifact.exists(), "dry-run must preserve {artifact:?}");
     }
 
     drop(unreadable_descendants);
@@ -2192,7 +2186,7 @@ fn test_projects_mixed_monorepo_ownership_order_and_aggregate_contract() {
     }
 
     let output = oxiclean()
-        .args(["--projects-root", root.to_str().unwrap()])
+        .args(["--projects-root", root.to_str().unwrap(), "--verbose"])
         .output()
         .unwrap();
     assert!(output.status.success());
