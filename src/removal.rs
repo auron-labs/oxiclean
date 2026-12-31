@@ -622,6 +622,13 @@ impl MeasuredContents {
         self.bytes
     }
 
+    /// The entries a removal would take on, with their scan-time bytes.
+    pub(crate) fn entry_sizes(&self) -> impl Iterator<Item = (&Path, u64)> {
+        self.entries
+            .iter()
+            .map(|entry| (entry.path.as_path(), entry.usage.bytes))
+    }
+
     /// Leave out entries with anything modified less than `threshold` before
     /// `now`. Returns their bytes.
     pub(crate) fn keep_recent(&mut self, now: SystemTime, threshold: Duration) -> u64 {

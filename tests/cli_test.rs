@@ -322,6 +322,35 @@ fn test_quiet_hides_banner_and_info_lines_but_keeps_the_summary() {
 }
 
 #[test]
+fn test_cache_dry_run_names_the_biggest_entries_unless_quiet() {
+    let root = temp_root();
+    for (name, len) in [("small", 4096), ("big", 65536)] {
+        let dir = root.join("home/.cache").join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("data"), vec![1u8; len]).unwrap();
+        make_old(&[&dir.join("data"), &dir]);
+    }
+    let run = |args: &[&str]| {
+        let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
+            .args(["--cache", "--dry-run"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    let normal = run(&[]);
+    let names: Vec<&str> = normal
+        .lines()
+        .filter(|line| line.trim_start().starts_with('\u{2022}'))
+        .filter_map(|line| line.split_whitespace().last())
+        .collect();
+    assert_eq!(names, ["big", "small"], "{normal}");
+    assert!(!run(&["--quiet"]).contains('\u{2022}'));
+}
+
+#[test]
 fn test_json_output_is_exactly_one_plain_json_document() {
     let root = temp_root();
     cache_and_trash_fixture(&root);

@@ -331,6 +331,9 @@ where
             "[DRY RUN] Would free {}",
             output::format_size(size)
         ));
+        for row in preview_rows(manifest.entry_sizes()) {
+            output::detail(&row);
+        }
         return 0;
     }
 
@@ -341,6 +344,32 @@ where
     });
     output::freed(freed, mark);
     freed
+}
+
+/// How many entries a dry run names.
+const PREVIEW_ENTRIES: usize = 10;
+
+/// The biggest entries, largest first and then by name, and a row for what the
+/// others come to. Entries that take no space are left out. The size leads so
+/// that a long name does not push it out of line.
+fn preview_rows<'a>(entries: impl Iterator<Item = (&'a Path, u64)>) -> Vec<String> {
+    let mut entries: Vec<_> = entries.filter(|(_, bytes)| *bytes > 0).collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    let rest = entries.split_off(PREVIEW_ENTRIES.min(entries.len()));
+    let row =
+        |bytes: u64, what: &str| format!("\u{2022} {:>10}  {what}", output::format_size(bytes));
+    let mut rows: Vec<String> = entries
+        .iter()
+        .map(|(path, bytes)| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy();
+            row(*bytes, &name)
+        })
+        .collect();
+    if !rest.is_empty() {
+        let bytes = rest.iter().map(|(_, bytes)| bytes).sum();
+        rows.push(row(bytes, &format!("and {} more", rest.len())));
+    }
+    rows
 }
 
 #[cfg(test)]
@@ -380,6 +409,25 @@ mod tests {
         let mut probe = |_: &[&str]| browser;
         let (manifest, skipped) = scan_cache(cache, protected, &mut probe).unwrap();
         (remove_cache(manifest, false, &mut probe), skipped)
+    }
+
+    #[test]
+    fn test_preview_names_the_biggest_entries_and_counts_the_rest() {
+        let names: Vec<PathBuf> = (1..=12).map(|n| format!("/c/app{n:02}").into()).collect();
+        let empty = PathBuf::from("/c/empty");
+        // app02 and app03 tie; app01 and app02 are pushed past the cut.
+        let entries = names
+            .iter()
+            .enumerate()
+            .map(|(n, path)| (path.as_path(), if n == 1 { 3 } else { n as u64 + 1 }))
+            .chain([(empty.as_path(), 0)]);
+
+        let rows = preview_rows(entries);
+
+        assert_eq!(rows.len(), 11, "{rows:?}");
+        assert!(rows[0].ends_with("12 B  app12"), "{rows:?}");
+        assert!(rows[9].ends_with("3 B  app02"), "{rows:?}");
+        assert!(rows[10].ends_with("4 B  and 2 more"), "{rows:?}");
     }
 
     #[test]
