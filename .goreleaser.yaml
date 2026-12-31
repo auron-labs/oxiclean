@@ -5,6 +5,7 @@ project_name: oxiclean
 builds:
   - id: linux
     builder: rust
+    flags: [--release, --locked]
     binary: oxiclean
     targets:
       - x86_64-unknown-linux-gnu
