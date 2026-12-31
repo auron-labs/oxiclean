@@ -136,9 +136,9 @@ esac
 EOF
 cat >"$stub_dir/curl" <<'EOF'
 #!/bin/sh
-printf 'curl %s\n' "$2" >"$TEST_URL_LOG"
+printf 'curl %s\n' "$5" >"$TEST_URL_LOG"
 [ "$TEST_DOWNLOAD" != failure ] || exit 1
-if [ "$TEST_DOWNLOAD" = empty ]; then : >"$4"; else cp "$TEST_PAYLOAD" "$4"; fi
+if [ "$TEST_DOWNLOAD" = empty ]; then : >"$7"; else cp "$TEST_PAYLOAD" "$7"; fi
 EOF
 cat >"$stub_dir/wget" <<'EOF'
 #!/bin/sh
