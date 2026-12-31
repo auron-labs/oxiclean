@@ -106,7 +106,7 @@ oxiclean --all --dry-run --json
 System tools, `sudo` and `doas` are only run from system directories, including
 `/run/wrappers/bin` and `/run/current-system/sw/bin` on NixOS. An AUR helper
 installed elsewhere keeps its cache but is not run; aura, which is cleaned by
-hand, is.
+hand, is. Empty and relative `PATH` entries are ignored.
 
 Run oxiclean as yourself; it asks for `sudo` where a step needs it. When it is
 started as root, it runs tools found through `PATH` only from directories that

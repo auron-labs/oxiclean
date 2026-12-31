@@ -90,14 +90,19 @@ pub(crate) fn trusted_path() -> String {
 }
 
 /// Look `cmd` up in `search_path`. A name containing a separator is only
-/// accepted when absolute: `which` would otherwise resolve `dir/tool` against
-/// the working directory. Requires an executable regular file.
-fn find_executable(cmd: &OsStr, search_path: Option<&OsStr>, cwd: &Path) -> Option<PathBuf> {
+/// accepted when absolute, and empty or relative entries are ignored: either
+/// would run whatever the working directory holds. Requires an executable
+/// regular file.
+fn find_executable(cmd: &OsStr, search_path: Option<&OsStr>) -> Option<PathBuf> {
     let bytes = cmd.as_bytes();
     if bytes.contains(&b'/') && bytes.first() != Some(&b'/') {
         return None;
     }
-    ::which::which_in(cmd, search_path, cwd).ok()
+    let dirs = search_path
+        .into_iter()
+        .flat_map(env::split_paths)
+        .filter(|dir| dir.is_absolute());
+    ::which::which_in(cmd, Some(env::join_paths(dirs).ok()?), "/").ok()
 }
 
 /// Resolve `cmd` to an absolute path inside [`trusted_dirs`], ignoring
@@ -113,14 +118,10 @@ fn find_executable(cmd: &OsStr, search_path: Option<&OsStr>, cwd: &Path) -> Opti
 /// An absolute `cmd` is accepted wherever it is (it comes from our own code,
 /// never user input), provided it is an executable file.
 pub(crate) fn resolve_trusted(cmd: &str) -> Option<String> {
-    find_executable(
-        OsStr::new(cmd),
-        Some(OsStr::new(&trusted_path())),
-        Path::new("/"),
-    )?
-    .into_os_string()
-    .into_string()
-    .ok()
+    find_executable(OsStr::new(cmd), Some(OsStr::new(&trusted_path())))?
+        .into_os_string()
+        .into_string()
+        .ok()
 }
 
 /// Availability check for a command we intend to run with privileges. Must agree
@@ -720,16 +721,9 @@ pub(crate) fn acquire_privilege(privilege: Privilege) -> bool {
 
 // ── User-PATH tools ──
 
-/// Find `cmd` on the inherited `$PATH` (or as an absolute path). Requires an
-/// executable regular file; relative `$PATH` entries resolve against the
-/// working directory.
+/// Find `cmd` on the inherited `$PATH` (or as an absolute path).
 pub(crate) fn resolve_user(cmd: impl AsRef<OsStr>) -> Option<PathBuf> {
-    let cmd = cmd.as_ref();
-    find_executable(
-        cmd,
-        env::var_os("PATH").as_deref(),
-        &env::current_dir().ok()?,
-    )
+    find_executable(cmd.as_ref(), env::var_os("PATH").as_deref())
 }
 
 /// Whether `cmd` is runnable from the user's `$PATH`; agrees with what
@@ -1089,7 +1083,7 @@ esac
         write_executable(&tool, "#!/bin/sh\n");
         let search = dir.path().as_os_str();
 
-        let find = |name: &str| find_executable(OsStr::new(name), Some(search), Path::new("/"));
+        let find = |name: &str| find_executable(OsStr::new(name), Some(search));
         assert_eq!(find("tool"), Some(tool.clone()));
         assert_eq!(find("plain"), None, "no exec bit");
         assert_eq!(find("subdir"), None, "a directory is not a command");
@@ -1097,6 +1091,15 @@ esac
         assert_eq!(find(tool.to_str().unwrap()), Some(tool));
         assert_eq!(find(plain.to_str().unwrap()), None);
         assert_eq!(find("sub/tool"), None, "relative paths are not commands");
+
+        let mut relative = PathBuf::new();
+        for _ in env::current_dir().unwrap().components().skip(1) {
+            relative.push("..");
+        }
+        relative.push(dir.path().strip_prefix("/").unwrap());
+        assert!(relative.join("tool").is_file());
+        let ignored = env::join_paths([PathBuf::new(), relative]).unwrap();
+        assert_eq!(find_executable(OsStr::new("tool"), Some(&ignored)), None);
     }
 
     #[test]
@@ -1138,14 +1141,7 @@ esac
             "user",
             |dir| {
                 install_fake_tool(dir);
-                // A relative entry must resolve against the working directory.
-                let mut relative_dir = PathBuf::new();
-                for _ in env::current_dir().unwrap().components().skip(1) {
-                    relative_dir.push("..");
-                }
-                relative_dir.push(dir.strip_prefix("/").unwrap());
-                assert!(!relative_dir.is_absolute());
-                let path = env::join_paths([relative_dir, "/usr/bin".into(), "/bin".into()]);
+                let path = env::join_paths([dir, Path::new("/usr/bin"), Path::new("/bin")]);
                 vec![("PATH", path.unwrap())]
             },
         ) else {
