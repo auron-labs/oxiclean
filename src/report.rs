@@ -42,7 +42,11 @@ pub(crate) fn print_system_info(sys: &SystemInfo, opts: RunOptions) {
     if output::is_json() {
         return;
     }
-    outln!("  {} {}", "System:".white().bold(), sys.pretty_name.cyan());
+    outln!(
+        "  {} {}",
+        "System:".white().bold(),
+        output::shown(&sys.pretty_name).cyan()
+    );
     outln!(
         "  {} {} ({})",
         "Distro:".white().bold(),

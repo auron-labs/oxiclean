@@ -50,6 +50,11 @@ and OpenCode conversation maintenance require their own explicit selection.
 TRIM, all in `--deep` mode. Add `--projects-root DIR` to include project
 artifacts. The usual confirmation prompts still apply.
 
+Where oxiclean prints file names or a tool's output itself, control characters
+show as escapes such as `\u{1b}` and cannot act on your terminal; they are
+dropped from release notes. Tools that `--verbose` lets write to the terminal
+directly are not filtered.
+
 ## Choose what to clean
 
 | Selection | Scope |

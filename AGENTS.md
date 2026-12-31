@@ -71,6 +71,7 @@ Look here before writing a helper; each capability has one owner.
 | Privileged command, recorded escalator | `exec::elevated[_quiet]`, `exec::privilege()`; set once in `main`; `exec::elevated_quiet_with_input` for a command that only takes "yes" at a prompt; `exec::elevated_output` when the exit status alone does not answer |
 | A listing where "none" and "failed" differ | `exec::list_trusted` |
 | User-`PATH` command that may run for minutes | `exec::run_user`, `exec::capture_user_unbounded` (no timeout) |
+| Printing text from outside safely | every `output` helper already does; a direct `outln!` uses `output::shown` |
 | Age against a threshold | `removal::is_stale`; leaving recently changed entries out of a removal, `MeasuredContents::keep_recent` |
 | A mise shim with no active tool version behind it | `exec::is_inactive_mise_shim` |
 | Directory-relative no-follow file operations (`openat`/`statat`/`unlinkat`) | rustix (`rustix::fs`), as `tmp.rs` and `update.rs` do |

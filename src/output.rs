@@ -1,6 +1,7 @@
 //! Output mode (quiet / JSON / verbose) and the status lines every operation prints.
 
 use colored::Colorize;
+use std::borrow::Cow;
 use std::fmt;
 use std::io::{self, Write};
 use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
@@ -29,6 +30,59 @@ macro_rules! outln {
 }
 
 pub(crate) use {out, outln};
+
+/// Control characters (ESC and the C1 range among them), bidirectional
+/// overrides and isolates, line and paragraph separators and the byte-order
+/// mark: what makes a terminal act, or show text as something it is not.
+pub(crate) fn is_terminal_hazard(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+        )
+}
+
+/// Text made safe to print: each [`is_terminal_hazard`] is shown as the escape
+/// that names it. File names and tool output can hold any of them, so every
+/// helper that prints a message passes it through here. SGR colour sequences
+/// pass, as our own messages carry them.
+pub(crate) fn shown(text: &str) -> Cow<'_, str> {
+    if !text.chars().any(is_terminal_hazard) {
+        return Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + 16);
+    let mut rest = text;
+    while let Some(c) = rest.chars().next() {
+        if let Some(len) = color_sequence_len(rest) {
+            out.push_str(&rest[..len]);
+            rest = &rest[len..];
+            continue;
+        }
+        if is_terminal_hazard(c) {
+            out.extend(c.escape_default());
+        } else {
+            out.push(c);
+        }
+        rest = &rest[c.len_utf8()..];
+    }
+    Cow::Owned(out)
+}
+
+/// The length of an SGR sequence at the start of `s`: ESC `[`, at most 64 digits
+/// and semicolons, `m`.
+fn color_sequence_len(s: &str) -> Option<usize> {
+    let params = s.strip_prefix("\u{1b}[")?;
+    let n = params
+        .bytes()
+        .take_while(|b| b.is_ascii_digit() || *b == b';')
+        .count();
+    (n <= 64 && params.as_bytes().get(n) == Some(&b'm')).then_some(2 + n + 1)
+}
 
 #[derive(Clone, Copy, Default)]
 struct Mode {
@@ -80,7 +134,7 @@ pub(crate) fn confirm(msg: &str) -> bool {
     if is_json() {
         return false;
     }
-    out!("  {} {} ", "?".cyan().bold(), msg);
+    out!("  {} {} ", "?".cyan().bold(), shown(msg));
     io::stdout().flush().ok();
     let mut input = String::new();
     io::stdin().read_line(&mut input).ok();
@@ -119,21 +173,21 @@ pub(crate) fn section(title: &str) {
         return;
     }
     outln!();
-    outln!("  {} {}", "━━▶".cyan().bold(), title.white().bold());
+    outln!("  {} {}", "━━▶".cyan().bold(), shown(title).white().bold());
 }
 
 pub(crate) fn success(msg: &str) {
     if is_json() {
         return;
     }
-    outln!("    {} {}", "✔".green().bold(), msg);
+    outln!("    {} {}", "✔".green().bold(), shown(msg));
 }
 
 pub(crate) fn warning(msg: &str) {
     if is_json() {
         return;
     }
-    outln!("    {} {}", "⚠".yellow().bold(), msg);
+    outln!("    {} {}", "⚠".yellow().bold(), shown(msg));
 }
 
 /// Messages kept for the report; the count stays exact beyond them.
@@ -185,7 +239,7 @@ pub(crate) fn error(msg: &str) {
     if is_json() {
         return;
     }
-    outln!("    {} {}", "✘".red().bold(), msg);
+    outln!("    {} {}", "✘".red().bold(), shown(msg));
 }
 
 /// Close a cleanup with what it freed. Freeing nothing after a failure since
@@ -202,14 +256,14 @@ pub(crate) fn info(msg: &str) {
     if is_quiet() || is_json() {
         return;
     }
-    outln!("    {} {}", "ℹ".blue(), msg);
+    outln!("    {} {}", "ℹ".blue(), shown(msg));
 }
 
 pub(crate) fn skip(msg: &str) {
     if is_quiet() || is_json() {
         return;
     }
-    outln!("    {} {}", "⊘".dimmed(), msg.dimmed());
+    outln!("    {} {}", "⊘".dimmed(), shown(msg).dimmed());
 }
 
 /// Indented row beneath an action result.
@@ -217,7 +271,7 @@ pub(crate) fn detail(msg: &str) {
     if is_quiet() || is_json() {
         return;
     }
-    outln!("      {msg}");
+    outln!("      {}", shown(msg));
 }
 
 pub(crate) fn format_size(bytes: u64) -> String {
@@ -239,6 +293,116 @@ pub(crate) fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{isolated_output, Isolated};
+
+    #[test]
+    fn test_ordinary_text_is_shown_as_it_is() {
+        for text in ["/home/me/.cache/pip (3 items)", "héllo — ✔ مرحبا 日本語"] {
+            assert!(matches!(shown(text), Cow::Borrowed(_)), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn test_what_a_terminal_would_act_on_is_spelled_out_instead() {
+        for (hostile, expected) in [
+            ("a\u{1b}[2Jb", r"a\u{1b}[2Jb"),
+            ("x\u{1b}]0;pwned\u{7}y", r"x\u{1b}]0;pwned\u{7}y"),
+            ("x\u{9b}2Jy", r"x\u{9b}2Jy"),
+            ("n\n✔ Freed 9 GB", r"n\n✔ Freed 9 GB"),
+            ("a\r\t\u{7f}\0", r"a\r\t\u{7f}\u{0}"),
+            ("gnp.\u{202e}exe", r"gnp.\u{202e}exe"),
+            ("\u{feff}a\u{2067}b\u{2028}", r"\u{feff}a\u{2067}b\u{2028}"),
+        ] {
+            assert_eq!(shown(hostile), expected, "{hostile:?}");
+        }
+    }
+
+    #[test]
+    fn test_colors_pass_and_nothing_that_only_looks_like_them_does() {
+        for ours in [
+            "\u{1b}[1;32mbold green\u{1b}[0m",
+            "\u{1b}[m",
+            "\u{1b}[38;2;10;20;30m",
+        ] {
+            assert_eq!(shown(ours), ours);
+        }
+        for (hostile, expected) in [
+            ("\u{1b}[?25l", r"\u{1b}[?25l"),
+            ("\u{1b}[31", r"\u{1b}[31"),
+            ("\u{1b}[3 1m", r"\u{1b}[3 1m"),
+            ("\u{1b}[38:2m", r"\u{1b}[38:2m"),
+        ] {
+            assert_eq!(shown(hostile), expected, "{hostile:?}");
+        }
+        let long = format!("\u{1b}[{}m", "1;".repeat(40));
+        assert!(shown(&long).starts_with(r"\u{1b}["), "{long:?}");
+        assert_eq!(
+            shown("\u{1b}[31mred\u{1b}[2J\u{1b}[0m"),
+            "\u{1b}[31mred\\u{1b}[2J\u{1b}[0m"
+        );
+    }
+
+    #[test]
+    fn test_every_helper_that_prints_a_message_shows_hostile_text() {
+        const TAGS: [&str; 10] = [
+            "section", "success", "warning", "error", "info", "skip", "detail", "confirm",
+            "failure", "verbose",
+        ];
+        let hostile = |tag: &str| format!("TAG-{tag} A\u{1b}[2JB\u{7}C\n✔ Freed 99 GB");
+        match isolated_output(
+            concat!(
+                module_path!(),
+                "::test_every_helper_that_prints_a_message_shows_hostile_text"
+            ),
+            "print",
+            |_| vec![("PATH", "/usr/bin:/bin".into())],
+        ) {
+            Isolated::Parent(stdout) => {
+                assert!(!stdout.contains(['\u{1b}', '\u{7}']), "{stdout:?}");
+                assert!(
+                    !stdout.lines().any(|l| l.starts_with("✔ Freed 99 GB")),
+                    "{stdout}"
+                );
+                for tag in TAGS {
+                    let marker = format!("TAG-{tag} ");
+                    assert!(
+                        stdout
+                            .lines()
+                            .any(|l| l.contains(&marker) && l.contains(r"\u{1b}[2J")),
+                        "{tag}: {stdout}"
+                    );
+                }
+            }
+            Isolated::Child(_) => {
+                init(false, false, true);
+                colored::control::set_override(false);
+                section(&hostile("section"));
+                success(&hostile("success"));
+                warning(&hostile("warning"));
+                error(&hostile("error"));
+                info(&hostile("info"));
+                skip(&hostile("skip"));
+                detail(&hostile("detail"));
+                // The child has no stdin, so the answer is no.
+                assert!(!confirm(&hostile("confirm")));
+                outln!();
+                // A tool's complaint, replayed after a failure and as `--verbose` output.
+                let complain = |tag: &str| format!("printf 'TAG-{tag} \\033[2J\\007\\n'; exit 1");
+                let timeout = std::time::Duration::from_secs(5);
+                assert!(
+                    crate::exec::capture_user_unbounded("sh", &["-c", &complain("failure")])
+                        .is_none()
+                );
+                assert!(!crate::exec::run_quiet_user(
+                    "sh",
+                    &["-c", &complain("verbose")],
+                    timeout,
+                    &[]
+                ));
+            }
+            Isolated::Skipped => {}
+        }
+    }
 
     #[test]
     fn test_failures_since_a_mark_are_only_the_later_ones() {

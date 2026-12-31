@@ -454,6 +454,15 @@ impl UpdateBackend for SystemUpdateBackend {
         replace_binary(&artifact.path(), executable)
     }
 }
+/// One line of release notes, safe to print. They are free text from the
+/// network, so what a terminal would act on is dropped and tabs become spaces.
+fn sanitize_line(line: &str) -> String {
+    line.chars()
+        .map(|c| if c == '\t' { ' ' } else { c })
+        .filter(|c| !output::is_terminal_hazard(*c))
+        .collect()
+}
+
 /// Run the `--update` flow. Returns a process exit code.
 pub fn run(yes: bool) -> i32 {
     run_with_backend(&mut SystemUpdateBackend, yes)
@@ -506,7 +515,7 @@ fn run_with_backend<B: UpdateBackend>(backend: &mut B, yes: bool) -> i32 {
     if !notes.is_empty() && !output::is_quiet() {
         outln!();
         for line in notes.lines() {
-            outln!("  {line}");
+            outln!("  {}", sanitize_line(line));
         }
         outln!();
     }
@@ -577,6 +586,14 @@ mod tests {
 
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+
+    #[test]
+    fn release_note_lines_lose_what_a_terminal_would_act_on() {
+        assert_eq!(
+            sanitize_line("\tfix\u{1b}[2J \u{202e}ünïcode\u{7}"),
+            " fix[2J ünïcode"
+        );
     }
 
     #[test]

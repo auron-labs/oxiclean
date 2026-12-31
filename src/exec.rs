@@ -400,7 +400,7 @@ fn replay_stderr(stderr: &[u8]) {
     }
     let text = String::from_utf8_lossy(stderr);
     for line in text.lines().filter(|l| !l.trim().is_empty()).take(5) {
-        outln!("      {}", line.dimmed());
+        outln!("      {}", output::shown(line).dimmed());
     }
 }
 
@@ -493,7 +493,7 @@ pub(crate) fn list_trusted(cmd: &str, args: &[&str], empty: WhenEmpty) -> Listin
 /// A dimmed line of explanation, indented like a replayed failure.
 fn note(msg: &str) {
     if !output::is_json() {
-        outln!("      {}", msg.dimmed());
+        outln!("      {}", output::shown(msg).dimmed());
     }
 }
 
@@ -917,6 +917,15 @@ pub(crate) fn capture_user_unbounded(cmd: &str, args: &[&str]) -> Option<String>
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
+/// All of a captured stream, for `--verbose`. Tabs are widened rather than
+/// spelled out, to keep the tool's columns readable.
+fn replay_verbose(mut stream: impl Write, bytes: &[u8]) {
+    for line in String::from_utf8_lossy(bytes).lines() {
+        let line = line.replace('\t', "    ");
+        let _ = writeln!(stream, "{}", output::shown(&line));
+    }
+}
+
 /// Run a bounded user command without allowing its normal chatter into reports.
 pub(crate) fn run_quiet_user(
     cmd: &str,
@@ -928,8 +937,8 @@ pub(crate) fn run_quiet_user(
         return false;
     };
     if output::is_verbose() {
-        let _ = io::stdout().write_all(&output.stdout);
-        let _ = io::stderr().write_all(&output.stderr);
+        replay_verbose(io::stdout(), &output.stdout);
+        replay_verbose(io::stderr(), &output.stderr);
     } else if !output.success {
         replay_failure(&output.stdout, &output.stderr);
     }
