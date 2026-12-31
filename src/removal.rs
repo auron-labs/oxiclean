@@ -12,7 +12,7 @@ use std::time::{Duration, SystemTime};
 use rustix::fs::{FileType, Stat};
 
 use crate::mounts::MountTable;
-use crate::output;
+use crate::{output, roots};
 
 /// Whether something last touched at `latest` is at least `threshold` old at
 /// `now`. A timestamp in the future is never stale.
@@ -110,6 +110,43 @@ impl From<&Metadata> for FileStamp {
     }
 }
 
+/// Whether an entry is the caller's to remove, as far as who owns it goes.
+type Ours = fn(&Path, &Metadata) -> bool;
+
+/// Root removes what it can reach, whoever owns it.
+fn owned_by_caller(_path: &Path, metadata: &Metadata) -> bool {
+    let me = roots::effective_uid();
+    me == 0 || metadata.uid() == me
+}
+
+/// Another user's directory that only they can write to (a program run with
+/// `sudo` leaves these in a user's cache): nothing in it is ours to free.
+fn is_closed_to_us(metadata: &Metadata, path: &Path, ours: Ours) -> bool {
+    metadata.is_dir() && !ours(path, metadata) && metadata.mode() & 0o022 == 0
+}
+
+/// [`is_closed_to_us`] with something in it: removing it can only fail. An
+/// empty one goes like any other entry.
+fn is_shut_to_us(metadata: &Metadata, path: &Path, ours: Ours) -> bool {
+    is_closed_to_us(metadata, path, ours)
+        && fs::read_dir(path).map_or(true, |mut entries| entries.next().is_some())
+}
+
+/// Name, under `--verbose`, what was left because another user owns it. No flag
+/// would change that, so it is not worth a line on every run.
+fn mention_foreign(paths: &mut [PathBuf]) {
+    if !output::is_verbose() {
+        return;
+    }
+    paths.sort();
+    for path in paths {
+        output::info(&format!(
+            "Kept {}: it belongs to another user",
+            path.display()
+        ));
+    }
+}
+
 struct TreeUsage {
     bytes: u64,
     /// The latest modification of anything in the tree.
@@ -122,12 +159,13 @@ fn mounted_below(mounts: Option<&MountTable>, root: &Path) -> Vec<PathBuf> {
     mounts.map_or_else(Vec::new, |mounts| mounts.mount_points_below(root))
 }
 
-/// Measure the tree below the directory `root`, leaving out the mounts `apart`. A symlink counts as its own
+/// Measure the tree below the directory `root`, leaving out the mounts `apart`
+/// and the directories closed to us according to `ours`. A symlink counts as its own
 /// length and is never followed, so the figure matches what removing the tree
 /// frees. With `lenient`, unreadable directories and entries are skipped
 /// instead of failing the walk. Iterative so a deep tree cannot overflow the
 /// stack.
-fn tree_usage(root: &Path, lenient: bool, apart: &[PathBuf]) -> io::Result<TreeUsage> {
+fn tree_usage(root: &Path, lenient: bool, apart: &[PathBuf], ours: Ours) -> io::Result<TreeUsage> {
     let mut usage = TreeUsage {
         bytes: 0,
         modified: SystemTime::UNIX_EPOCH,
@@ -150,6 +188,9 @@ fn tree_usage(root: &Path, lenient: bool, apart: &[PathBuf]) -> io::Result<TreeU
             let Some(metadata) = tolerate(entry.metadata(), lenient)? else {
                 continue;
             };
+            if is_closed_to_us(&metadata, &entry.path(), ours) {
+                continue;
+            }
             usage.modified = usage.modified.max(metadata.modified()?);
             if metadata.is_dir() {
                 stack.push(entry.path());
@@ -176,7 +217,8 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.is_dir() => {
             let apart = mounted_below(MountTable::load().as_ref(), path);
-            tree_usage(path, true, &apart).map_or(0, |usage| usage.bytes)
+            // Everything counts: what measures with this includes root's removals.
+            tree_usage(path, true, &apart, |_, _| true).map_or(0, |usage| usage.bytes)
         }
         Ok(metadata) => metadata.len(),
         Err(_) => 0,
@@ -185,15 +227,76 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
 
 /// Remove a file, a link or a tree, around the mounts `apart`. A tree with
 /// read-only directories (Go's module cache) is given owner access and tried
-/// once more.
-fn remove_entry(path: &Path, is_dir: bool, apart: &[PathBuf]) -> io::Result<()> {
-    match remove_once(path, is_dir, apart) {
-        Err(error) if is_dir && error.kind() == io::ErrorKind::PermissionDenied => {
-            make_dirs_accessible(path, apart);
-            remove_once(path, is_dir, apart)
-        }
-        result => result,
+/// once more. Returns what was left because another user owns it.
+fn remove_entry(
+    path: &Path,
+    is_dir: bool,
+    apart: &[PathBuf],
+    ours: Ours,
+) -> io::Result<Vec<PathBuf>> {
+    let mut result = remove_once(path, is_dir, apart);
+    if is_dir && matches!(&result, Err(error) if error.kind() == io::ErrorKind::PermissionDenied) {
+        make_dirs_accessible(path, apart);
+        result = remove_once(path, is_dir, apart);
     }
+    match result {
+        Ok(()) => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {
+            left_to_others(path, is_dir, apart, ours, error)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// What to make of a refusal: another user's entry stays without being a
+/// failure, and in a tree of ours everything but theirs still goes. `refusal`
+/// is returned when it is not about another user's files.
+fn left_to_others(
+    path: &Path,
+    is_dir: bool,
+    apart: &[PathBuf],
+    ours: Ours,
+    refusal: io::Error,
+) -> io::Result<Vec<PathBuf>> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(_) => return Err(refusal),
+    };
+    if !ours(path, &metadata) {
+        return Ok(vec![path.to_path_buf()]);
+    }
+    if !is_dir {
+        return Err(refusal);
+    }
+    let Ok(entries) = fs::read_dir(path) else {
+        return Err(refusal);
+    };
+    // One entry at a time: `remove_dir_all` stops at the first refusal.
+    let mut foreign = Vec::new();
+    let mut first_failure = None;
+    for entry in entries {
+        let result = entry.and_then(|entry| {
+            let child = entry.path();
+            if apart.contains(&child) {
+                return Ok(Vec::new());
+            }
+            remove_entry(&child, entry.file_type()?.is_dir(), apart, ours)
+        });
+        match result {
+            Ok(kept) => foreign.extend(kept),
+            Err(error) => {
+                first_failure.get_or_insert(error);
+            }
+        }
+    }
+    if let Some(error) = first_failure {
+        return Err(error);
+    }
+    if foreign.is_empty() && !apart.iter().any(|mount| mount.starts_with(path)) {
+        fs::remove_dir(path)?;
+    }
+    Ok(foreign)
 }
 
 fn remove_once(path: &Path, is_dir: bool, apart: &[PathBuf]) -> io::Result<()> {
@@ -302,6 +405,7 @@ pub(crate) struct MeasuredContents {
     /// Whether unreadable entries were tolerated at scan time; removal then
     /// measures what a failed directory removal left behind the same way.
     lenient: bool,
+    ours: Ours,
 }
 
 struct MeasuredEntry {
@@ -345,7 +449,13 @@ impl MeasuredContents {
         root: &Path,
         select: impl Fn(&OsStr, &Metadata) -> bool,
     ) -> io::Result<Self> {
-        Self::scan_with(root, false, MountTable::load().as_ref(), select)
+        Self::scan_with(
+            root,
+            false,
+            MountTable::load().as_ref(),
+            owned_by_caller,
+            select,
+        )
     }
 
     /// Like [`Self::scan_selected`], but entries that cannot be read are left
@@ -357,13 +467,20 @@ impl MeasuredContents {
         root: &Path,
         select: impl Fn(&OsStr, &Metadata) -> bool,
     ) -> io::Result<Self> {
-        Self::scan_with(root, true, MountTable::load().as_ref(), select)
+        Self::scan_with(
+            root,
+            true,
+            MountTable::load().as_ref(),
+            owned_by_caller,
+            select,
+        )
     }
 
     fn scan_with(
         root: &Path,
         lenient: bool,
         mounts: Option<&MountTable>,
+        ours: Ours,
         select: impl Fn(&OsStr, &Metadata) -> bool,
     ) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(root)?;
@@ -376,6 +493,7 @@ impl MeasuredContents {
         let root_identity = FileIdentity::from_metadata(&metadata);
         let apart = mounted_below(mounts, root);
         let mut entries = Vec::new();
+        let mut foreign = Vec::new();
         let mut bytes = 0u64;
         for entry in fs::read_dir(root)? {
             let Some(entry) = tolerate(entry, lenient)? else {
@@ -388,13 +506,18 @@ impl MeasuredContents {
             if !select(&entry.file_name(), &metadata) {
                 continue;
             }
+            // Not measured and not tried, so a dry run does not count it.
+            if is_shut_to_us(&metadata, &path, ours) {
+                foreign.push(path);
+                continue;
+            }
             let identity = FileIdentity::from_metadata(&metadata);
             let modified = metadata.modified()?;
             // A mounted entry stays listed so that removal can say it was kept.
             let usage = if apart.contains(&path) {
                 TreeUsage { bytes: 0, modified }
             } else if identity.kind == FileKind::Directory {
-                let tree = tree_usage(&path, lenient, &apart)?;
+                let tree = tree_usage(&path, lenient, &apart, ours)?;
                 TreeUsage {
                     modified: tree.modified.max(modified),
                     ..tree
@@ -414,12 +537,14 @@ impl MeasuredContents {
                 identity,
             });
         }
+        mention_foreign(&mut foreign);
         Ok(Self {
             root: root.to_path_buf(),
             root_identity,
             entries,
             bytes,
             lenient,
+            ours,
         })
     }
 
@@ -469,6 +594,7 @@ impl MeasuredContents {
         };
         let apart = mounts.mount_points_below(&self.root);
         let mut kept = BTreeSet::new();
+        let mut foreign = Vec::new();
         let mut freed = 0u64;
         let mut tried = 0usize;
         let mut failed = 0usize;
@@ -491,22 +617,26 @@ impl MeasuredContents {
                         &entry.path,
                         entry.identity.kind == FileKind::Directory,
                         &apart,
+                        self.ours,
                     );
-                    if let Err(error) = &result {
-                        if error.kind() != io::ErrorKind::NotFound {
+                    let removed = matches!(&result, Ok(theirs) if theirs.is_empty());
+                    match result {
+                        Ok(theirs) => foreign.extend(theirs),
+                        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                        Err(error) => {
                             failed += 1;
                             first_failure.get_or_insert_with(|| {
                                 format!("{}: {error}", entry.path.display())
                             });
                         }
                     }
-                    if result.is_ok() {
+                    if removed {
                         RemovalObservation::Removed
                     } else if entry.identity.kind == FileKind::Directory
                         && self.root_identity.is_at(&self.root)
                         && entry.identity.is_at(&entry.path)
                     {
-                        match tree_usage(&entry.path, self.lenient, &apart) {
+                        match tree_usage(&entry.path, self.lenient, &apart, self.ours) {
                             Ok(remaining) => RemovalObservation::Partial {
                                 remaining_bytes: remaining.bytes,
                             },
@@ -542,6 +672,7 @@ impl MeasuredContents {
                 ));
             }
         }
+        mention_foreign(&mut foreign);
         if let Some(first) = first_failure {
             output::error(&format!(
                 "Could not remove {failed} of {tried} item(s) in {}: {first}",
@@ -713,7 +844,8 @@ mod tests {
         ]);
 
         let manifest =
-            MeasuredContents::scan_with(&root, false, Some(&mounts), |_, _| true).unwrap();
+            MeasuredContents::scan_with(&root, false, Some(&mounts), owned_by_caller, |_, _| true)
+                .unwrap();
         assert_eq!(manifest.bytes(), 10);
         assert_eq!(manifest.remove_around(Some(&mounts), |_, _| true), 10);
 
@@ -787,6 +919,85 @@ mod tests {
                 root.display()
             ))));
         assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o555);
+    }
+
+    /// A test cannot make another user's files, so it says which names are.
+    fn all_but_theirs(path: &Path, _: &Metadata) -> bool {
+        !path
+            .file_name()
+            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"theirs"))
+    }
+
+    fn scan_as(root: &Path, ours: Ours) -> MeasuredContents {
+        let mounts = MountTable::load();
+        MeasuredContents::scan_with(root, true, mounts.as_ref(), ours, |_, _| true).unwrap()
+    }
+
+    #[test]
+    fn test_what_is_shut_to_us_is_neither_counted_nor_tried() {
+        let (_base, root) = fixture();
+        for file in ["theirs/a", "tree/own", "tree/theirs/b"] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), vec![0; 10]).unwrap();
+        }
+        for dir in ["theirs", "tree/theirs"] {
+            fs::set_permissions(root.join(dir), fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let manifest = scan_as(&root, all_but_theirs);
+        assert_eq!(manifest.bytes(), 10);
+        assert_eq!(scan_as(&root, owned_by_caller).bytes(), 30);
+
+        // Others can write to it, so it may well be removable.
+        fs::set_permissions(root.join("theirs"), fs::Permissions::from_mode(0o775)).unwrap();
+        assert_eq!(scan_as(&root, all_but_theirs).bytes(), 20);
+    }
+
+    #[test]
+    fn test_another_users_directory_stays_and_our_own_siblings_still_go() {
+        if !crate::test_support::permissions_enforced() {
+            return;
+        }
+        let (_base, root) = fixture();
+        for file in ["tree/a", "tree/sub/b", "tree/theirs/c", "tree/z"] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), vec![0; 10]).unwrap();
+        }
+        // Unopenable, so no access can be given back.
+        let _mode = crate::test_support::ModeGuard::set(&root.join("tree/theirs"), 0o000, 0o755);
+
+        let apart = [];
+        let tree = root.join("tree");
+        assert_eq!(
+            remove_entry(&tree, true, &apart, all_but_theirs).unwrap(),
+            [tree.join("theirs")]
+        );
+        assert_eq!(fs::read_dir(&tree).unwrap().count(), 1, "siblings stayed");
+        // Were it ours, the same refusal would be a failure.
+        assert_eq!(
+            remove_entry(&tree, true, &apart, |_, _| true)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::PermissionDenied
+        );
+    }
+
+    #[test]
+    fn test_another_users_file_that_cannot_be_unlinked_is_not_a_failure() {
+        if !crate::test_support::permissions_enforced() {
+            return;
+        }
+        let (_base, root) = fixture();
+        fs::write(root.join("theirs"), vec![0; 10]).unwrap();
+        let manifest = scan_as(&root, all_but_theirs);
+        let _mode = crate::test_support::ModeGuard::set(&root, 0o555, 0o755);
+
+        assert_eq!(manifest.remove(), 0);
+        assert_eq!(
+            remove_entry(&root.join("theirs"), false, &[], all_but_theirs).unwrap(),
+            [root.join("theirs")]
+        );
+        assert!(root.join("theirs").exists());
     }
 
     #[test]

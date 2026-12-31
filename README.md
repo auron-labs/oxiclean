@@ -106,8 +106,9 @@ others can write to. If `XDG_CACHE_HOME` moves the user cache somewhere else,
 `--cache` asks before cleaning it, or needs `--yes` (always with `--json`).
 
 Read-only directories inside what is being removed, as in Go's module cache,
-are made writable first. Anything that still cannot be removed is reported and
-fails the run.
+are made writable first. What another user owns and you cannot remove, such as
+a directory left in your cache by `sudo`, is kept and not counted (`--verbose`
+names it). Anything else that cannot be removed is reported and fails the run.
 
 What is mounted inside a cache or temporary directory is neither measured nor
 removed, bind mounts included. A system cache with something mounted inside it
