@@ -36,7 +36,7 @@ A cache root taken from the environment or a tool is used only if it is an owned
 
 ## Command resolution
 
-Privileged, system and safety-gate commands resolve only from trusted system directories. Developer tools resolve from the caller's `PATH`, with a timeout and process-group kill. An unresolved, failing or unreadable probe means the step is skipped, never guessed.
+Privileged, system and safety-gate commands resolve only from trusted system directories. Developer tools resolve from the caller's `PATH`, ignoring empty and relative entries, with a timeout and process-group kill. An unresolved, failing or unreadable probe means the step is skipped, never guessed.
 
 - Paths: `src/exec.rs`, `src/dev/`
 - Check: `mise exec -- cargo test -- exec:: probe shim`
@@ -84,7 +84,7 @@ Caches and releases in use by a running tool or browser are left alone, and an u
 
 ## Temporary files
 
-`--tmp` removes stale files and empty directories natively: `/tmp` and orphaned `~/.tmpXXXXXX` after 24 hours, `/var/tmp` after 3 days (24 hours with `--deep`). Recent access or modification, sockets, symlink targets and replaced entries are preserved.
+`--tmp` removes stale files and empty directories natively: `/tmp` and orphaned `~/.tmpXXXXXX` after 24 hours, `/var/tmp` after 3 days (24 hours with `--deep`). Recent access or modification, sockets, symlink targets and replaced entries are preserved. The `~/.tmpXXXXXX` sweep also runs when root has another user's `HOME`.
 
 - Paths: `src/tmp.rs`
 - Check: `mise exec -- cargo test -- tmp`
@@ -100,11 +100,11 @@ Caches and releases in use by a running tool or browser are left alone, and an u
 
 ## Release signatures
 
-Fork releases are not signed with minisign, and `--update` and `install.sh` do not require a signature. Upstream's key cannot verify fork releases.
+Fork releases are not signed for now:  `--update` and `install.sh` do not require a signature. Upstream's key cannot verify fork releases.
 
 - Paths: `src/update.rs`, `install.sh`, `.goreleaser.yaml`
 - Check: `test ! -e minisign.pub && sh tests/install_test.sh`
-- Upstream changes: never take upstream's public key or a signature requirement that fork releases cannot meet. Whether the fork signs with its own key is undecided: leave signing commits for a decision, and port unrelated hardening they carry.
+- Upstream changes: never take upstream's public key or a signature requirement that fork releases cannot meet. Skip upstream signing, signature checks and signed release notes; port unrelated hardening they carry.
 
 ## Release pipeline
 

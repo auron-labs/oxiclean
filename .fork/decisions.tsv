@@ -56,3 +56,6 @@ fc5441f97fdba7897994705a010a61acc7bd91d7	skipped	tests or test scaffolding for u
 978ecfe540ecc41588bdd8ac82e05f9cf0d73faa	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
 ce5b3416116e762e046b1e4d9aa69b849d1b13ee	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
 992fb14a6b600d6ea6561d70754decb3a2884dd8	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+2f64a9ccc7bc6d97853dc11f22df4cc29c033be5	skipped	needs signed releases, which the fork does not publish for now
+4fadcbd8c8e2b9e94ff2eb6cb1c61142615724cc	skipped	needs signed releases, which the fork does not publish for now
+481b4bae76dbd82876df37f56fb39d74c3e104d7	skipped	only stops a sender that keeps transmitting past the deadline; the fork takes the plain request timeout
