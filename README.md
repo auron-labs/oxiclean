@@ -56,7 +56,7 @@ artifacts. The usual confirmation prompts still apply.
 | --- | --- |
 | `--cache` | User cache entries unchanged for 3 days (24 hours with `--deep`), with protected and tool-specific roots excluded |
 | `--packages`, `--orphans`, `--aur` | Detected package-manager cache, orphan packages, or Arch helper cache |
-| `--flatpak`, `--snap` | Unused Flatpak runtimes/cache or disabled Snap revisions/cache |
+| `--flatpak`, `--snap` | Unused Flatpak runtimes/cache (in `/var/tmp`, only `flatpak-cache-*` directories) or disabled Snap revisions/cache |
 | `--journal`, `--trash`, `--coredumps` | Journal retention, user trash, or saved crash reports |
 | `--tmp` | Native cleanup of stale files and empty directories in `/tmp` and orphaned `~/.tmpXXXXXX` temporary files (24-hour threshold), and in `/var/tmp` (3-day threshold, 24 hours with `--deep`) |
 | `--dev` | Guarded development-tool caches; expensive downloads require `--deep` |

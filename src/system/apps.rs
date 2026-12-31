@@ -87,8 +87,9 @@ pub(crate) fn flatpak(opts: RunOptions, sys: &SystemInfo) -> u64 {
     freed
 }
 
-/// The `flatpak-cache-*` entries directly in `dir`. Deeper matches belong to
-/// other programs and users.
+/// The `flatpak-cache-*` directories directly in `dir`, which is all flatpak
+/// makes there. Deeper matches, files and links belong to other programs and
+/// users.
 fn var_tmp_caches(dir: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return Vec::new();
@@ -96,6 +97,7 @@ fn var_tmp_caches(dir: &Path) -> Vec<PathBuf> {
     entries
         .flatten()
         .filter(|entry| entry.file_name().as_bytes().starts_with(b"flatpak-cache-"))
+        .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
         .map(|entry| entry.path())
         .collect()
 }
@@ -190,7 +192,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_var_tmp_caches_are_top_level_flatpak_cache_entries_only() {
+    fn test_var_tmp_caches_are_top_level_flatpak_cache_directories_only() {
         let dir = tempfile::tempdir().unwrap();
         for path in [
             "flatpak-cache-abc",
@@ -199,6 +201,9 @@ mod tests {
         ] {
             std::fs::create_dir_all(dir.path().join(path)).unwrap();
         }
+        // `/var/tmp` is open to everyone: these are not flatpak's.
+        std::fs::write(dir.path().join("flatpak-cache-file"), b"x").unwrap();
+        std::os::unix::fs::symlink("other", dir.path().join("flatpak-cache-link")).unwrap();
         assert_eq!(
             var_tmp_caches(dir.path()),
             [dir.path().join("flatpak-cache-abc")]
