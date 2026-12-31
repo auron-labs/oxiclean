@@ -50,6 +50,18 @@ impl MountTable {
             .find(|entry| entry.mount_point == mount_point)
     }
 
+    /// The mount points strictly below `root`, spelled under `root` even when a
+    /// link leads there: the kernel lists real paths.
+    pub(crate) fn mount_points_below(&self, root: &Path) -> Vec<PathBuf> {
+        let real = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+        self.entries
+            .iter()
+            .filter_map(|entry| entry.mount_point.strip_prefix(&real).ok())
+            .filter(|relative| !relative.as_os_str().is_empty())
+            .map(|relative| root.join(relative))
+            .collect()
+    }
+
     /// True when `path` is itself a mount point strictly below `root`.
     pub(crate) fn is_nested_mountpoint(&self, root: &Path, path: &Path) -> bool {
         path != root
@@ -165,6 +177,22 @@ mod tests {
         assert!(table.contains_nested_mount(root, Path::new("/home/user")));
         assert!(!table.contains_nested_mount(root, root));
         assert!(!table.contains_nested_mount(root, Path::new("/home/other")));
+    }
+
+    #[test]
+    fn mount_points_below_a_link_are_spelled_under_the_link() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = fs::canonicalize(dir.path()).unwrap().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let table = MountTable::parse(&format!(
+            "1 0 0:1 / {0} rw - tmpfs tmpfs rw\n2 1 0:2 / {0}/inner rw - tmpfs tmpfs rw\n",
+            real.display()
+        ))
+        .unwrap();
+
+        assert_eq!(table.mount_points_below(&link), [link.join("inner")]);
     }
 
     #[test]

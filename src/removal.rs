@@ -1,6 +1,7 @@
 //! Measured directory removal and the file-identity type used to detect that a
 //! path was swapped between scanning and acting on it.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
@@ -10,6 +11,7 @@ use std::time::{Duration, SystemTime};
 
 use rustix::fs::{FileType, Stat};
 
+use crate::mounts::MountTable;
 use crate::output;
 
 /// Whether something last touched at `latest` is at least `threshold` old at
@@ -114,12 +116,18 @@ struct TreeUsage {
     modified: SystemTime,
 }
 
-/// Measure the tree below the directory `root`. A symlink counts as its own
+/// The mount points below `root`. They are not part of it: they are neither
+/// counted nor entered.
+fn mounted_below(mounts: Option<&MountTable>, root: &Path) -> Vec<PathBuf> {
+    mounts.map_or_else(Vec::new, |mounts| mounts.mount_points_below(root))
+}
+
+/// Measure the tree below the directory `root`, leaving out the mounts `apart`. A symlink counts as its own
 /// length and is never followed, so the figure matches what removing the tree
 /// frees. With `lenient`, unreadable directories and entries are skipped
 /// instead of failing the walk. Iterative so a deep tree cannot overflow the
 /// stack.
-fn tree_usage(root: &Path, lenient: bool) -> io::Result<TreeUsage> {
+fn tree_usage(root: &Path, lenient: bool, apart: &[PathBuf]) -> io::Result<TreeUsage> {
     let mut usage = TreeUsage {
         bytes: 0,
         modified: SystemTime::UNIX_EPOCH,
@@ -133,6 +141,9 @@ fn tree_usage(root: &Path, lenient: bool) -> io::Result<TreeUsage> {
             let Some(entry) = tolerate(entry, lenient)? else {
                 continue;
             };
+            if !apart.is_empty() && apart.contains(&entry.path()) {
+                continue;
+            }
             // `DirEntry::metadata` is an lstat: it describes a link, never its
             // target, and reuses the type the directory read already produced
             // instead of re-statting the path (this walks `~/.cache`).
@@ -159,13 +170,47 @@ fn tolerate<T>(result: io::Result<T>, lenient: bool) -> io::Result<Option<T>> {
 }
 
 /// Size of `path` in bytes: the tree below a directory (see [`tree_usage`]),
-/// else the length of the file or link itself. Unreadable entries count as 0.
+/// else the length of the file or link itself. Unreadable entries count as 0,
+/// and so does what is mounted inside the tree.
 pub(crate) fn dir_size(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => tree_usage(path, true).map_or(0, |usage| usage.bytes),
+        Ok(metadata) if metadata.is_dir() => {
+            let apart = mounted_below(MountTable::load().as_ref(), path);
+            tree_usage(path, true, &apart).map_or(0, |usage| usage.bytes)
+        }
         Ok(metadata) => metadata.len(),
         Err(_) => 0,
     }
+}
+
+/// Remove a file, a link or a tree, around the mounts `apart`.
+fn remove_entry(path: &Path, is_dir: bool, apart: &[PathBuf]) -> io::Result<()> {
+    if !is_dir {
+        fs::remove_file(path)
+    } else if apart.iter().any(|mount| mount.starts_with(path)) {
+        remove_around_mounts(path, apart)
+    } else {
+        fs::remove_dir_all(path)
+    }
+}
+
+/// Remove what is in `dir` except the mounts and the directories leading to
+/// them. A failure does not stop the rest; the first is returned.
+fn remove_around_mounts(dir: &Path, apart: &[PathBuf]) -> io::Result<()> {
+    let mut first_failure = None;
+    for entry in fs::read_dir(dir)? {
+        let result = entry.and_then(|entry| {
+            let path = entry.path();
+            if apart.contains(&path) {
+                return Ok(());
+            }
+            remove_entry(&path, entry.file_type()?.is_dir(), apart)
+        });
+        if let Err(error) = result {
+            first_failure.get_or_insert(error);
+        }
+    }
+    first_failure.map_or(Ok(()), Err)
 }
 
 /// Remove everything inside `path`, keeping `path` itself, skipping entries
@@ -229,7 +274,7 @@ impl MeasuredContents {
         root: &Path,
         select: impl Fn(&OsStr, &Metadata) -> bool,
     ) -> io::Result<Self> {
-        Self::scan_with(root, false, select)
+        Self::scan_with(root, false, MountTable::load().as_ref(), select)
     }
 
     /// Like [`Self::scan_selected`], but entries that cannot be read are left
@@ -241,12 +286,13 @@ impl MeasuredContents {
         root: &Path,
         select: impl Fn(&OsStr, &Metadata) -> bool,
     ) -> io::Result<Self> {
-        Self::scan_with(root, true, select)
+        Self::scan_with(root, true, MountTable::load().as_ref(), select)
     }
 
     fn scan_with(
         root: &Path,
         lenient: bool,
+        mounts: Option<&MountTable>,
         select: impl Fn(&OsStr, &Metadata) -> bool,
     ) -> io::Result<Self> {
         let metadata = fs::symlink_metadata(root)?;
@@ -257,6 +303,7 @@ impl MeasuredContents {
             ));
         }
         let root_identity = FileIdentity::from_metadata(&metadata);
+        let apart = mounted_below(mounts, root);
         let mut entries = Vec::new();
         let mut bytes = 0u64;
         for entry in fs::read_dir(root)? {
@@ -272,8 +319,11 @@ impl MeasuredContents {
             }
             let identity = FileIdentity::from_metadata(&metadata);
             let modified = metadata.modified()?;
-            let usage = if identity.kind == FileKind::Directory {
-                let tree = tree_usage(&path, lenient)?;
+            // A mounted entry stays listed so that removal can say it was kept.
+            let usage = if apart.contains(&path) {
+                TreeUsage { bytes: 0, modified }
+            } else if identity.kind == FileKind::Directory {
+                let tree = tree_usage(&path, lenient, &apart)?;
                 TreeUsage {
                     modified: tree.modified.max(modified),
                     ..tree
@@ -327,8 +377,27 @@ impl MeasuredContents {
     }
 
     /// Remove matching entries accepted by a final no-follow metadata check.
-    /// Entries that could not be removed are reported as one error.
-    pub(crate) fn remove_selected(self, mut remove: impl FnMut(&Path, &Metadata) -> bool) -> u64 {
+    /// Entries that could not be removed are reported as one error. What is
+    /// mounted inside the root is kept and named; when the list of mounts
+    /// cannot be read, nothing is removed.
+    pub(crate) fn remove_selected(self, remove: impl FnMut(&Path, &Metadata) -> bool) -> u64 {
+        self.remove_around(MountTable::load().as_ref(), remove)
+    }
+
+    fn remove_around(
+        self,
+        mounts: Option<&MountTable>,
+        mut remove: impl FnMut(&Path, &Metadata) -> bool,
+    ) -> u64 {
+        let Some(mounts) = mounts else {
+            output::error(&format!(
+                "Could not read the list of mounts, so {} was left alone",
+                self.root.display()
+            ));
+            return 0;
+        };
+        let apart = mounts.mount_points_below(&self.root);
+        let mut kept = BTreeSet::new();
         let mut freed = 0u64;
         let mut failed = 0usize;
         let mut first_failure = None;
@@ -341,11 +410,15 @@ impl MeasuredContents {
                     if FileIdentity::from_metadata(&metadata) == entry.identity
                         && remove(&entry.path, &metadata) =>
                 {
-                    let result = if entry.identity.kind == FileKind::Directory {
-                        fs::remove_dir_all(&entry.path)
-                    } else {
-                        fs::remove_file(&entry.path)
-                    };
+                    kept.extend(apart.iter().filter(|mount| mount.starts_with(&entry.path)));
+                    if apart.contains(&entry.path) {
+                        continue;
+                    }
+                    let result = remove_entry(
+                        &entry.path,
+                        entry.identity.kind == FileKind::Directory,
+                        &apart,
+                    );
                     if let Err(error) = &result {
                         if error.kind() != io::ErrorKind::NotFound {
                             failed += 1;
@@ -360,7 +433,7 @@ impl MeasuredContents {
                         && self.root_identity.is_at(&self.root)
                         && entry.identity.is_at(&entry.path)
                     {
-                        match tree_usage(&entry.path, self.lenient) {
+                        match tree_usage(&entry.path, self.lenient, &apart) {
                             Ok(remaining) => RemovalObservation::Partial {
                                 remaining_bytes: remaining.bytes,
                             },
@@ -377,6 +450,18 @@ impl MeasuredContents {
                 Err(_) => RemovalObservation::Unknown,
             };
             freed = freed.saturating_add(credited_bytes(entry.usage.bytes, observation));
+        }
+        for mount in &kept {
+            // One line for a mount, not another for each mount inside it.
+            if !kept
+                .iter()
+                .any(|outer| outer != mount && mount.starts_with(outer))
+            {
+                output::warning(&format!(
+                    "Kept {}: another file system is mounted there",
+                    mount.display()
+                ));
+            }
         }
         if let Some(first) = first_failure {
             output::error(&format!(
@@ -526,6 +611,48 @@ mod tests {
         assert_eq!(manifest.bytes(), 10);
         assert_eq!(manifest.remove(), 10);
         assert!(!root.join("readable").exists());
+    }
+
+    #[test]
+    fn test_what_is_mounted_inside_a_tree_is_neither_counted_nor_removed() {
+        use crate::test_support::projects::mount_table;
+        let (_base, root) = fixture();
+        for (file, length) in [
+            ("tree/own", 10),
+            ("tree/sub/mnt/theirs", 20),
+            ("mnt/theirs", 30),
+            ("file-mount", 40),
+        ] {
+            fs::create_dir_all(root.join(file).parent().unwrap()).unwrap();
+            fs::write(root.join(file), vec![0; length]).unwrap();
+        }
+        let root = fs::canonicalize(&root).unwrap();
+        let mounted = ["tree/sub/mnt", "mnt", "file-mount"].map(|path| root.join(path));
+        let mounts = mount_table(&[
+            (&mounted[0], Some(true)),
+            (&mounted[1], Some(true)),
+            (&mounted[2], Some(true)),
+        ]);
+
+        let manifest =
+            MeasuredContents::scan_with(&root, false, Some(&mounts), |_, _| true).unwrap();
+        assert_eq!(manifest.bytes(), 10);
+        assert_eq!(manifest.remove_around(Some(&mounts), |_, _| true), 10);
+
+        assert!(!root.join("tree/own").exists());
+        assert!(root.join("tree/sub/mnt/theirs").exists());
+        assert!(root.join("mnt/theirs").exists());
+        assert!(root.join("file-mount").exists());
+    }
+
+    #[test]
+    fn test_nothing_is_removed_without_the_list_of_mounts() {
+        let (_base, root) = fixture();
+        fs::write(root.join("entry"), b"data").unwrap();
+        let manifest = MeasuredContents::scan(&root).unwrap();
+
+        assert_eq!(manifest.remove_around(None, |_, _| true), 0);
+        assert!(root.join("entry").exists());
     }
 
     #[test]

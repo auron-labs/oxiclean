@@ -81,7 +81,7 @@ Look here before writing a helper; each capability has one owner.
 | Privileged delete under a directory / of selected paths (system ops) | `system::elevated_delete_under`, `system::elevated_rm` |
 | Parse a human size (`48.1M`, `2.3 MiB`, `1.2GB`) | the `parse-size` crate: `system::BINARY_SIZE` for journalctl/Nix, `parse_size::parse_size` (decimal) for Docker |
 | Process running | `process::process_running` |
-| Mount table (backing mount, read-only, nested mounts) | `mounts::MountTable` |
+| Mount table (backing mount, read-only, nested mounts) | `mounts::MountTable`; `removal` already sizes and removes around mounts, `system::elevated_delete_under` leaves such a directory alone |
 | Tool cache location (env, then probe, then default) | `dev::paths::locate`, `dev::paths::tool_home` |
 | Test fixtures: temp dirs, executable script, fake running tool, test run under a controlled environment | `tempfile::TempDir`, `test_support::{write_executable, busy_process, isolated}` |
 

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 use crate::cli::RunOptions;
+use crate::mounts::MountTable;
 use crate::removal::{is_stale, FileIdentity};
 use crate::{output, roots};
 use rustix::fs::{
@@ -22,6 +23,9 @@ struct Pass {
     max_age: Duration,
     /// The time a file's age is counted from.
     last_used: fn(&Stat) -> SystemTime,
+    /// What is mounted below a scanned root is not part of it, even where it is
+    /// the same file system.
+    mounts: Option<MountTable>,
 }
 
 impl Pass {
@@ -31,6 +35,7 @@ impl Pass {
             now,
             max_age: MAX_AGE,
             last_used: accessed,
+            mounts: MountTable::load(),
         }
     }
 
@@ -43,6 +48,7 @@ impl Pass {
             now,
             max_age: if deep { MAX_AGE } else { VAR_TMP_MAX_AGE },
             last_used: |stat| accessed(stat).max(modified(stat)).max(changed(stat)),
+            mounts: MountTable::load(),
         }
     }
 
@@ -263,6 +269,15 @@ fn scan_tree(root: &Path, pass: &Pass, outcome: &mut ScanOutcome) {
     }
 
     let root_device = opened_root_stat.st_dev;
+    let Some(mounts) = &pass.mounts else {
+        outcome.failures += 1;
+        output::error(&format!(
+            "Could not read the list of mounts, so {} was left alone",
+            root.display()
+        ));
+        return;
+    };
+    let apart = mounts.mount_points_below(root);
     let root_frame = match DirectoryFrame::new(
         root_handle,
         root.to_path_buf(),
@@ -320,6 +335,15 @@ fn scan_tree(root: &Path, pass: &Pass, outcome: &mut ScanOutcome) {
                 continue;
             }
         };
+
+        if apart.contains(&display_path) {
+            output::warning(&format!(
+                "Kept {}: another file system is mounted there",
+                display_path.display()
+            ));
+            frame.would_be_empty = false;
+            continue;
+        }
 
         match FileType::from_raw_mode(stat.st_mode) {
             FileType::Directory => {
@@ -1097,6 +1121,35 @@ mod tests {
         assert!(path.exists());
         assert_eq!(outcome.removed, 0);
         assert_eq!(outcome.candidates, 0);
+    }
+
+    #[test]
+    fn what_is_mounted_below_the_root_is_neither_entered_nor_removed() {
+        let fixture = Fixture::new();
+        let root = fixture.root();
+        let now = SystemTime::now();
+        let old = now - MAX_AGE * 2;
+        fs::create_dir_all(root.join("mnt")).unwrap();
+        stale_file(&root.join("mnt/theirs"), old, old, b"theirs");
+        stale_file(&root.join("bound"), old, old, b"bound");
+        stale_file(&root.join("own"), old, old, b"own");
+
+        let mut pass = Pass::tmp(false, now);
+        let real = fs::canonicalize(&root).unwrap();
+        pass.mounts = Some(crate::test_support::projects::mount_table(&[
+            (&real.join("mnt"), Some(true)),
+            (&real.join("bound"), Some(true)),
+        ]));
+        let outcome = run_at(&root, &pass);
+
+        assert_eq!(outcome.removed, 1);
+        assert!(!root.join("own").exists());
+        assert!(root.join("mnt/theirs").exists() && root.join("bound").exists());
+
+        pass.mounts = None;
+        stale_file(&root.join("own"), old, old, b"own");
+        assert_eq!(run_at(&root, &pass).removed, 0);
+        assert!(root.join("own").exists());
     }
 
     #[test]

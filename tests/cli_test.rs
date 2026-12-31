@@ -2617,3 +2617,54 @@ fn test_cache_refuses_settings_and_state_directories() {
         assert!(entry.exists(), "{} was emptied", dir.display());
     }
 }
+
+/// Runs `--cache` in a mount namespace of its own with `$HOME/outside` bind
+/// mounted inside the cache. A bind mount is the same file system on both sides,
+/// so only the list of mounts shows it.
+#[test]
+fn test_cache_keeps_what_is_mounted_inside_it() {
+    let root = temp_root();
+    let home = fs::canonicalize(&root).unwrap().join("home");
+    let tree = home.join(".cache/tool");
+    let mounted = tree.join("mnt");
+    let outside = home.join("outside");
+    fs::create_dir_all(&mounted).unwrap();
+    fs::create_dir_all(&outside).unwrap();
+    let in_namespace = |script: &str| {
+        let mut command = Command::new("unshare");
+        command
+            .args(["-Urm", "/bin/sh", "-c", script, "sh"])
+            .args([&outside, &mounted])
+            .env_clear()
+            .env("HOME", &home)
+            .env("PATH", "/usr/bin:/bin");
+        command
+    };
+    if !in_namespace("mount --bind \"$1\" \"$2\"")
+        .status()
+        .is_ok_and(|status| status.success())
+    {
+        eprintln!("skipped: this user cannot mount in a namespace of its own");
+        return;
+    }
+    let own = tree.join("own");
+    let theirs = outside.join("theirs");
+    fs::write(&own, b"cached").unwrap();
+    fs::write(&theirs, b"not a cache").unwrap();
+    make_old(&[&own, &theirs, &mounted, &outside, &tree]);
+
+    let output = in_namespace("mount --bind \"$1\" \"$2\" && PATH=\"$4\" exec \"$3\" --cache")
+        .arg(env!("CARGO_BIN_EXE_oxiclean"))
+        .arg(home.join("bin"))
+        .output()
+        .unwrap();
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(output.status.success(), "{output:?}");
+    assert!(
+        stdout.contains("another file system is mounted there"),
+        "{stdout}"
+    );
+    assert!(theirs.exists(), "what was mounted in the cache was emptied");
+    assert!(!own.exists(), "{stdout}");
+}
