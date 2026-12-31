@@ -147,7 +147,9 @@ default, an override, or selected for the current directory are removed with
 `rustup toolchain uninstall`; `stable`, `beta` and `nightly` toolchains are
 kept, and nothing is removed if any rustup probe fails.
 The ccache cache and old Ruby
-gem versions also need `--deep`. For Deno only downloads and builds are removed;
+gem versions also need `--deep`. In the Maven repository `--deep` removes only
+versions whose `_remote.repositories` record names a repository for every file;
+what `mvn install` put there, and anything of unknown origin, is kept. For Deno only downloads and builds are removed;
 the localStorage and KV data of your scripts stay. Some caches are
 skipped while their owning tools are running.
 

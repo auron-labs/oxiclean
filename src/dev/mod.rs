@@ -23,6 +23,7 @@
 //!   count as re-download.
 
 mod agents;
+mod maven;
 mod node;
 mod nuget;
 mod paths;
@@ -80,6 +81,8 @@ enum Kind {
     OwnerOrRemove(Paths, Owner),
     /// A Go build cache.
     GoBuild(Paths),
+    /// Maven's local repository, of which only downloaded versions go.
+    Maven(Paths),
     /// The owner tool cleans, so the row exists only while it is installed.
     Owner(Paths, Owner),
     /// Like `Owner`, but the roots hold more than the cache, so the row has no
@@ -226,6 +229,7 @@ impl Kind {
                 scope::scan_roots(ctx, tool, paths(), sizing)
             }
             Kind::GoBuild(paths) => scope::scan_roots(ctx, tool, paths(), Sizing::Walk),
+            Kind::Maven(paths) => maven::scan(ctx, tool, paths()),
             Kind::Owner(paths, owner) => owner
                 .program()
                 .and_then(|_| scope::scan_roots(ctx, tool, paths(), Sizing::Walk)),
@@ -259,6 +263,7 @@ impl Kind {
                 None => scope::clean_measured(c, ctx, |_, _| true),
             },
             Kind::GoBuild(paths) => tools::clean_go_build(c, ctx, *paths),
+            Kind::Maven(_) => maven::clean(c, ctx),
             Kind::Owner(paths, owner) | Kind::Unsized { paths, owner, .. } => owner
                 .program()
                 .map_or(0, |program| owner.run(program, &[], c, ctx, paths())),
@@ -292,6 +297,7 @@ impl Kind {
             | Kind::Subdirs(paths, _)
             | Kind::OwnerOrRemove(paths, _)
             | Kind::GoBuild(paths)
+            | Kind::Maven(paths)
             | Kind::Owner(paths, _)
             | Kind::Superseded(paths)
             | Kind::Unsized { paths, .. } => paths().unwrap_or_default(),
@@ -615,8 +621,13 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let ctx = ctx(&base, idle);
         let cache = cache_in(&base, "repo", &[("a", b"12345")]);
-        let row =
-            scope::scan_roots(&ctx, &tools::MAVEN, Some(vec![cache]), Sizing::Removal).unwrap();
+        let row = scope::scan_roots(
+            &ctx,
+            &tools::GRADLE_DEPENDENCIES,
+            Some(vec![cache]),
+            Sizing::Removal,
+        )
+        .unwrap();
         let rows = [row];
 
         assert_eq!(cleanable_size(&rows, false), 0);
@@ -628,14 +639,14 @@ mod tests {
         let base = tempfile::tempdir().unwrap();
         let mut ctx = ctx(&base, idle);
         let home = ctx.home.clone().unwrap();
-        let cache = home.join(".m2/repository");
+        let cache = home.join(".gradle/caches/modules-2");
         fs::create_dir_all(&cache).unwrap();
         fs::write(cache.join("artifact"), b"cache").unwrap();
-        fs::write(home.join(".m2/settings.xml"), b"settings").unwrap();
+        fs::write(home.join(".gradle/gradle.properties"), b"settings").unwrap();
         let scan = |ctx: &Ctx| {
             scope::scan_roots(
                 ctx,
-                &tools::MAVEN,
+                &tools::GRADLE_DEPENDENCIES,
                 Some(vec![cache.clone()]),
                 Sizing::Removal,
             )
@@ -650,7 +661,7 @@ mod tests {
         let mut row = scan(&ctx);
         assert_eq!(clean_row(&mut row, &ctx), block());
         assert!(!cache.join("artifact").exists());
-        assert!(home.join(".m2/settings.xml").exists());
+        assert!(home.join(".gradle/gradle.properties").exists());
     }
 
     #[test]

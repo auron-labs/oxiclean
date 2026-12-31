@@ -496,10 +496,10 @@ pub(super) static GRADLE_DEPENDENCIES: Tool = Tool {
 
 pub(super) static MAVEN: Tool = Tool {
     name: "maven (.m2)",
-    note: "re-download on next build",
+    note: "re-download on next build; what was installed here is kept",
     redownload: true,
     busy: None,
-    kind: Kind::Remove(|| roots::home_join(".m2/repository").map(|path| vec![path])),
+    kind: Kind::Maven(|| roots::home_join(".m2/repository").map(|path| vec![path])),
 };
 
 #[cfg(test)]

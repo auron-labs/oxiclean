@@ -418,6 +418,56 @@ fn dev_cache_fixture() -> Root {
     root
 }
 
+/// A repository with a downloaded version and a larger one installed here.
+fn maven_repository(root: &Path) -> [PathBuf; 2] {
+    let repository = root.join("home/.m2/repository");
+    let downloaded = repository.join("org/apache/lang/3.12.0");
+    let installed = repository.join("com/example/app/1.0");
+    for (version, record, jar, length) in [
+        (&downloaded, "lang.jar>central=\n", "lang.jar", 256 * 1024),
+        (&installed, "app.jar>=\n", "app.jar", 1024 * 1024),
+    ] {
+        fs::create_dir_all(version).unwrap();
+        fs::write(version.join("_remote.repositories"), record).unwrap();
+        fs::write(version.join(jar), vec![1u8; length]).unwrap();
+    }
+    [downloaded.join("lang.jar"), installed.join("app.jar")]
+}
+
+#[test]
+fn test_deep_maven_clean_frees_downloads_and_keeps_local_installs() {
+    let root = temp_root();
+    let [downloaded, installed] = maven_repository(&root);
+    let run = |args: &[&str]| {
+        let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+
+    run(&["--dev", "--yes"]);
+    assert!(downloaded.exists() && installed.exists());
+
+    let dry_run = run(&["--dev", "--deep", "--dry-run"]);
+    let row = dry_run
+        .lines()
+        .find(|line| line.contains("• maven (.m2)"))
+        .unwrap_or_else(|| panic!("{dry_run}"));
+    assert!(row.contains("KB") && !row.contains("MB"), "{row}");
+    assert!(row.contains("installed here is kept"), "{row}");
+    assert!(downloaded.exists() && installed.exists());
+
+    let deep = run(&["--dev", "--deep", "--yes"]);
+    assert!(!downloaded.exists(), "{deep}");
+    assert!(installed.exists(), "{deep}");
+    assert!(
+        deep.contains("kept 1 artifact(s) installed on this machine"),
+        "{deep}"
+    );
+}
+
 fn dev_dry_run(root: &Path, mode: &str) -> std::process::Output {
     isolated_command(root, &root.join("bin"), NO_ENVS)
         .args(["--dev", "--dry-run", mode])
