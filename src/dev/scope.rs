@@ -223,6 +223,9 @@ pub(super) fn run_owner(
                 output::success(&format!("{}: {}", row.name, output::format_size(freed)));
             } else if row.size > 0 {
                 output::info(&format!("{}: nothing freed", row.name));
+            } else {
+                // A row without a size still says that its cleanup ran.
+                output::success(&format!("{}: cleaned (size not measured)", row.name));
             }
             freed
         })

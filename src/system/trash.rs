@@ -31,13 +31,16 @@ fn trash_manifests(
         home.join(".Trash"),
     ] {
         match roots::validate_user_cache_root(&path, home) {
-            roots::UserCacheRoot::Safe(root) => match removal::MeasuredContents::scan(&root) {
-                Ok(manifest) => manifests.push((path, manifest)),
-                Err(_) => output::skip(&format!(
-                    "Skipped Trash root {}: unsafe or unreadable",
-                    path.display()
-                )),
-            },
+            // Lenient: what cannot be read does not keep the rest in the trash,
+            // and is reported when it cannot be removed.
+            roots::UserCacheRoot::Safe(root) => {
+                match removal::MeasuredContents::scan_selected_lenient(&root, |_, _| true) {
+                    Ok(manifest) => manifests.push((path, manifest)),
+                    Err(error) => {
+                        output::error(&format!("Cannot read {}: {error}", path.display()))
+                    }
+                }
+            }
             roots::UserCacheRoot::Missing => {}
             roots::UserCacheRoot::Unsafe(_) => output::skip(&format!(
                 "Skipped Trash root {}: unsafe or unreadable",

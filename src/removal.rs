@@ -5,7 +5,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -183,8 +183,20 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
     }
 }
 
-/// Remove a file, a link or a tree, around the mounts `apart`.
+/// Remove a file, a link or a tree, around the mounts `apart`. A tree with
+/// read-only directories (Go's module cache) is given owner access and tried
+/// once more.
 fn remove_entry(path: &Path, is_dir: bool, apart: &[PathBuf]) -> io::Result<()> {
+    match remove_once(path, is_dir, apart) {
+        Err(error) if is_dir && error.kind() == io::ErrorKind::PermissionDenied => {
+            make_dirs_accessible(path, apart);
+            remove_once(path, is_dir, apart)
+        }
+        result => result,
+    }
+}
+
+fn remove_once(path: &Path, is_dir: bool, apart: &[PathBuf]) -> io::Result<()> {
     if !is_dir {
         fs::remove_file(path)
     } else if apart.iter().any(|mount| mount.starts_with(path)) {
@@ -204,7 +216,7 @@ fn remove_around_mounts(dir: &Path, apart: &[PathBuf]) -> io::Result<()> {
             if apart.contains(&path) {
                 return Ok(());
             }
-            remove_entry(&path, entry.file_type()?.is_dir(), apart)
+            remove_once(&path, entry.file_type()?.is_dir(), apart)
         });
         if let Err(error) = result {
             first_failure.get_or_insert(error);
@@ -213,10 +225,69 @@ fn remove_around_mounts(dir: &Path, apart: &[PathBuf]) -> io::Result<()> {
     first_failure.map_or(Ok(()), Err)
 }
 
-/// Remove everything inside `path`, keeping `path` itself, skipping entries
-/// that cannot be read or removed. Returns the bytes actually removed.
+/// Give the owner `rwx` on the directories of a tree that is being deleted.
+/// Links are neither entered nor changed through, and mounts are left alone.
+fn make_dirs_accessible(root: &Path, apart: &[PathBuf]) {
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        // Before listing: without search permission nothing below is reachable.
+        if let Ok(seen) = fs::symlink_metadata(&dir) {
+            grant_owner_access(&dir, &seen);
+        }
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        stack.extend(
+            entries
+                .flatten()
+                .filter(|entry| entry.file_type().is_ok_and(|kind| kind.is_dir()))
+                .map(|entry| entry.path())
+                .filter(|path| !apart.contains(path)),
+        );
+    }
+}
+
+/// `chmod u+rwx` on the directory `seen` describes, and only if opening `dir`
+/// still reaches it: something put in its place since is not changed through.
+fn grant_owner_access(dir: &Path, seen: &Metadata) {
+    // Only a directory is opened: opening a FIFO would wait for a writer.
+    if !seen.is_dir() {
+        return;
+    }
+    let Ok(file) = fs::File::open(dir) else {
+        return;
+    };
+    let Ok(opened) = file.metadata() else {
+        return;
+    };
+    let same =
+        FileIdentity::from_metadata(seen).is_same_directory(&FileIdentity::from_metadata(&opened));
+    let mode = opened.mode() & 0o7777;
+    if same && mode & 0o700 != 0o700 {
+        // Best effort: what stays inaccessible is reported by the removal.
+        let _ = file.set_permissions(fs::Permissions::from_mode(mode | 0o700));
+    }
+}
+
+/// Remove everything inside `path`, keeping `path` itself. What cannot be read
+/// or removed is reported as an error. Returns the bytes actually removed.
 pub(crate) fn rm_contents(path: &Path) -> u64 {
-    MeasuredContents::scan_selected_lenient(path, |_, _| true).map_or(0, MeasuredContents::remove)
+    match MeasuredContents::scan_selected_lenient(path, |_, _| true) {
+        Ok(contents) => contents.remove(),
+        // Nothing there, or not a real directory: nothing to empty.
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidInput
+            ) =>
+        {
+            0
+        }
+        Err(error) => {
+            output::error(&format!("Cannot read {}: {error}", path.display()));
+            0
+        }
+    }
 }
 
 /// A snapshot of the immediate children of a validated directory. Scan and
@@ -399,6 +470,7 @@ impl MeasuredContents {
         let apart = mounts.mount_points_below(&self.root);
         let mut kept = BTreeSet::new();
         let mut freed = 0u64;
+        let mut tried = 0usize;
         let mut failed = 0usize;
         let mut first_failure = None;
         for entry in self.entries {
@@ -414,6 +486,7 @@ impl MeasuredContents {
                     if apart.contains(&entry.path) {
                         continue;
                     }
+                    tried += 1;
                     let result = remove_entry(
                         &entry.path,
                         entry.identity.kind == FileKind::Directory,
@@ -447,7 +520,13 @@ impl MeasuredContents {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
                     RemovalObservation::Missing
                 }
-                Err(_) => RemovalObservation::Unknown,
+                Err(error) => {
+                    tried += 1;
+                    failed += 1;
+                    first_failure
+                        .get_or_insert_with(|| format!("{}: {error}", entry.path.display()));
+                    RemovalObservation::Unknown
+                }
             };
             freed = freed.saturating_add(credited_bytes(entry.usage.bytes, observation));
         }
@@ -465,7 +544,7 @@ impl MeasuredContents {
         }
         if let Some(first) = first_failure {
             output::error(&format!(
-                "Could not remove {failed} item(s) in {}: {first}",
+                "Could not remove {failed} of {tried} item(s) in {}: {first}",
                 self.root.display()
             ));
         }
@@ -512,7 +591,6 @@ mod tests {
 
     #[test]
     fn test_file_stamp_changes_with_mode_but_identity_does_not() {
-        use std::os::unix::fs::PermissionsExt;
         let (_base, root) = fixture();
         let file = root.join("file");
         fs::write(&file, b"x").unwrap();
@@ -653,6 +731,62 @@ mod tests {
 
         assert_eq!(manifest.remove_around(None, |_, _| true), 0);
         assert!(root.join("entry").exists());
+    }
+
+    #[test]
+    fn test_read_only_directories_are_removed_without_touching_what_links_lead_to() {
+        use std::os::unix::fs::symlink;
+        let (base, root) = fixture();
+        let outside = base.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("keep"), b"keep").unwrap();
+        let module = root.join("mod/pkg@v1");
+        fs::create_dir_all(&module).unwrap();
+        fs::write(module.join("source"), vec![0; 10]).unwrap();
+        symlink(&outside, module.join("link")).unwrap();
+        let expected = 10 + fs::symlink_metadata(module.join("link")).unwrap().len();
+        for dir in [&outside, &module, &root.join("mod")] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+
+        assert_eq!(rm_contents(&root), expected);
+        assert_eq!(fs::read_dir(&root).unwrap().count(), 0);
+        assert!(outside.join("keep").exists());
+        assert_eq!(fs::metadata(&outside).unwrap().mode() & 0o777, 0o555);
+        fs::set_permissions(&outside, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn test_only_the_directory_that_was_looked_at_is_given_access() {
+        let (base, root) = fixture();
+        let seen = fs::symlink_metadata(&root).unwrap();
+        let other = base.path().join("other");
+        fs::create_dir(&other).unwrap();
+        let _mode = crate::test_support::ModeGuard::set(&other, 0o500, 0o755);
+
+        grant_owner_access(&other, &seen);
+        assert_eq!(fs::metadata(&other).unwrap().mode() & 0o777, 0o500);
+    }
+
+    #[test]
+    fn test_what_stays_is_reported_and_not_counted_as_freed() {
+        if !crate::test_support::permissions_enforced() {
+            return;
+        }
+        let (_base, root) = fixture();
+        fs::write(root.join("stuck"), vec![0; 10]).unwrap();
+        let _mode = crate::test_support::ModeGuard::set(&root, 0o555, 0o755);
+        let mark = output::failure_count();
+
+        assert_eq!(rm_contents(&root), 0);
+        // The record is shared with tests running alongside.
+        assert!(output::failures_since(mark)
+            .iter()
+            .any(|failure| failure.starts_with(&format!(
+                "Could not remove 1 of 1 item(s) in {}",
+                root.display()
+            ))));
+        assert_eq!(fs::metadata(&root).unwrap().mode() & 0o777, 0o555);
     }
 
     #[test]

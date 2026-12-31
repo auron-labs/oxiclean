@@ -4,6 +4,7 @@ mod common;
 use common::*;
 use std::fs;
 use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -2462,11 +2463,12 @@ fn test_a_cache_that_cannot_be_removed_is_an_error_and_not_freed() {
         return;
     }
     let root = temp_root();
-    let locked = root.join("home/.cache/app");
-    fs::create_dir_all(&locked).unwrap();
-    fs::write(locked.join("data"), b"fixture").unwrap();
-    make_old(&[&locked.join("data"), &locked]);
-    let _guard = ModeGuard::set(&locked, 0o500, 0o755);
+    let cache = root.join("home/.cache");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("data"), b"fixture").unwrap();
+    make_old(&[&cache.join("data")]);
+    // The directory being emptied keeps the mode its owner gave it.
+    let _guard = ModeGuard::set(&cache, 0o500, 0o755);
 
     let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
         .args(["--cache", "--yes"])
@@ -2475,7 +2477,10 @@ fn test_a_cache_that_cannot_be_removed_is_an_error_and_not_freed() {
 
     assert_eq!(output.status.code(), Some(1), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.contains("Could not remove 1 item(s)"), "{stdout}");
+    assert!(
+        stdout.contains("Could not remove 1 of 1 item(s)"),
+        "{stdout}"
+    );
     assert!(!stdout.contains("Freed 0 B"), "{stdout}");
 }
 
@@ -2667,4 +2672,50 @@ fn test_cache_keeps_what_is_mounted_inside_it() {
     );
     assert!(theirs.exists(), "what was mounted in the cache was emptied");
     assert!(!own.exists(), "{stdout}");
+}
+
+#[test]
+fn test_cache_and_trash_are_emptied_of_read_only_trees_or_the_run_fails() {
+    if !permissions_enforced() {
+        return;
+    }
+    let root = temp_root();
+    let home = root.join("home");
+    let cache = home.join(".cache");
+    let trash = home.join(".local/share/Trash/files");
+    let run = || {
+        isolated_command(&root, &root.join("bin"), NO_ENVS)
+            .args(["--cache", "--trash", "--yes", "--json"])
+            .output()
+            .unwrap()
+    };
+    let read_only_tree = |parent: &Path| {
+        let dir = parent.join("tree/vendor");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("source"), b"source").unwrap();
+        make_old(&[&dir.join("source"), &dir, &parent.join("tree")]);
+        for dir in [&dir, &parent.join("tree")] {
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
+        }
+    };
+
+    read_only_tree(&cache);
+    read_only_tree(&trash);
+    let output = run();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(!cache.join("tree").exists() && !trash.join("tree").exists());
+
+    read_only_tree(&cache);
+    let locked = ModeGuard::set(&cache, 0o555, 0o755);
+    let output = run();
+    drop(locked);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert!(
+        report["errors"][0]["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Could not remove 1 of 1 item(s)"),
+        "{report}"
+    );
 }

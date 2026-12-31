@@ -105,6 +105,10 @@ runtime variables name are refused. So is a directory outside your home that
 others can write to. If `XDG_CACHE_HOME` moves the user cache somewhere else,
 `--cache` asks before cleaning it, or needs `--yes` (always with `--json`).
 
+Read-only directories inside what is being removed, as in Go's module cache,
+are made writable first. Anything that still cannot be removed is reported and
+fails the run.
+
 What is mounted inside a cache or temporary directory is neither measured nor
 removed, bind mounts included. A system cache with something mounted inside it
 is left alone, and nothing is removed if the list of mounts cannot be read.
