@@ -506,7 +506,7 @@ pub(super) static DENO: Tool = Tool {
 mod tests {
     use super::super::scope::tests::{cache_in, ctx, idle};
     use super::*;
-    use crate::test_support::{isolated, write_executable};
+    use crate::test_support::{block, isolated, write_executable};
     use std::fs;
 
     #[test]
@@ -622,14 +622,16 @@ fi
             let other_orphan = other_store.join("files/orphan");
             let project_link = root.join("project/node_modules/package");
             let other_project_link = root.join("other-project/node_modules/package");
-            for (cached, linked) in [
-                (&orphan, &project_link),
-                (&other_orphan, &other_project_link),
+            for (store, orphan, linked) in [
+                (&store, &orphan, &project_link),
+                (&other_store, &other_orphan, &other_project_link),
             ] {
-                fs::create_dir_all(cached.parent().unwrap()).unwrap();
+                let referenced = store.join("files/referenced");
+                fs::create_dir_all(orphan.parent().unwrap()).unwrap();
                 fs::create_dir_all(linked.parent().unwrap()).unwrap();
-                fs::write(cached, b"package").unwrap();
-                fs::hard_link(cached, linked).unwrap();
+                fs::write(orphan, b"orphan").unwrap();
+                fs::write(&referenced, b"package").unwrap();
+                fs::hard_link(&referenced, linked).unwrap();
             }
             symlink(&store, root.join("home/store-alias")).unwrap();
 
@@ -672,12 +674,12 @@ fi
                     );
                 }
                 "alias" => {
-                    assert_eq!(freed, 7);
+                    assert_eq!(freed, block());
                     assert!(!orphan.exists() && other_orphan.exists());
                     assert_eq!(prunes, 1, "store aliases were pruned more than once");
                 }
                 _ => {
-                    assert_eq!(freed, 14);
+                    assert_eq!(freed, 2 * block());
                     assert!(!orphan.exists() && !other_orphan.exists());
                     assert_eq!(fs::read(&project_link).unwrap(), b"package");
                     assert_eq!(fs::read(&other_project_link).unwrap(), b"package");
@@ -760,8 +762,8 @@ fi
             freed(&mut shallow, &ctx),
             [
                 ("npm", 0),
-                ("npm cache verify", 6),
-                ("npm logs", 4),
+                ("npm cache verify", block()),
+                ("npm logs", block()),
                 ("npx", 0)
             ]
         );
@@ -774,7 +776,11 @@ fi
         let mut deep = rows(&ctx);
         assert_eq!(
             freed(&mut deep, &ctx),
-            [("npm", 15), ("npm logs", 4), ("npx", 8)],
+            [
+                ("npm", 2 * block()),
+                ("npm logs", block()),
+                ("npx", block())
+            ],
             "no verify row under --deep"
         );
         assert_eq!(fs::read_dir(cache.join("_cacache")).unwrap().count(), 0);
@@ -828,7 +834,7 @@ fi
 
         let mut row = scan_superseded(&ctx, &BUN_SUPERSEDED, Some(vec![cache.clone()])).unwrap();
         // codex 0.9.0-ecbb, 0.10.0-ecbb; left-pad 1.0.0, 1.2.0; scoped codex 0.1.0.
-        assert_eq!(clean_superseded(&mut row, &ctx), 5 * 2);
+        assert_eq!(clean_superseded(&mut row, &ctx), 5 * block());
 
         for kept in [
             "codex@0.10.0@@@1",

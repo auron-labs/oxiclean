@@ -597,6 +597,7 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
 mod tests {
     use super::scope::tests::{cache_in, ctx, idle};
     use super::*;
+    use crate::test_support::block;
     use std::fs;
 
     type Running = fn(&process::ProcessMatcher<'_>) -> Option<bool>;
@@ -619,7 +620,7 @@ mod tests {
         let rows = [row];
 
         assert_eq!(cleanable_size(&rows, false), 0);
-        assert_eq!(cleanable_size(&rows, true), 5);
+        assert_eq!(cleanable_size(&rows, true), block());
     }
 
     #[test]
@@ -647,7 +648,7 @@ mod tests {
 
         ctx.deep = true;
         let mut row = scan(&ctx);
-        assert_eq!(clean_row(&mut row, &ctx), 5);
+        assert_eq!(clean_row(&mut row, &ctx), block());
         assert!(!cache.join("artifact").exists());
         assert!(home.join(".m2/settings.xml").exists());
     }
@@ -673,7 +674,7 @@ mod tests {
         let mut row =
             scope::scan_roots(&ctx, &node::NPM, Some(vec![cache.clone()]), Sizing::Removal)
                 .unwrap();
-        assert_eq!(clean_row(&mut row, &ctx), 11);
+        assert_eq!(clean_row(&mut row, &ctx), block());
         assert!(!cache.join("entry").exists());
     }
 

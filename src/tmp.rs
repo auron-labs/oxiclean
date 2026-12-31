@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::cli::RunOptions;
 use crate::mounts::MountTable;
-use crate::removal::{is_stale, FileIdentity};
+use crate::removal::{is_stale, FileIdentity, Footprint};
 use crate::{output, roots};
 use rustix::fs::{
     fstat, openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, Stat, CWD,
@@ -64,7 +64,7 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
     let now = SystemTime::now();
     let tmp = Pass::tmp(opts.dry_run, now);
     output::section("Temporary Files");
-    let mut freed = run_at(Path::new("/tmp"), &tmp).freed_bytes;
+    let mut freed = run_at(Path::new("/tmp"), &tmp).freed_bytes();
     // Some distributions link `/var/tmp` to `/tmp`.
     let var_tmp = Path::new("/var/tmp");
     if var_tmp
@@ -72,7 +72,7 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
         .is_ok_and(|metadata| metadata.is_dir())
     {
         let pass = Pass::var_tmp(opts.dry_run, now, opts.deep);
-        freed = freed.saturating_add(run_at(var_tmp, &pass).freed_bytes);
+        freed = freed.saturating_add(run_at(var_tmp, &pass).freed_bytes());
     }
     if let Some(home) = roots::home_dir() {
         freed = freed.saturating_add(clean_home_tempfiles(&home, &tmp));
@@ -135,17 +135,17 @@ fn clean_home_tempfiles(home: &Path, pass: &Pass) -> u64 {
             "[DRY RUN] Would remove {} orphaned temporary file(s) from {}, freeing {}",
             outcome.candidates,
             home.display(),
-            output::format_size(outcome.candidate_bytes)
+            output::format_size(outcome.candidate_bytes())
         ));
     } else if outcome.removed > 0 {
         output::success(&format!(
             "Removed {} orphaned temporary file(s) from {}, freed {}",
             outcome.removed,
             home.display(),
-            output::format_size(outcome.freed_bytes)
+            output::format_size(outcome.freed_bytes())
         ));
     }
-    outcome.freed_bytes
+    outcome.freed_bytes()
 }
 
 /// Parameterized root and command time keep traversal behavior testable without
@@ -166,7 +166,7 @@ fn run_at(root: &Path, pass: &Pass) -> ScanOutcome {
                 "[DRY RUN] Would remove {} file(s) and {} empty directories, freeing {}",
                 outcome.candidates,
                 outcome.directory_candidates,
-                output::format_size(outcome.candidate_bytes)
+                output::format_size(outcome.candidate_bytes())
             ));
         } else if outcome.failures == 0 {
             output::success("No stale files or empty directories found");
@@ -176,7 +176,7 @@ fn run_at(root: &Path, pass: &Pass) -> ScanOutcome {
             "Removed {} stale file(s) and {} empty directories, freed {}",
             outcome.removed,
             outcome.directories_removed,
-            output::format_size(outcome.freed_bytes)
+            output::format_size(outcome.freed_bytes())
         ));
     } else if outcome.failures == 0 {
         output::success("No stale files or empty directories found");
@@ -188,12 +188,22 @@ fn run_at(root: &Path, pass: &Pass) -> ScanOutcome {
 #[derive(Default)]
 struct ScanOutcome {
     candidates: u64,
-    candidate_bytes: u64,
+    candidate_files: Footprint,
     removed: u64,
-    freed_bytes: u64,
+    freed_files: Footprint,
     directory_candidates: u64,
     directories_removed: u64,
     failures: u64,
+}
+
+impl ScanOutcome {
+    fn candidate_bytes(&self) -> u64 {
+        self.candidate_files.total()
+    }
+
+    fn freed_bytes(&self) -> u64 {
+        self.freed_files.total()
+    }
 }
 
 struct DirectoryFrame {
@@ -497,7 +507,7 @@ fn inspect_file(
 
     if pass.dry_run {
         outcome.candidates += 1;
-        outcome.candidate_bytes = outcome.candidate_bytes.saturating_add(size(scanned));
+        outcome.candidate_files.add_stat(scanned);
         return true;
     }
 
@@ -522,11 +532,11 @@ fn inspect_file(
     }
 
     outcome.candidates += 1;
-    outcome.candidate_bytes = outcome.candidate_bytes.saturating_add(size(&current));
+    outcome.candidate_files.add_stat(&current);
     match unlinkat(&parent, name, AtFlags::empty()).map_err(io::Error::from) {
         Ok(()) => {
             outcome.removed += 1;
-            outcome.freed_bytes = outcome.freed_bytes.saturating_add(size(&current));
+            outcome.freed_files.add_stat(&current);
             true
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => true,
@@ -551,10 +561,6 @@ fn open_directory(parent: impl AsFd, name: impl rustix::path::Arg) -> io::Result
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )?)
-}
-
-fn size(stat: &Stat) -> u64 {
-    u64::try_from(stat.st_size).unwrap_or(0)
 }
 
 // The width and signedness of the `Stat` time fields differ by architecture.
@@ -600,11 +606,11 @@ mod tests {
     use std::process::Command;
     use tempfile::TempDir;
 
+    use crate::test_support::block;
+
     const LOW_FD_ROOT_ENV: &str = "OXICLEAN_TMP_LOW_FD_ROOT";
     const SIBLING_COUNT: usize = 256;
     const NESTED_EVERY: usize = 8;
-    const STALE_FILE_BYTES: u64 = 5;
-    const NESTED_FILE_BYTES: u64 = 12;
 
     /// A scratch directory whose `root()` is the tree under test, leaving room
     /// beside it for files that must stay outside the scan.
@@ -660,7 +666,7 @@ mod tests {
 
         assert_eq!(clean_home_tempfiles(&home, &Pass::tmp(true, now)), 0);
         assert!(home.join(".tmpAb12Cd").exists());
-        assert_eq!(clean_home_tempfiles(&home, &Pass::tmp(false, now)), 6);
+        assert_eq!(clean_home_tempfiles(&home, &Pass::tmp(false, now)), block());
         assert!(!home.join(".tmpAb12Cd").exists());
         for kept in [".tmpWrit3s", ".tmp1234567", "notes.tmp"] {
             assert!(home.join(kept).exists(), "removed {kept}");
@@ -674,7 +680,6 @@ mod tests {
         fs::create_dir(&root).unwrap();
         let path = root.join("old-access-recent-modification");
         let now = SystemTime::now();
-        let size = b"stale by access time".len() as u64;
         stale_file(
             &path,
             now - MAX_AGE - Duration::from_secs(5),
@@ -686,7 +691,7 @@ mod tests {
 
         assert!(!path.exists());
         assert_eq!(outcome.removed, 1);
-        assert_eq!(outcome.freed_bytes, size);
+        assert_eq!(outcome.freed_bytes(), block());
     }
 
     #[test]
@@ -803,7 +808,7 @@ mod tests {
         assert!(!empty.exists());
         assert!(!parent.exists());
         assert_eq!(outcome.removed, 1);
-        assert_eq!(outcome.freed_bytes, b"stale bytes".len() as u64);
+        assert_eq!(outcome.freed_bytes(), block());
         assert_eq!(outcome.directory_candidates, 3);
         assert_eq!(outcome.directories_removed, 3);
     }
@@ -829,13 +834,13 @@ mod tests {
 
         assert!(dry_directory.is_dir());
         assert_eq!(dry_run.candidates, 0);
-        assert_eq!(dry_run.candidate_bytes, 0);
+        assert_eq!(dry_run.candidate_bytes(), 0);
         assert_eq!(dry_run.directory_candidates, 1);
         assert_eq!(dry_run.directories_removed, 0);
         assert!(actual_root.is_dir());
         assert!(!actual_directory.exists());
         assert_eq!(actual.removed, 0);
-        assert_eq!(actual.freed_bytes, 0);
+        assert_eq!(actual.freed_bytes(), 0);
         assert_eq!(actual.directories_removed, 1);
     }
 
@@ -937,8 +942,8 @@ mod tests {
         assert!(child.is_dir());
         assert!(stale.is_file());
         assert_eq!(outcome.candidates, 1);
-        assert_eq!(outcome.candidate_bytes, b"preview".len() as u64);
-        assert_eq!(outcome.freed_bytes, 0);
+        assert_eq!(outcome.candidate_bytes(), block());
+        assert_eq!(outcome.freed_bytes(), 0);
         assert_eq!(outcome.directory_candidates, 3);
         assert_eq!(outcome.directories_removed, 0);
     }
@@ -1028,8 +1033,8 @@ mod tests {
 
         assert!(path.exists());
         assert_eq!(outcome.candidates, 1);
-        assert_eq!(outcome.candidate_bytes, b"preview".len() as u64);
-        assert_eq!(outcome.freed_bytes, 0);
+        assert_eq!(outcome.candidate_bytes(), block());
+        assert_eq!(outcome.freed_bytes(), 0);
     }
 
     #[test]
@@ -1045,7 +1050,7 @@ mod tests {
         let outcome = run_at(&root, &Pass::tmp(true, now));
 
         assert_eq!(outcome.candidates, 1);
-        assert_eq!(outcome.candidate_bytes, 0);
+        assert_eq!(outcome.candidate_bytes(), 0);
         assert!(path.exists());
     }
 
@@ -1195,14 +1200,13 @@ mod tests {
             let now = SystemTime::now();
             let expected_nested = SIBLING_COUNT.div_ceil(NESTED_EVERY);
             let expected_candidates = (SIBLING_COUNT + expected_nested) as u64;
-            let expected_bytes = SIBLING_COUNT as u64 * STALE_FILE_BYTES
-                + expected_nested as u64 * NESTED_FILE_BYTES;
+            let expected_bytes = expected_candidates * block();
 
             let dry_run = run_at(&root, &Pass::tmp(true, now));
             assert_eq!(dry_run.failures, 0, "dry run reported scan failures");
             assert_eq!(dry_run.candidates, expected_candidates);
-            assert_eq!(dry_run.candidate_bytes, expected_bytes);
-            assert_eq!(dry_run.freed_bytes, 0);
+            assert_eq!(dry_run.candidate_bytes(), expected_bytes);
+            assert_eq!(dry_run.freed_bytes(), 0);
             assert!(root.join("sibling-000/recent").is_file());
             for index in 0..SIBLING_COUNT {
                 let sibling = root.join(format!("sibling-{index:03}"));
@@ -1215,9 +1219,9 @@ mod tests {
             let actual = run_at(&root, &Pass::tmp(false, now));
             assert_eq!(actual.failures, 0, "real run reported scan failures");
             assert_eq!(actual.candidates, expected_candidates);
-            assert_eq!(actual.candidate_bytes, expected_bytes);
+            assert_eq!(actual.candidate_bytes(), expected_bytes);
             assert_eq!(actual.removed, expected_candidates);
-            assert_eq!(actual.freed_bytes, expected_bytes);
+            assert_eq!(actual.freed_bytes(), expected_bytes);
             assert!(root.join("sibling-000/recent").is_file());
             for index in 0..SIBLING_COUNT {
                 let sibling = root.join(format!("sibling-{index:03}"));

@@ -340,6 +340,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::block;
     use std::fs;
     use std::path::PathBuf;
 
@@ -420,7 +421,7 @@ mod tests {
 
         let (freed, skipped) = clean(cache, &base_protected_names(&[], false), Some(false));
 
-        assert_eq!(freed, 4);
+        assert_eq!(freed, block());
         assert!(!cache.join("mozilla").exists());
         for kept in ["huggingface", "codex-runtimes"] {
             assert!(skipped.contains(&kept.to_string()), "{kept}");
@@ -477,7 +478,7 @@ mod tests {
 
         let (freed, _) = clean(cache, &[], Some(false));
 
-        assert_eq!(freed, 10);
+        assert_eq!(freed, block());
         assert!(!cache.join("disposable").exists());
     }
 
@@ -496,8 +497,8 @@ mod tests {
 
         let mut idle = |_: &[&str]| Some(false);
         let (mut manifest, _) = scan_cache(cache, &[], &mut idle).unwrap();
-        assert_eq!(manifest.keep_recent(now, MIN_IDLE), 30);
-        assert_eq!(remove_cache(manifest, false, &mut idle), 5);
+        assert_eq!(manifest.keep_recent(now, MIN_IDLE), 2 * block());
+        assert_eq!(remove_cache(manifest, false, &mut idle), block());
 
         assert!(cache.join("build/deps/lib").exists());
         assert!(!cache.join("idle").exists());
@@ -522,7 +523,7 @@ mod tests {
     fn test_idle_browser_caches_and_unrelated_entries_are_removed() {
         let tmp = browser_cache();
         let (freed, _) = clean(tmp.path(), &[], Some(false));
-        assert_eq!(freed, 41);
+        assert_eq!(freed, 3 * block());
         assert_eq!(fs::read_dir(tmp.path()).unwrap().count(), 0);
     }
 
@@ -531,7 +532,7 @@ mod tests {
         for state in [Some(true), None] {
             let tmp = browser_cache();
             let (freed, _) = clean(tmp.path(), &[], state);
-            assert_eq!(freed, 17, "{state:?}");
+            assert_eq!(freed, block(), "{state:?}");
             assert!(tmp
                 .path()
                 .join("google-chrome/Default/Cache/chrome.data")

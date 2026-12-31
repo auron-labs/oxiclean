@@ -77,8 +77,8 @@ fn is_stale_log(name: &OsStr, metadata: &Metadata, context: &RunContext) -> bool
 mod tests {
     use crate::projects::tests::{dry_run_report, run_report, stale_now};
     use crate::projects::CandidateStatus;
-    use crate::test_support::git;
     use crate::test_support::projects::{canonical_tempdir, make_old, marker_project};
+    use crate::test_support::{block, git};
     use std::fs;
     use std::os::unix::fs::symlink;
     use std::path::{Path, PathBuf};
@@ -120,7 +120,7 @@ mod tests {
         let candidate = &report.candidates[0];
         assert_eq!(candidate.path, "app/storage/logs");
         assert_eq!(candidate.status, CandidateStatus::WouldRemove);
-        assert_eq!(candidate.bytes, 20);
+        assert_eq!(candidate.bytes, 2 * block());
 
         let report = run_report(&root, false, now);
         assert_eq!(report.candidates[0].status, CandidateStatus::Removed);
@@ -151,7 +151,7 @@ mod tests {
 
         let report = dry_run_report(&root);
         assert_eq!(report.candidates.len(), 1);
-        assert_eq!(report.candidates[0].bytes, 10);
+        assert_eq!(report.candidates[0].bytes, block());
         run_report(&root, false, stale_now());
         assert!(logs.join("tracked.log").exists());
         assert!(!logs.join("other.log").exists());

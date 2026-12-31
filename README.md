@@ -114,6 +114,10 @@ What is mounted inside a cache or temporary directory is neither measured nor
 removed, bind mounts included. A system cache with something mounted inside it
 is left alone, and nothing is removed if the list of mounts cannot be read.
 
+Sizes are the disk space files occupy, not their length. A file with several
+hard links counts only when all of them are being removed, so a pnpm store that
+projects link into is worth less than it looks.
+
 `--skip` requires `--all` or `--full`. Accepted names are `cache`, `packages`,
 `orphans`, `aur`, `flatpak`, `snap`, `journal`, `trash`, `coredumps`, and `tmp`,
 plus `dev`, `docker` and `trim` with `--full`.

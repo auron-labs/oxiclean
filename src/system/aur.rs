@@ -159,6 +159,7 @@ fn validated_prune_target(cache_base: &Path, cache_dir: &Path, dir: &str) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::block;
     use std::fs;
     use tempfile::TempDir;
 
@@ -292,7 +293,7 @@ mod tests {
         fs::create_dir_all(cache.join("aura/snapshots")).unwrap();
         fs::write(cache.join("aura/snapshots/restore.json"), b"state").unwrap();
 
-        assert_eq!(clean_helper(&aura(&[]), &root, yes()), 64);
+        assert_eq!(clean_helper(&aura(&[]), &root, yes()), block());
         assert!(cache.join("aura/builds").is_dir());
         assert_eq!(fs::read_dir(cache.join("aura/builds")).unwrap().count(), 0);
         assert!(cache.join("aura/snapshots/restore.json").is_file());

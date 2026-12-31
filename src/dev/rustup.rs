@@ -121,7 +121,7 @@ pub(super) fn clean(c: &DevCache, ctx: &Ctx) -> u64 {
 mod tests {
     use super::*;
     use crate::dev::clean_row;
-    use crate::test_support::{isolated, write_executable};
+    use crate::test_support::{block, isolated, write_executable};
     use std::fs;
 
     const HOST: &str = "x86_64-unknown-linux-gnu";
@@ -201,12 +201,12 @@ esac
         ctx.home = Some(base.join("home"));
 
         let mut row = scan(&ctx, &TOOLCHAINS).unwrap();
-        assert_eq!(row.size, 20);
+        assert_eq!(row.size, 2 * block());
         assert_eq!(clean_row(&mut row, &ctx), 0, "re-download rows need --deep");
         assert!(toolchains.join(format!("1.99.0-{HOST}")).exists());
 
         ctx.deep = true;
-        assert_eq!(clean_row(&mut row, &ctx), 20);
+        assert_eq!(clean_row(&mut row, &ctx), 2 * block());
         let log = fs::read_to_string(base.join("uninstalled")).unwrap();
         assert_eq!(
             log.lines().collect::<Vec<_>>(),

@@ -269,7 +269,7 @@ fn a_failed_prune_fails_the_run_and_is_filed_under_docker() {
             "message": "A Docker prune command failed or timed out",
         }])
     );
-    assert_eq!(report["operations"]["cache"], 7, "{report}");
+    assert_eq!(report["operations"]["cache"], block(), "{report}");
 
     let output = run(&["--docker", "--yes"]);
     assert_eq!(output.status.code(), Some(1), "{output:?}");

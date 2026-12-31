@@ -147,7 +147,7 @@ pub(super) fn clean(rows: &mut [DevCache], ctx: &Ctx) -> u64 {
 mod tests {
     use super::*;
 
-    use crate::test_support::{isolated, write_executable};
+    use crate::test_support::{block, isolated, write_executable};
     use std::fs;
 
     #[test]
@@ -254,10 +254,10 @@ fi
             let freed = crate::dev::clean_group(&mut rows, &ctx);
             let log = fs::read_to_string(root.join("commands.log")).unwrap();
             if deep {
-                assert_eq!(freed, 16);
+                assert_eq!(freed, 4 * block());
                 assert_eq!(log, "http-cache\ntemp\nplugins-cache\nglobal-packages\n");
             } else {
-                assert_eq!(freed, 12);
+                assert_eq!(freed, 3 * block());
                 assert_eq!(log, "http-cache\ntemp\nplugins-cache\n");
                 assert!(root.join("global-packages/entry").exists());
             }

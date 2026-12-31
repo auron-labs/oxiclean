@@ -506,7 +506,7 @@ pub(super) static MAVEN: Tool = Tool {
 mod tests {
     use super::*;
     use crate::dev::scope::Ctx;
-    use crate::test_support::isolated;
+    use crate::test_support::{block, isolated};
     use std::fs;
 
     #[test]
@@ -664,7 +664,7 @@ mod tests {
             );
             ctx.running = |_| Some(false);
             for row in &mut rows {
-                assert_eq!(crate::dev::clean_row(row, &ctx), 5);
+                assert_eq!(crate::dev::clean_row(row, &ctx), block());
             }
             for (_, suffix, file) in targets {
                 assert!(!cargo_home.join(suffix).join(file).exists());
@@ -731,12 +731,12 @@ mod tests {
                 [fs::canonicalize(gradle_home.join("caches/build-cache-1")).unwrap()]
             );
 
-            assert_eq!(crate::dev::clean_row(&mut rows[0], &ctx), 5);
+            assert_eq!(crate::dev::clean_row(&mut rows[0], &ctx), block());
             assert_eq!(crate::dev::clean_row(&mut rows[1], &ctx), 0, "needs --deep");
             ctx.deep = true;
             let mut rows = scan(&ctx);
             assert_eq!(rows.len(), 1, "the build cache is already empty");
-            assert_eq!(crate::dev::clean_row(&mut rows[0], &ctx), 10);
+            assert_eq!(crate::dev::clean_row(&mut rows[0], &ctx), block());
             for kept in [
                 "caches/transforms-4/keep",
                 "caches/jars-9/keep",
@@ -798,8 +798,8 @@ mod tests {
                         .unwrap();
                 }
                 let mut row = tool.kind.scan(tool, &ctx).pop().expect("row scanned");
-                assert_eq!(row.size, 30);
-                assert_eq!(crate::dev::clean_row(&mut row, &ctx), 10);
+                assert_eq!(row.size, 6 * block());
+                assert_eq!(crate::dev::clean_row(&mut row, &ctx), 2 * block());
                 assert!(!root.join("0a/1-a").exists() && !root.join("0a/1-d").exists());
                 for kept in ["ff/2-d", "0a/notes", "fuzz/corpus-d", "trim.txt"] {
                     assert!(root.join(kept).exists(), "removed {kept}");
@@ -809,7 +809,7 @@ mod tests {
 
         ctx.running = |_| Some(false);
         let mut row = GO_BUILD.kind.scan(&GO_BUILD, &ctx).pop().unwrap();
-        assert_eq!(crate::dev::clean_row(&mut row, &ctx), 20);
+        assert_eq!(crate::dev::clean_row(&mut row, &ctx), 4 * block());
         assert!(!configured.join("ff").exists());
     }
 
@@ -893,7 +893,7 @@ mod tests {
         fs::remove_file(&failing).unwrap();
 
         let [mut mise, mut gh] = scan(&ctx);
-        assert_eq!(crate::dev::clean_row(&mut mise, &ctx), 5);
+        assert_eq!(crate::dev::clean_row(&mut mise, &ctx), block());
         assert!(!mise_entry.exists());
         assert!(base.join("mise-cache").is_dir(), "the cache root is kept");
         crate::dev::clean_row(&mut gh, &ctx);

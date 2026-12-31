@@ -1,7 +1,7 @@
 //! Measured directory removal and the file-identity type used to detect that a
 //! path was swapped between scanning and acting on it.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::OsStr;
 use std::fs::{self, Metadata};
 use std::io;
@@ -147,6 +147,73 @@ fn mention_foreign(paths: &mut [PathBuf]) {
     }
 }
 
+/// What removing a set of files frees: the blocks their filesystem gave them
+/// (`st_blocks`, always 512-byte units), not their length. A file with more than
+/// one name frees nothing until the last goes, so it counts once, and only when
+/// every name is added. Directories are never added.
+#[derive(Default)]
+pub(crate) struct Footprint {
+    /// Files with a single name.
+    whole: u64,
+    /// Files with several, by device and inode.
+    shared: HashMap<(u64, u64), Shared>,
+}
+
+struct Shared {
+    bytes: u64,
+    /// Names the filesystem says the file has, and names added so far.
+    links: u64,
+    seen: u64,
+}
+
+impl Footprint {
+    pub(crate) fn add(&mut self, metadata: &Metadata) {
+        self.add_file(
+            (metadata.dev(), metadata.ino()),
+            metadata.nlink(),
+            metadata.blocks(),
+        );
+    }
+
+    // The width and signedness of these fields differ by architecture.
+    #[allow(clippy::unnecessary_cast)]
+    pub(crate) fn add_stat(&mut self, stat: &Stat) {
+        self.add_file(
+            (stat.st_dev, stat.st_ino),
+            stat.st_nlink as u64,
+            stat.st_blocks as u64,
+        );
+    }
+
+    fn add_file(&mut self, id: (u64, u64), links: u64, blocks: u64) {
+        let bytes = blocks.saturating_mul(512);
+        if links <= 1 {
+            self.whole = self.whole.saturating_add(bytes);
+            return;
+        }
+        let file = self.shared.entry(id).or_insert(Shared {
+            bytes,
+            links,
+            seen: 0,
+        });
+        file.seen += 1;
+    }
+
+    pub(crate) fn total(&self) -> u64 {
+        self.shared
+            .values()
+            .filter(|file| file.seen >= file.links)
+            .fold(self.whole, |total, file| total.saturating_add(file.bytes))
+    }
+}
+
+/// [`Footprint`] of the one directory entry `metadata` describes.
+fn footprint_of(metadata: &Metadata) -> u64 {
+    let mut footprint = Footprint::default();
+    footprint.add(metadata);
+    footprint.total()
+}
+
 struct TreeUsage {
     bytes: u64,
     /// The latest modification of anything in the tree.
@@ -160,9 +227,9 @@ fn mounted_below(mounts: Option<&MountTable>, root: &Path) -> Vec<PathBuf> {
 }
 
 /// Measure the tree below the directory `root`, leaving out the mounts `apart`
-/// and the directories closed to us according to `ours`. A symlink counts as its own
-/// length and is never followed, so the figure matches what removing the tree
-/// frees. With `lenient`, unreadable directories and entries are skipped
+/// and the directories closed to us according to `ours`. A symlink counts as
+/// itself and is never followed, so the figure matches what removing the tree
+/// frees (see [`Footprint`]). With `lenient`, unreadable directories and entries are skipped
 /// instead of failing the walk. Iterative so a deep tree cannot overflow the
 /// stack.
 fn tree_usage(root: &Path, lenient: bool, apart: &[PathBuf], ours: Ours) -> io::Result<TreeUsage> {
@@ -170,6 +237,7 @@ fn tree_usage(root: &Path, lenient: bool, apart: &[PathBuf], ours: Ours) -> io::
         bytes: 0,
         modified: SystemTime::UNIX_EPOCH,
     };
+    let mut footprint = Footprint::default();
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Some(entries) = tolerate(fs::read_dir(&dir), lenient)? else {
@@ -195,10 +263,11 @@ fn tree_usage(root: &Path, lenient: bool, apart: &[PathBuf], ours: Ours) -> io::
             if metadata.is_dir() {
                 stack.push(entry.path());
             } else {
-                usage.bytes = usage.bytes.saturating_add(metadata.len());
+                footprint.add(&metadata);
             }
         }
     }
+    usage.bytes = footprint.total();
     Ok(usage)
 }
 
@@ -210,8 +279,8 @@ fn tolerate<T>(result: io::Result<T>, lenient: bool) -> io::Result<Option<T>> {
     }
 }
 
-/// Size of `path` in bytes: the tree below a directory (see [`tree_usage`]),
-/// else the length of the file or link itself. Unreadable entries count as 0,
+/// What removing `path` frees on disk: the tree below a directory (see
+/// [`tree_usage`]), else the file or link itself. Unreadable entries count as 0,
 /// and so does what is mounted inside the tree.
 pub(crate) fn dir_size(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
@@ -220,7 +289,7 @@ pub(crate) fn dir_size(path: &Path) -> u64 {
             // Everything counts: what measures with this includes root's removals.
             tree_usage(path, true, &apart, |_, _| true).map_or(0, |usage| usage.bytes)
         }
-        Ok(metadata) => metadata.len(),
+        Ok(metadata) => footprint_of(&metadata),
         Err(_) => 0,
     }
 }
@@ -395,8 +464,8 @@ pub(crate) fn rm_contents(path: &Path) -> u64 {
 
 /// A snapshot of the immediate children of a validated directory. Scan and
 /// removal must use the same root; this is not a substitute for validating an
-/// environment-derived cache root. Bytes are scan-time logical lengths, not a
-/// claim of exact space reclaimed under concurrent modification.
+/// environment-derived cache root. Bytes are the scan-time [`Footprint`] of each
+/// entry, not a claim of exact space reclaimed under concurrent modification.
 pub(crate) struct MeasuredContents {
     root: PathBuf,
     root_identity: FileIdentity,
@@ -524,7 +593,7 @@ impl MeasuredContents {
                 }
             } else {
                 TreeUsage {
-                    bytes: metadata.len(),
+                    bytes: footprint_of(&metadata),
                     modified,
                 }
             };
@@ -548,7 +617,7 @@ impl MeasuredContents {
         })
     }
 
-    /// Scan-time bytes, including link lengths (but not linked targets).
+    /// Scan-time bytes on disk, without what links lead to.
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
     }
@@ -686,6 +755,7 @@ impl MeasuredContents {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{block, on_disk};
     use tempfile::TempDir;
 
     fn fixture() -> (TempDir, PathBuf) {
@@ -751,10 +821,10 @@ mod tests {
         fs::create_dir_all(&sub).unwrap();
         fs::write(sub.join("c.txt"), "test data").unwrap();
 
-        assert_eq!(dir_size(&test_dir), 5 + 8 + 9);
+        assert_eq!(dir_size(&test_dir), 3 * block());
 
         let freed = rm_contents(&test_dir);
-        assert_eq!(freed, 5 + 8 + 9);
+        assert_eq!(freed, 3 * block());
         assert!(test_dir.exists());
         assert_eq!(dir_size(&test_dir), 0);
     }
@@ -775,10 +845,10 @@ mod tests {
             (outside.clone(), tree.join("link_to_dir")),
             ("/nonexistent/xyz".into(), tree.join("broken")),
         ];
-        let mut expected = 800;
+        let mut expected = 2 * block();
         for (target, link) in &links {
             symlink(target, link).unwrap();
-            expected += fs::symlink_metadata(link).unwrap().len();
+            expected += on_disk(link);
         }
 
         assert_eq!(dir_size(&tree), expected);
@@ -792,15 +862,45 @@ mod tests {
     }
 
     #[test]
-    fn test_dir_size_of_a_symlink_is_its_own_length() {
+    fn test_sizes_are_what_files_occupy_and_directories_add_nothing() {
+        let base = tempfile::tempdir().unwrap();
+        fs::create_dir_all(base.path().join("a/b/c")).unwrap();
+        assert_eq!(dir_size(base.path()), 0);
+
+        let sparse = base.path().join("a/sparse");
+        fs::File::create(&sparse).unwrap().set_len(8 << 20).unwrap();
+        assert_eq!(dir_size(base.path()), on_disk(&sparse));
+    }
+
+    #[test]
+    fn test_a_file_with_several_names_counts_once_and_only_when_all_are_going() {
+        let base = tempfile::tempdir().unwrap();
+        let tree = base.path().join("tree");
+        let outside = base.path().join("outside");
+        fs::create_dir_all(tree.join("sub")).unwrap();
+        fs::write(tree.join("own"), b"own").unwrap();
+        fs::hard_link(tree.join("own"), tree.join("sub/own-again")).unwrap();
+        fs::write(&outside, b"shared").unwrap();
+        fs::hard_link(&outside, tree.join("shared")).unwrap();
+        fs::hard_link(&outside, tree.join("sub/shared-again")).unwrap();
+
+        assert_eq!(dir_size(&tree), block());
+        assert_eq!(dir_size(&tree.join("shared")), 0);
+        assert_eq!(rm_contents(&tree), 0);
+        assert_eq!(fs::read(&outside).unwrap(), b"shared");
+        assert_eq!(dir_size(&outside), block());
+    }
+
+    #[test]
+    fn test_dir_size_of_a_symlink_is_its_own_blocks() {
         use std::os::unix::fs::symlink;
         let base = tempfile::tempdir().unwrap();
         fs::write(base.path().join("target.bin"), vec![0u8; 50_000]).unwrap();
         let link = base.path().join("thelink");
         symlink(base.path().join("target.bin"), &link).unwrap();
 
-        assert_eq!(dir_size(&link), fs::symlink_metadata(&link).unwrap().len());
-        assert_eq!(dir_size(&base.path().join("target.bin")), 50_000);
+        assert_eq!(dir_size(&link), on_disk(&link));
+        assert!(dir_size(&base.path().join("target.bin")) >= 50_000);
     }
 
     #[test]
@@ -817,8 +917,8 @@ mod tests {
 
         assert!(MeasuredContents::scan(&root).is_err());
         let manifest = MeasuredContents::scan_selected_lenient(&root, |_, _| true).unwrap();
-        assert_eq!(manifest.bytes(), 10);
-        assert_eq!(manifest.remove(), 10);
+        assert_eq!(manifest.bytes(), block());
+        assert_eq!(manifest.remove(), block());
         assert!(!root.join("readable").exists());
     }
 
@@ -846,8 +946,8 @@ mod tests {
         let manifest =
             MeasuredContents::scan_with(&root, false, Some(&mounts), owned_by_caller, |_, _| true)
                 .unwrap();
-        assert_eq!(manifest.bytes(), 10);
-        assert_eq!(manifest.remove_around(Some(&mounts), |_, _| true), 10);
+        assert_eq!(manifest.bytes(), block());
+        assert_eq!(manifest.remove_around(Some(&mounts), |_, _| true), block());
 
         assert!(!root.join("tree/own").exists());
         assert!(root.join("tree/sub/mnt/theirs").exists());
@@ -876,7 +976,7 @@ mod tests {
         fs::create_dir_all(&module).unwrap();
         fs::write(module.join("source"), vec![0; 10]).unwrap();
         symlink(&outside, module.join("link")).unwrap();
-        let expected = 10 + fs::symlink_metadata(module.join("link")).unwrap().len();
+        let expected = block() + on_disk(&module.join("link"));
         for dir in [&outside, &module, &root.join("mod")] {
             fs::set_permissions(dir, fs::Permissions::from_mode(0o555)).unwrap();
         }
@@ -945,12 +1045,12 @@ mod tests {
         }
 
         let manifest = scan_as(&root, all_but_theirs);
-        assert_eq!(manifest.bytes(), 10);
-        assert_eq!(scan_as(&root, owned_by_caller).bytes(), 30);
+        assert_eq!(manifest.bytes(), block());
+        assert_eq!(scan_as(&root, owned_by_caller).bytes(), 3 * block());
 
         // Others can write to it, so it may well be removable.
         fs::set_permissions(root.join("theirs"), fs::Permissions::from_mode(0o775)).unwrap();
-        assert_eq!(scan_as(&root, all_but_theirs).bytes(), 20);
+        assert_eq!(scan_as(&root, all_but_theirs).bytes(), 2 * block());
     }
 
     #[test]
@@ -1052,11 +1152,7 @@ mod tests {
         fs::write(root.join("nested/data"), vec![0; 70]).unwrap();
         symlink(&outside, root.join("nested/link")).unwrap();
         symlink(&outside, root.join("link")).unwrap();
-        let expected = 70
-            + fs::symlink_metadata(root.join("nested/link"))
-                .unwrap()
-                .len()
-            + fs::symlink_metadata(root.join("link")).unwrap().len();
+        let expected = block() + on_disk(&root.join("nested/link")) + on_disk(&root.join("link"));
 
         let manifest = MeasuredContents::scan(&root).unwrap();
         assert_eq!(manifest.bytes(), expected);
@@ -1091,8 +1187,8 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(manifest.bytes(), 10);
-        assert_eq!(manifest.remove(), 10);
+        assert_eq!(manifest.bytes(), block());
+        assert_eq!(manifest.remove(), block());
         assert!(!root.join("selected").exists());
         assert!(root.join("unselected").exists());
         assert!(root.join("nested/child").exists());
@@ -1134,7 +1230,7 @@ mod tests {
         fs::create_dir(&replaced).unwrap();
         fs::write(replaced.join("keep"), vec![0; 100]).unwrap();
 
-        assert_eq!(manifest.remove_selected(|_, _| true), 50);
+        assert_eq!(manifest.remove_selected(|_, _| true), block());
         assert!(replaced.join("keep").exists());
         assert!(root.join("old").exists());
         assert!(!matching.exists());

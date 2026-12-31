@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 // Shared with the CLI integration tests.
 #[path = "../tests/common/fixtures.rs"]
 mod fixtures;
-pub(crate) use fixtures::{busy_process, git, permissions_enforced, write_executable, ModeGuard};
+pub(crate) use fixtures::{
+    block, busy_process, git, on_disk, permissions_enforced, write_executable, ModeGuard,
+};
 
 const ISOLATED_DIR: &str = "OXICLEAN_ISOLATED_DIR";
 const ISOLATED_CASE: &str = "OXICLEAN_ISOLATED_CASE";

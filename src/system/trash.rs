@@ -104,6 +104,7 @@ fn trash_at_home(home: &Path, data_home: Option<&Path>, dry_run: bool) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{block, on_disk};
     use std::fs;
     use tempfile::TempDir;
 
@@ -133,7 +134,7 @@ mod tests {
         let outside = base.join("outside");
         fs::write(&outside, vec![0; 1000]).unwrap();
         symlink(&outside, files.join("linked")).unwrap();
-        let expected = 120 + fs::symlink_metadata(files.join("linked")).unwrap().len();
+        let expected = 3 * block() + on_disk(&files.join("linked"));
 
         let manifests = trash_manifests(&home, None);
         assert_eq!(manifests.len(), 3);
@@ -170,7 +171,7 @@ mod tests {
         fs::write(info.join("stray.trashinfo"), vec![0; 30]).unwrap();
         fs::write(legacy.join("old"), vec![0; 40]).unwrap();
 
-        assert_eq!(trash_at_home(&home, Some(&data_home), false), 90);
+        assert_eq!(trash_at_home(&home, Some(&data_home), false), 3 * block());
         for dir in [&files, &info, &legacy] {
             assert!(dir.is_dir());
             assert_eq!(fs::read_dir(dir).unwrap().count(), 0);
@@ -212,7 +213,7 @@ mod tests {
         fs::create_dir(&legacy).unwrap();
         fs::write(legacy.join("old"), vec![0; 40]).unwrap();
 
-        assert_eq!(trash_at_home(&home, Some(&linked_data), false), 40);
+        assert_eq!(trash_at_home(&home, Some(&linked_data), false), block());
         assert!(outside_files.join("sentinel").exists());
         assert!(outside_info.join("sentinel.trashinfo").exists());
         assert!(legacy.is_dir());
@@ -274,7 +275,7 @@ mod tests {
         fs::write(files.join("changed"), vec![0; 60]).unwrap();
         fs::rename(&info, home.join("original-info")).unwrap();
         symlink(home.join("original-info"), &info).unwrap();
-        assert_eq!(remove_trash_manifests(&home, manifests), 40);
+        assert_eq!(remove_trash_manifests(&home, manifests), block());
         assert!(files.join("changed").exists());
         assert!(files.join("old").exists());
         assert!(!files.join("matching").exists());

@@ -229,7 +229,7 @@ pub(super) fn clean_snapshots(c: &mut DevCache, ctx: &Ctx) -> u64 {
 mod tests {
     use super::*;
     use crate::dev::scope::tests::{ctx, idle};
-    use crate::test_support::isolated;
+    use crate::test_support::{block, isolated};
     use std::fs::{self, File, FileTimes};
     use std::os::unix::fs::symlink;
     use tempfile::TempDir;
@@ -297,8 +297,8 @@ mod tests {
         }
 
         let mut scanned = scan_logs(&ctx, &logs).expect("a 31-day-old log is selected");
-        assert_eq!(scanned.size, 3);
-        assert_eq!(clean_selected(&mut scanned, &ctx, stale_codex_log), 3);
+        assert_eq!(scanned.size, block());
+        assert_eq!(clean_selected(&mut scanned, &ctx, stale_codex_log), block());
         assert!(!old.exists());
         for preserved in [
             &boundary,
@@ -359,10 +359,7 @@ mod tests {
         assert!(staging.join("marketplace-upgrade-old").exists());
 
         ctx.running = |_| Some(false);
-        assert_eq!(
-            crate::dev::clean_row(&mut cache, &ctx),
-            "marketplace-upgrade-old".len() as u64
-        );
+        assert_eq!(crate::dev::clean_row(&mut cache, &ctx), block());
         assert!(!staging.join("marketplace-upgrade-old").exists());
         for kept in [
             staging.join("marketplace-upgrade-boundary"),
@@ -522,7 +519,7 @@ mod tests {
             ctx.deep = false;
             assert_eq!(crate::dev::clean_row(&mut row, &ctx), 0, "needs --deep");
             ctx.deep = true;
-            assert_eq!(crate::dev::clean_row(&mut row, &ctx), 8);
+            assert_eq!(crate::dev::clean_row(&mut row, &ctx), block());
             assert_eq!(fs::read_dir(cache).unwrap().count(), 0);
             for kept in preserved {
                 assert!(kept.exists(), "removed {}", kept.display());

@@ -183,6 +183,11 @@ fn test_no_operation_exits_one_with_a_hint() {
     assert!(stdout.contains("--all"), "{stdout}");
 }
 
+/// How the output names `blocks` small files' worth of disk.
+fn kb(blocks: u64) -> String {
+    format!("{:.2} KB", (blocks * block()) as f64 / 1024.0)
+}
+
 /// A HOME with a long unused cache file and a trashed file, and the paths of
 /// both.
 fn cache_and_trash_fixture(root: &Path) -> [PathBuf; 2] {
@@ -207,11 +212,8 @@ fn test_dry_run_reports_what_it_would_free_and_deletes_nothing() {
 
     assert!(output.status.success(), "{output:?}");
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        stdout.matches("[DRY RUN] Would free 7 B").count(),
-        2,
-        "{stdout}"
-    );
+    let would_free = format!("[DRY RUN] Would free {}", kb(1));
+    assert_eq!(stdout.matches(&would_free).count(), 2, "{stdout}");
     assert!(files.iter().all(|file| file.exists()));
 }
 
@@ -717,20 +719,20 @@ fn test_a_process_running_from_the_npx_cache_blocks_cleanup() {
 /// whatever mise processes the host is running.
 #[test]
 fn test_mise_cache_root_precedence_is_configured_then_probed_then_xdg() {
-    for (label, configured, probed, expected_size, expected_log) in [
-        ("configured", true, true, "100 B", None),
-        ("probed", false, true, "200 B", Some("cache path\n")),
-        ("xdg", false, false, "400 B", None),
+    for (label, configured, probed, expected_blocks, expected_log) in [
+        ("configured", true, true, 1, None),
+        ("probed", false, true, 2, Some("cache path\n")),
+        ("xdg", false, false, 4, None),
     ] {
         let root = temp_root();
-        for (relative, size) in [
-            ("home/configured-mise-cache/downloads/tool.tar.gz", 100),
-            ("home/probed-mise-cache/download", 200),
-            ("home/.cache/mise/download", 400),
+        for (relative, blocks) in [
+            ("home/configured-mise-cache/downloads/tool.tar.gz", 1),
+            ("home/probed-mise-cache/download", 2),
+            ("home/.cache/mise/download", 4),
         ] {
             let file = root.join(relative);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, vec![b'x'; size]).unwrap();
+            fs::write(&file, vec![b'x'; (blocks * block()) as usize]).unwrap();
         }
         let bin = if probed {
             fake_mise(&root)
@@ -751,7 +753,7 @@ fn test_mise_cache_root_precedence_is_configured_then_probed_then_xdg() {
         assert!(output.status.success(), "{label}: {output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
         assert!(
-            stdout.contains(&format!("Would free up to {expected_size}")),
+            stdout.contains(&format!("Would free up to {}", kb(expected_blocks))),
             "{label}: {stdout}"
         );
         assert_eq!(
@@ -935,7 +937,7 @@ fn test_yarn_defaults_are_deep_only_measured_and_project_caches_survive() {
         .unwrap();
     assert!(dry_run.status.success(), "{dry_run:?}");
     assert!(
-        String::from_utf8_lossy(&dry_run.stdout).contains("Would free up to 12 B"),
+        String::from_utf8_lossy(&dry_run.stdout).contains(&format!("Would free up to {}", kb(2))),
         "{}",
         String::from_utf8_lossy(&dry_run.stdout)
     );
@@ -947,7 +949,7 @@ fn test_yarn_defaults_are_deep_only_measured_and_project_caches_survive() {
         .unwrap();
     assert!(deep.status.success(), "{deep:?}");
     let report: serde_json::Value = serde_json::from_slice(&deep.stdout).unwrap();
-    assert_eq!(report["operations"]["dev"], 12);
+    assert_eq!(report["operations"]["dev"], 2 * block());
     assert!(!classic.exists() && !berry.exists());
     assert!(old_default.exists() && project.exists());
 }
@@ -2416,15 +2418,24 @@ fn test_a_failed_owner_command_is_named_explained_and_not_followed_by_freed() {
 #[test]
 fn test_each_owner_cleaned_cache_gets_a_result_line() {
     // `$PATH` holds only the fake tools.
+    let size = kb(1);
     for (clean, result, total) in [
-        ("/bin/rm \"$HOME/.cache/uv/entry\"", "uv: 7 B", "Freed 7 B"),
-        ("echo chatter", "uv: nothing freed", "Freed 0 B"),
+        (
+            "/bin/rm \"$HOME/.cache/uv/entry\"",
+            format!("uv: {size}"),
+            format!("Freed {size}"),
+        ),
+        (
+            "echo chatter",
+            "uv: nothing freed".to_string(),
+            "Freed 0 B".to_string(),
+        ),
     ] {
         let output = uv_clean(clean, &[]);
         assert_eq!(output.status.code(), Some(0), "{output:?}");
         let stdout = String::from_utf8_lossy(&output.stdout);
-        assert!(stdout.contains(result), "{stdout}");
-        assert!(stdout.contains(total), "{stdout}");
+        assert!(stdout.contains(&result), "{stdout}");
+        assert!(stdout.contains(&total), "{stdout}");
         assert!(!stdout.contains("chatter"), "{stdout}");
     }
 }

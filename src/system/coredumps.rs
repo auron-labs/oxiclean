@@ -104,12 +104,15 @@ fn report_cleared(what: &str, ok: bool, freed: u64) {
     }
 }
 
-/// Total size of the selected Apport report files.
+/// What removing the selected Apport report files frees.
 fn apport_report_size(reports: &[PathBuf]) -> u64 {
-    reports
-        .iter()
-        .map(|report| report.metadata().map_or(0, |metadata| metadata.len()))
-        .sum()
+    let mut footprint = removal::Footprint::default();
+    for report in reports {
+        if let Ok(metadata) = report.symlink_metadata() {
+            footprint.add(&metadata);
+        }
+    }
+    footprint.total()
 }
 
 /// The top-level regular files in `dir` whose UTF-8 names end exactly in
@@ -136,6 +139,7 @@ fn apport_report_files(dir: &Path) -> Vec<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::on_disk;
     use std::fs;
 
     #[test]
@@ -186,6 +190,8 @@ mod tests {
 
         let selected = apport_report_files(base);
         assert_eq!(selected.len(), 3);
-        assert_eq!(apport_report_size(&selected), 150);
+        let reports = on_disk(&base.join("_usr_bin_foo.1000.crash"))
+            + on_disk(&base.join("_usr_bin_bar.1000.uploaded"));
+        assert_eq!(apport_report_size(&selected), reports);
     }
 }

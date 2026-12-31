@@ -249,7 +249,7 @@ fn scope_matches(rows: &[&DevCache], ctx: &Ctx, current: Option<Vec<PathBuf>>) -
 #[cfg(test)]
 pub(super) mod tests {
     use super::*;
-    use crate::test_support::write_executable;
+    use crate::test_support::{block, write_executable};
     use std::fs;
     use tempfile::TempDir;
 
@@ -329,8 +329,8 @@ pub(super) mod tests {
             Sizing::Removal,
         )
         .unwrap();
-        assert_eq!(row.size, 7);
-        assert_eq!(clean_measured(&mut row, &ctx, |_, _| true), 7);
+        assert_eq!(row.size, block());
+        assert_eq!(clean_measured(&mut row, &ctx, |_, _| true), block());
         assert!(!cache.join("files").exists());
         assert!(neighbor.join("composer.json").exists());
     }
@@ -440,7 +440,7 @@ pub(super) mod tests {
         }
         assert_eq!(
             run_owner(&[&row], &ctx, Some(vec![cache.clone()]), &commands, &[]),
-            5
+            block()
         );
         assert!(!cache.join("entry").exists());
     }

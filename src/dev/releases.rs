@@ -463,7 +463,7 @@ pub(super) fn clean(c: &mut DevCache, ctx: &Ctx, layout: &ReleaseLayout) -> u64 
 mod tests {
     use super::*;
     use crate::process::ProcessMatcher;
-    use crate::test_support::busy_process;
+    use crate::test_support::{block, busy_process};
     use std::fs::{self, File, FileTimes};
     use std::os::unix::fs::symlink;
     use std::time::{Duration, SystemTime};
@@ -530,8 +530,8 @@ mod tests {
         fs::create_dir(fixture.releases.join("unmarked-release")).unwrap();
 
         let mut cache = fixture.scan().expect("r1 is eligible");
-        assert_eq!(cache.size, 1);
-        assert_eq!(crate::dev::clean_row(&mut cache, &fixture.ctx), 1);
+        assert_eq!(cache.size, block());
+        assert_eq!(crate::dev::clean_row(&mut cache, &fixture.ctx), block());
         assert!(!fixture.releases.join("r1").exists());
         for kept in [
             "r2",
@@ -612,7 +612,7 @@ mod tests {
 
         history(link.ino());
         let mut cache = fixture.scan().expect("r1 is eligible");
-        assert_eq!(crate::dev::clean_row(&mut cache, &fixture.ctx), 1);
+        assert_eq!(crate::dev::clean_row(&mut cache, &fixture.ctx), block());
         assert!(!fixture.releases.join("r1").exists());
         assert!(fixture.releases.join("r2").exists());
     }
@@ -729,8 +729,8 @@ mod tests {
         let scan = || scan(&ctx, &T3_RUNTIME, &T3_RUNTIME_LAYOUT, Some(root.clone()));
 
         let mut cache = scan().expect("superseded t3 versions are eligible");
-        assert_eq!(cache.size, 2);
-        assert_eq!(crate::dev::clean_row(&mut cache, &ctx), 2);
+        assert_eq!(cache.size, 2 * block());
+        assert_eq!(crate::dev::clean_row(&mut cache, &ctx), 2 * block());
         for removed in ["0.1.0", "0.1.5"] {
             assert!(!versions.join(removed).exists(), "kept {removed}");
         }
@@ -774,8 +774,8 @@ mod tests {
         };
 
         let mut cache = scan().expect("the oldest build is superseded");
-        assert_eq!(cache.size, 1);
-        assert_eq!(crate::dev::clean_row(&mut cache, &ctx), 1);
+        assert_eq!(cache.size, block());
+        assert_eq!(crate::dev::clean_row(&mut cache, &ctx), block());
         drop(cache);
         assert!(!builds.join(oldest).exists());
         for kept in [previous, current, newest, partial, unrelated] {
@@ -823,8 +823,8 @@ mod tests {
         let scan = || scan(&ctx, &CLAUDE, &CLAUDE_LAYOUT, Some(root.clone()));
 
         let mut cache = scan().expect("1.0.1 is superseded and unlocked");
-        assert_eq!(cache.size, 1);
-        assert_eq!(crate::dev::clean_row(&mut cache, &ctx), 1);
+        assert_eq!(cache.size, block());
+        assert_eq!(crate::dev::clean_row(&mut cache, &ctx), block());
         assert!(!versions.join("1.0.1").exists());
         for kept in ["1.0.0", "1.0.2", "1.0.3", "notes"] {
             assert!(versions.join(kept).exists(), "removed {kept}");

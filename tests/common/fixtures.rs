@@ -5,7 +5,9 @@
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
+use std::io::Write;
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -51,6 +53,18 @@ pub fn busy_process(argv0: impl AsRef<OsStr>, args: &[&str]) -> BusyProcess {
         std::thread::sleep(Duration::from_millis(1));
     }
     process
+}
+
+/// What `path` itself occupies on disk; a link is not followed.
+pub fn on_disk(path: &Path) -> u64 {
+    fs::symlink_metadata(path).unwrap().blocks() * 512
+}
+
+/// What a small file occupies on the filesystem temporary directories are on.
+pub fn block() -> u64 {
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(b"x").unwrap();
+    file.as_file().metadata().unwrap().blocks() * 512
 }
 
 /// Sets the modification time of every path to 2000-01-01, so age checks
