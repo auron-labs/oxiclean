@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::cli::{Op, RunOptions};
 use crate::detect::{DiskType, Distro, SystemInfo};
 use crate::output::{self, outln};
-use crate::projects::ProjectsReport;
+use crate::projects::{ProjectStatus, ProjectsReport};
 
 pub(crate) struct Summary<'a> {
     pub(crate) distro: &'a str,
@@ -16,13 +16,26 @@ pub(crate) struct Summary<'a> {
     pub(crate) results: &'a [(Op, u64)],
     pub(crate) elapsed: Duration,
     pub(crate) projects: Option<&'a ProjectsReport>,
+    /// What each operation reported as failed.
+    pub(crate) errors: &'a [(Op, String)],
 }
 
 impl Summary<'_> {
     fn total_freed(&self) -> u64 {
         self.results.iter().map(|(_, bytes)| bytes).sum()
     }
+
+    /// Whether the run must end with a failure.
+    pub(crate) fn failed(&self) -> bool {
+        output::failure_count() > 0
+            || self
+                .projects
+                .is_some_and(|report| report.status != ProjectStatus::Ok)
+    }
 }
+
+/// Version of the `--json` documents' shape. Fields are only added within one.
+const JSON_SCHEMA: u32 = 1;
 
 /// The detected system and the mode banners; nothing in `--json` mode.
 pub(crate) fn print_system_info(sys: &SystemInfo, opts: RunOptions) {
@@ -111,6 +124,15 @@ fn print_totals(summary: &Summary) {
         "⚡ Total freed:".white().bold(),
         output::format_size(summary.total_freed()).green().bold()
     );
+    let failures = output::failure_count();
+    if failures > 0 {
+        let plural = if failures == 1 { "" } else { "s" };
+        outln!(
+            "  {} {}",
+            "✘".red().bold(),
+            format!("{failures} error{plural} — see the lines marked ✘ above").red()
+        );
+    }
     outln!(
         "  {} {:.2}s",
         "⏱  Completed in:".white().bold(),
@@ -137,9 +159,17 @@ fn print_json_report(summary: &Summary) {
         .iter()
         .map(|(op, bytes)| (op.name(), *bytes))
         .collect();
+    let errors: Vec<_> = summary
+        .errors
+        .iter()
+        .map(|(op, message)| serde_json::json!({ "operation": op.name(), "message": message }))
+        .collect();
     outln!(
         "{}",
         serde_json::json!({
+            "schema": JSON_SCHEMA,
+            "status": if summary.failed() { "error" } else { "ok" },
+            "errors": errors,
             "version": env!("CARGO_PKG_VERSION"),
             "distro": summary.distro,
             "dry_run": summary.opts.dry_run,
@@ -153,5 +183,8 @@ fn print_json_report(summary: &Summary) {
 }
 
 pub(crate) fn print_json_error(message: &str) {
-    outln!("{}", serde_json::json!({ "error": message }));
+    outln!(
+        "{}",
+        serde_json::json!({ "error": message, "status": "error", "schema": JSON_SCHEMA })
+    );
 }

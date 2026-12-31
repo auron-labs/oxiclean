@@ -85,9 +85,11 @@ fn main() {
     // All project candidates in this invocation use the same command time.
     let command_time = SystemTime::now();
     let mut results: Vec<(Op, u64)> = Vec::new();
+    let mut errors: Vec<(Op, String)> = Vec::new();
     let mut projects_report = None;
     for &Selected { op, explicit } in selection.ops() {
         let opts = RunOptions { explicit, ..opts };
+        let mark = output::failure_count();
         let freed = match op {
             // A command-driven AUR helper's cache is cleaned by the AUR section
             // when it runs; a hand-pruned one's is always held back because it
@@ -108,27 +110,37 @@ fn main() {
             Op::Projects => unreachable!("projects run from the selection's root below"),
         };
         results.push((op, freed));
+        errors.extend(failures_of(op, mark));
     }
     if let Some(root) = &projects_root {
         let report = projects::run(cli.projects_min_age.0, opts, root, command_time);
-        if !output::is_json() {
-            projects::print_report(&report);
-        }
+        let mark = output::failure_count();
+        projects::print_report(&report);
+        errors.extend(failures_of(Op::Projects, mark));
         results.push((Op::Projects, report.bytes()));
         projects_report = Some(report);
     }
 
-    report::print_summary(&Summary {
+    let summary = Summary {
         distro: sys.distro.name(),
         opts,
         results: &results,
         elapsed: timer.elapsed(),
         projects: projects_report.as_ref(),
-    });
+        errors: &errors,
+    };
+    report::print_summary(&summary);
 
-    if projects_report.is_some_and(|report| report.status != projects::ProjectStatus::Ok) {
+    if summary.failed() {
         std::process::exit(1);
     }
+}
+
+/// The failures recorded since `mark`, filed under `op`.
+fn failures_of(op: Op, mark: usize) -> impl Iterator<Item = (Op, String)> {
+    output::failures_since(mark)
+        .into_iter()
+        .map(move |message| (op, message))
 }
 
 /// Cache credentials while this process still owns the terminal.
@@ -215,18 +227,19 @@ fn exit_invalid_projects_root(
     requested_root: &Path,
     cli: &Cli,
 ) -> ! {
+    output::error(&error.to_string());
     if output::is_json() {
         let projects =
             projects::ProjectsReport::for_invalid_root(requested_root, cli.projects_min_age.0);
+        let errors: Vec<_> = failures_of(Op::Projects, 0).collect();
         report::print_summary(&Summary {
             distro: detect::distro().name(),
             opts: cli.run_options(),
             results: &[(Op::Projects, 0)],
             elapsed: Duration::ZERO,
             projects: Some(&projects),
+            errors: &errors,
         });
-    } else {
-        output::error(&error.to_string());
     }
     std::process::exit(2);
 }

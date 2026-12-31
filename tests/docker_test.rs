@@ -23,7 +23,10 @@ case "$*" in
     [ "${FAKE_DOCKER_FAIL:-}" = preview ] && exit 8
     printf 'Images\t1.2GB (50%%)\nBuild Cache\t512.5kB\n'
     ;;
-  *" system prune -f"|*" system prune -a -f") printf 'Total reclaimed space: 1.2GB\n' ;;
+  *" system prune -f"|*" system prune -a -f")
+    [ "${FAKE_DOCKER_FAIL:-}" = prune ] && exit 6
+    printf 'Total reclaimed space: 1.2GB\n'
+    ;;
   *" image prune -a -f --filter until=720h") printf 'Total reclaimed space: 300MB\n' ;;
   *" volume prune -a -f") printf 'Total reclaimed space: 512.5kB\n' ;;
   *) exit 9 ;;
@@ -236,4 +239,43 @@ fn docker_json_without_yes_never_prunes() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["operations"]["docker"], 0);
     assert!(prune_lines(&root).is_empty());
+}
+
+#[test]
+fn a_failed_prune_fails_the_run_and_is_filed_under_docker() {
+    let root = temp_root();
+    let bin = fake_docker(&root);
+    let cache_entry = root.join("home/.cache/app/data");
+    fs::create_dir_all(cache_entry.parent().unwrap()).unwrap();
+    fs::write(&cache_entry, b"fixture").unwrap();
+    make_old(&[&cache_entry, cache_entry.parent().unwrap()]);
+    let run = |args: &[&str]| {
+        docker_command(&root, &bin)
+            .env("FAKE_DOCKER_FAIL", "prune")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&["--cache", "--docker", "--yes", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "error", "{report}");
+    assert_eq!(report["schema"], 1, "{report}");
+    assert_eq!(
+        report["errors"],
+        serde_json::json!([{
+            "operation": "docker",
+            "message": "A Docker prune command failed or timed out",
+        }])
+    );
+    assert_eq!(report["operations"]["cache"], 7, "{report}");
+
+    let output = run(&["--docker", "--yes"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("1 error — see the lines marked"),
+        "{stdout}"
+    );
 }

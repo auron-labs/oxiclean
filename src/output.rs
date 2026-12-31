@@ -3,7 +3,7 @@
 use colored::Colorize;
 use std::fmt;
 use std::io::{self, Write};
-use std::sync::OnceLock;
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Writes to stdout, dropping what cannot be written: `println!` panics on a
 /// closed pipe or a full disk, which would end the run before it cleaned.
@@ -136,7 +136,52 @@ pub(crate) fn warning(msg: &str) {
     outln!("    {} {}", "⚠".yellow().bold(), msg);
 }
 
+/// Messages kept for the report; the count stays exact beyond them.
+const KEPT_FAILURES: usize = 100;
+
+#[derive(Default)]
+struct Failures {
+    count: usize,
+    messages: Vec<String>,
+}
+
+impl Failures {
+    fn record(&mut self, message: &str) {
+        self.count += 1;
+        if self.messages.len() < KEPT_FAILURES {
+            self.messages.push(message.to_string());
+        }
+    }
+
+    fn since(&self, mark: usize) -> Vec<String> {
+        self.messages.iter().skip(mark).cloned().collect()
+    }
+}
+
+static FAILURES: Mutex<Failures> = Mutex::new(Failures {
+    count: 0,
+    messages: Vec::new(),
+});
+
+fn failures() -> MutexGuard<'static, Failures> {
+    FAILURES.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many failures [`error`] has recorded so far.
+pub(crate) fn failure_count() -> usize {
+    failures().count
+}
+
+/// The failures recorded after `mark`, an earlier [`failure_count`].
+pub(crate) fn failures_since(mark: usize) -> Vec<String> {
+    failures().since(mark)
+}
+
+/// Report a step that did not do what it was asked. This makes the run exit
+/// with a failure, so use [`warning`] for anything less. The message is
+/// recorded for the `--json` report even though nothing prints in that mode.
 pub(crate) fn error(msg: &str) {
+    failures().record(msg);
     if is_json() {
         return;
     }
@@ -186,6 +231,28 @@ pub(crate) fn format_size(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn test_failures_since_a_mark_are_only_the_later_ones() {
+        let mut failures = Failures::default();
+        failures.record("before");
+        let mark = failures.count;
+        failures.record("first");
+        failures.record("second");
+        assert_eq!(failures.since(mark), ["first", "second"]);
+        assert!(failures.since(failures.count).is_empty());
+    }
+
+    #[test]
+    fn test_failures_beyond_the_cap_are_counted_but_not_kept() {
+        let mut failures = Failures::default();
+        for n in 0..KEPT_FAILURES + 25 {
+            failures.record(&format!("failure {n}"));
+        }
+        assert_eq!(failures.count, KEPT_FAILURES + 25);
+        assert_eq!(failures.since(0).len(), KEPT_FAILURES);
+        assert!(failures.since(KEPT_FAILURES + 5).is_empty());
+    }
 
     #[test]
     fn test_format_size_picks_the_largest_unit_that_fits() {

@@ -146,6 +146,12 @@ chatter. Destructive confirmations are declined unless the required options
 are supplied. `--update` cannot be combined with JSON output. `--quiet`
 reduces informational output; `--verbose` shows helper output in human mode.
 
+The exit status is 0 when every step did what it was asked and 1 when any step
+reported a failure, including an incomplete project scan; an unusable command
+line exits with 2. The JSON object carries `schema`, `status` (`ok` or `error`)
+and `errors`, a list of `{"operation", "message"}`. Project scan details stay
+under `projects`.
+
 If an operation skips a path, check its explanation before changing permissions
 or adding privileges. Unknown ownership, active tools, protected roots, and
 read-only mounts can deliberately prevent cleanup. A failed helper's stderr is

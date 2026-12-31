@@ -101,7 +101,7 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
 
     let outputs: Vec<_> = prunes.iter().map(|args| target.docker(args)).collect();
     if outputs.iter().any(Option::is_none) {
-        output::warning("A Docker prune command failed or timed out");
+        output::error("A Docker prune command failed or timed out");
     }
     let reclaimed = outputs
         .iter()

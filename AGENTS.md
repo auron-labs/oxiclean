@@ -63,6 +63,7 @@ Look here before writing a helper; each capability has one owner.
 | Capability | Use |
 |---|---|
 | Writing to stdout | `output::outln!` / `output::out!` (drop what cannot be written); clippy denies `println!` and `print!` |
+| Reporting a failed step (exit status, `--json` `errors`) | `output::error`; `output::warning` for anything that does not fail the run |
 | Effective uid | `roots::effective_uid()` (rustix `geteuid`); never parse `/proc/self/status` |
 | PATH lookup | `exec::resolve_user` / `exec::which` (user `PATH`), `exec::resolve_trusted` (trusted dirs); both use the `which` crate and require an executable file |
 | Trusted command exit status | `exec::status_trusted`; output via `exec::capture_trusted` (requires success) |

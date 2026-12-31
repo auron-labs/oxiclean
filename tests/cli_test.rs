@@ -44,8 +44,11 @@ fn assert_json_report_shape(json: &serde_json::Value) {
             "distro",
             "dry_run",
             "elapsed_secs",
+            "errors",
             "operations",
             "projects",
+            "schema",
+            "status",
             "total_freed_bytes",
             "version",
         ],
@@ -1547,9 +1550,10 @@ fn test_unsafe_cache_json_is_single_document() {
     .output()
     .unwrap();
 
-    assert!(
-        output.status.success(),
-        "unsafe cache root should be a no-op. stderr was:\n{}",
+    assert_eq!(
+        output.status.code(),
+        Some(1),
+        "a refused cache root is a failed step. stderr was:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -2317,4 +2321,36 @@ fn test_a_json_run_and_the_refusals_keep_their_exit_status_without_a_stdout() {
             .unwrap();
         assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
     }
+}
+
+#[test]
+fn test_a_refused_root_fails_even_a_dry_run_and_only_its_operation_is_blamed() {
+    let root = temp_root();
+    let home = root.join("home");
+    let run = |args: &[&str]| {
+        isolated_command(&root, &root.join("bin"), [("XDG_CACHE_HOME", &home)])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+
+    let output = run(&["--cache", "--trash", "--dry-run", "--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "error", "{report}");
+    let errors = report["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1, "{report}");
+    assert_eq!(errors[0]["operation"], "cache", "{report}");
+
+    let output = run(&["--trash", "--json"]);
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "ok", "{report}");
+    assert_eq!(report["errors"], serde_json::json!([]), "{report}");
+
+    let output = run(&["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["status"], "error", "{report}");
+    assert_eq!(report["schema"], 1, "{report}");
 }
