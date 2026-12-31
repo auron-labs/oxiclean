@@ -1,3 +1,19 @@
+# Read by `cargo deny check`: the Dependencies workflow and the Git hooks run it.
+
+# Only Linux is built, so only what the four Linux builds use counts.
+[graph]
+targets = [
+  "x86_64-unknown-linux-gnu",
+  "x86_64-unknown-linux-musl",
+  "aarch64-unknown-linux-gnu",
+  "aarch64-unknown-linux-musl",
+]
+
+[advisories]
+yanked = "deny"
+unmaintained = "all"
+unsound = "all"
+
 [licenses]
 allow = [
   "Apache-2.0",
@@ -12,3 +28,16 @@ allow = [
 [[licenses.exceptions]]
 allow = ["MPL-2.0"]
 crate = "colored"
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# TLS is rustls with ring. aws-lc is a large C library that newer ureq releases
+# select by default, so it has to be brought in on purpose.
+deny = [{ crate = "aws-lc-rs" }, { crate = "aws-lc-sys" }]
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
+allow-git = []
