@@ -1,0 +1,58 @@
+path:CHANGELOG.md	skipped	release-please owns the changelog
+path:DETAILS.md	skipped	the fork has no DETAILS.md; the README is its user guide
+path:RELEASING.md	skipped	upstream release process; the fork releases with release-please and GoReleaser
+path:minisign.pub	skipped	upstream's signing key; the fork never trusts it
+path:.github/workflows/release.yml	skipped	the fork's release workflow calls auron-labs/release-actions
+e1c99cbf87362b9aa3a554f9f57e7b9c017d606a	skipped	upstream release signing and check scripts; releases are published by release-please and GoReleaser
+5624342c1c8b5d7b784abc0ff8526bb9dc2f7c78	skipped	upstream release signing and check scripts; releases are published by release-please and GoReleaser
+1613d7237cdcc4078907d92276d2c4f33f9d4641	skipped	upstream release signing and check scripts; releases are published by release-please and GoReleaser
+373057326c3f80bf8e4c8622c53092b3b79d8af0	skipped	upstream release preparation; release-please owns versions
+bd886f8b38bbeee1b97405016c30378ede9dd39a	skipped	upstream release preparation; release-please owns versions
+ba9b9efa44af322a1b4bdadd243141b365c7c1b9	skipped	upstream release preparation; release-please owns versions
+1ad3f2a1ab8c5a83ef4941144631ae07f2fa3fb9	skipped	upstream CI, preflight or container tooling; the fork has its own CI and distro smoke
+a27139f7e38a6d306349cdde8f1f655017336559	skipped	upstream CI, preflight or container tooling; the fork has its own CI and distro smoke
+28b98142f1168e634bff8e83403094f687faaf6c	skipped	upstream CI, preflight or container tooling; the fork has its own CI and distro smoke
+f4b44620c64eba621063e0e675ee73ed88ba31f2	skipped	action or crate bump; the fork's Dependabot and lockfile own these
+d495b7ce98d218d47ef42c5a182583571b97a21f	skipped	action or crate bump; the fork's Dependabot and lockfile own these
+4b00fde07774367b4caa47182c008ab5db1688b8	skipped	action or crate bump; the fork's Dependabot and lockfile own these
+81a1b93a28d769a130cb7dd698bb4d1598939d6b	skipped	action or crate bump; the fork's Dependabot and lockfile own these
+275ac943791b968b9ea76a646133d68e227a02a6	skipped	upstream PKGBUILD workaround for tests the fork does not have
+962c4680299b85eb4bf28abed7b9de61cd184eaf	skipped	upstream PKGBUILD workaround for tests the fork does not have
+6a5532b9d610a7ee332d062b47ef8b2920f5da25	skipped	upstream docs, test counts or tagline; the fork writes its own README
+65a085852979b63a6b5616dfd2b7f7b250a817c8	skipped	upstream docs, test counts or tagline; the fork writes its own README
+8c65c6910682a3b919c6a16a7c7fe047b20338e2	skipped	upstream docs, test counts or tagline; the fork writes its own README
+4c0b5bedfe15add2e10eb1877b381a46f43c83ea	skipped	upstream docs, test counts or tagline; the fork writes its own README
+04d017d7d1e78c1a82c09b7a0670f874ba1dd7b4	skipped	upstream docs, test counts or tagline; the fork writes its own README
+71d314833c2375b44e12238467d6f26fb452ac1d	skipped	upstream docs, test counts or tagline; the fork writes its own README
+8014b272657a5248a7d5bc495ae746b85313d575	skipped	upstream docs, test counts or tagline; the fork writes its own README
+4eff99e86b38c0efd7d1976cddb4b047e46380b6	skipped	comment-only corrections in files the fork replaced
+8f5b5a456533e48c09ef84c364b40528787ad74d	skipped	comment-only corrections in files the fork replaced
+f0e363146b4b4d6d146dd35bb9f2365d469395ed	skipped	already implemented: MSRV declared in Cargo.toml and checked in CI
+ecf3a6e27daf30488ae2ac4d4d333b4d291754ee	skipped	already implemented: the lockfile is at or past the patched TLS versions
+dc037b3435d475d804daaa681fd4f0f3b62579f0	skipped	already implemented: all actions are pinned to commit hashes
+8587776861e6550648bff328b4efd3e895c5e463	skipped	already implemented: .github/dependabot.yml
+f3dbd1d348033abc97ca64d09765f9d1ab213b3f	skipped	serde_json already at the patched version; the test change is for upstream's harness
+0d6c2e8f3637a77b2d7c9eb23b921a973c650a17	skipped	already implemented: only top-level flatpak-cache entries are swept
+7e80b3851a37534c245584125fe8c4a706ab70f5	skipped	already implemented: conda's package directory is parsed as JSON
+948c43ca38866e7723c211dece0ccdaa9de9627b	skipped	already implemented: nix store optimisation is skipped on spinning disks
+81a52c3d924dd6dd24438076fca66d21b9de0182	skipped	already implemented: --json never confirms orphan removal
+810c720ab6f7e51ac68b2d91b9b3859febcfedec	skipped	already implemented: the cache root identity is rechecked before each removal
+665b4f4d702157e5bd7c86388454dca0bb862398	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+327948921294d50ce45c8188829bf8d15f08bada	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+92d55764be66704f8836ad161af80c133eba1787	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+f4a55d1bbb227ce73ac64a75bd292a7d7071faa3	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+adc1ac430aca30ff20bf3619c34f84e0be2bb552	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+fbfa906b18899aa3a26aedfa876f988fa1d0b487	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+6a8d938b9b15af06b31dc0cf6d847f2a1ae274a1	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+6fdc660c5ff4b8d8d61532046abb3802c407b6d5	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+8e7a8e6eae3e3e95b3a664b66c87b9f975e3e4b9	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+a441001877ef2cb260fc520a8de0bd01d07751c0	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+f1b6de8cd139d677d0cb5e8ceb549ed3afc90a03	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+fdaed574c756356fbace5f49bf15cbfb9a94899a	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+b2f4d58e4d72bfd63f615102ec289b355f552d78	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+e08dcdc9c31c156a02da162d372af9a2a4bf570b	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+61dba1aa68ade85df395acfcfcc019ee2552c1fa	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+fc5441f97fdba7897994705a010a61acc7bd91d7	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+978ecfe540ecc41588bdd8ac82e05f9cf0d73faa	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+ce5b3416116e762e046b1e4d9aa69b849d1b13ee	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
+992fb14a6b600d6ea6561d70754decb3a2884dd8	skipped	tests or test scaffolding for upstream's harness; the fork isolates with TempDir and env_clear
