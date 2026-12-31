@@ -6,7 +6,7 @@ use super::{elevated_delete_under, elevated_rm, nix, should_deep, Delete};
 use crate::cli::RunOptions;
 use crate::detect::{self, DiskType, Distro, SystemInfo};
 use crate::exec::{Listing, WhenEmpty};
-use crate::{exec, output, removal};
+use crate::{exec, output, removal, roots};
 
 const PACMAN_CACHE: &str = "/var/cache/pacman/pkg";
 const MAKE_CONF: &str = "/etc/portage/make.conf";
@@ -109,6 +109,52 @@ fn gentoo_distdir() -> PathBuf {
         return legacy;
     }
     PathBuf::from("/var/cache/distfiles")
+}
+
+fn distfiles_question(dir: &Path) -> String {
+    format!(
+        "Without eclean it is all or nothing: remove EVERY file in {}? (they download again, \
+         but not what was fetched by hand) [y/N]:",
+        dir.display()
+    )
+}
+
+/// Empty Gentoo's distfiles without `eclean`. Nothing else tells the obsolete
+/// files from the ones still wanted, or fetched by hand, so they all go or none
+/// do: `may` is asked about the real directory, and `sweep` empties it.
+fn clear_distfiles(
+    distdir: &Path,
+    home: Option<&Path>,
+    may: impl FnOnce(&Path) -> bool,
+    sweep: impl FnOnce(&Path) -> bool,
+) {
+    let dir = match roots::validate_system_cache_root(distdir, home) {
+        roots::UserCacheRoot::Safe(dir) => dir,
+        roots::UserCacheRoot::Missing => {
+            output::skip(&format!(
+                "No distfiles directory ({}) — nothing to clean",
+                distdir.display()
+            ));
+            return;
+        }
+        roots::UserCacheRoot::Unsafe(reason) => {
+            output::error(&format!(
+                "Refusing to clean DISTDIR {}: it is not a plain cache directory ({reason:?})",
+                distdir.display()
+            ));
+            return;
+        }
+    };
+    if !may(&dir) {
+        output::skip(&format!(
+            "Distfiles in {} left alone — without eclean they could only all go, which --deep does",
+            dir.display()
+        ));
+    } else if sweep(&dir) {
+        output::success(&format!("Distfiles cleared ({})", dir.display()));
+    } else {
+        output::error(&format!("Could not clear {}", dir.display()));
+    }
 }
 
 /// Portage builds under `$PORTAGE_TMPDIR/portage`, defaulting to `/var/tmp`.
@@ -422,12 +468,13 @@ fn run_cache_cleaners(
                 }
             } else {
                 output::warning("eclean not found — install app-portage/gentoolkit");
-                if let Some(distfiles) = cache_dir.filter(|dir| dir.is_dir()) {
-                    if elevated_delete_under(distfiles, Delete::Files) {
-                        output::success("Distfiles cleaned");
-                    } else {
-                        output::error("Could not clear distfiles");
-                    }
+                if let Some(distdir) = cache_dir {
+                    clear_distfiles(
+                        distdir,
+                        roots::home_dir().as_deref(),
+                        |dir| should_deep(opts, &distfiles_question(dir)),
+                        |dir| elevated_delete_under(dir, Delete::Files),
+                    );
                 }
             }
             // Interrupted/failed emerges also leave gigabytes of half-built
@@ -771,6 +818,59 @@ i  | other  | Name           | 2       | x86_64
             "--+--\ni | libfoo1\n",
         ] {
             assert!(zypper_table_names(listing).is_empty(), "{listing:?}");
+        }
+    }
+
+    #[test]
+    fn test_distfiles_are_swept_only_after_a_yes_and_at_their_real_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        let link = tmp.path().join("distfiles");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let real = fs::canonicalize(&real).unwrap();
+
+        let mut asked = None;
+        clear_distfiles(
+            &link,
+            None,
+            |dir| {
+                asked = Some(dir.to_path_buf());
+                false
+            },
+            |_| panic!("swept on a no"),
+        );
+        assert_eq!(asked.as_deref(), Some(real.as_path()));
+
+        let mut swept = None;
+        clear_distfiles(
+            &link,
+            None,
+            |_| true,
+            |dir| {
+                swept = Some(dir.to_path_buf());
+                true
+            },
+        );
+        assert_eq!(swept, Some(real));
+    }
+
+    #[test]
+    fn test_an_unsafe_or_missing_distdir_is_neither_asked_about_nor_swept() {
+        let home = tempfile::tempdir().unwrap();
+        for distdir in [
+            Path::new("/"),
+            Path::new("/usr"),
+            Path::new("relative"),
+            home.path(),
+            &home.path().join("missing"),
+        ] {
+            clear_distfiles(
+                distdir,
+                Some(home.path()),
+                |_| panic!("asked about {}", distdir.display()),
+                |_| panic!("swept {}", distdir.display()),
+            );
         }
     }
 

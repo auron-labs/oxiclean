@@ -72,6 +72,9 @@ cleanup preserves pending and rollback deployments.
 Collecting your own user's Nix garbage uses the Nix found on your `PATH`.
 On openSUSE, `--orphans` removes exactly the packages it lists from
 `zypper packages --unneeded`; software from removed repositories is kept.
+On Gentoo without `eclean`, `--packages` can only remove every file in
+`DISTDIR`, including ones fetched by hand, so it asks first or needs `--deep`;
+`--yes` alone keeps them.
 
 `--docker` runs `docker system prune -f` and
 `docker image prune -a -f --filter until=720h`, then `docker volume prune -a -f`.

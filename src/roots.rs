@@ -184,6 +184,55 @@ fn validate_user_cache_root_for_uid(cache: &Path, home: &Path, uid: u32) -> User
     UserCacheRoot::Safe(canonical)
 }
 
+/// Places inside system trees where a system keeps caches of its own. Portage
+/// used `/usr/portage/distfiles` before `/var/cache/distfiles`.
+const SYSTEM_CACHE_PLACES: &[&str] = &["/var/cache", "/usr/portage"];
+
+/// Check a cache the system keeps and root empties: Gentoo's `DISTDIR`, which
+/// portage takes from the environment before make.conf. Unlike a user cache it
+/// may be a link, lie below [`SYSTEM_CACHE_PLACES`] and belong to anyone; a
+/// [`UserCacheRoot::Safe`] path is the real one.
+pub(crate) fn validate_system_cache_root(dir: &Path, home: Option<&Path>) -> UserCacheRoot {
+    if !dir.is_absolute() {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::InvalidPath);
+    }
+    let real = match fs::canonicalize(dir) {
+        Ok(real) => real,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return UserCacheRoot::Missing,
+        Err(_) => return UserCacheRoot::Unsafe(UserCacheRootReason::CannotInspect),
+    };
+    if !real.is_dir() {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::NotDirectory);
+    }
+    let home = home.and_then(|home| fs::canonicalize(home).ok());
+    match system_cache_root_refusal(&real, home.as_deref()) {
+        Some(reason) => UserCacheRoot::Unsafe(reason),
+        None => UserCacheRoot::Safe(real),
+    }
+}
+
+fn system_cache_root_refusal(real: &Path, home: Option<&Path>) -> Option<UserCacheRootReason> {
+    if is_broad_root(real) || real == Path::new("/root") {
+        return Some(UserCacheRootReason::BroadPath);
+    }
+    if let Some(home) = home {
+        if home.starts_with(real) {
+            return Some(UserCacheRootReason::HomeOrAncestor);
+        }
+        if is_reserved(real, home) {
+            return Some(UserCacheRootReason::Reserved);
+        }
+        // A home inside a system tree (a service account) is its owner's.
+        if home != Path::new("/") && real.starts_with(home) {
+            return None;
+        }
+    }
+    let kept_cache = SYSTEM_CACHE_PLACES
+        .iter()
+        .any(|place| real != Path::new(place) && real.starts_with(place));
+    (!kept_cache && is_protected_system_path(real)).then_some(UserCacheRootReason::ProtectedPath)
+}
+
 /// Whether `root` is itself a directory of settings, data, keys or personal
 /// files. Only the directory: what lies under one may well be a cache.
 fn is_reserved(root: &Path, home: &Path) -> bool {
@@ -554,6 +603,37 @@ mod tests {
                 expected,
                 "{mode:o}"
             );
+        }
+    }
+
+    #[test]
+    fn test_system_cache_root_allows_distfiles_but_not_system_or_home_directories() {
+        let home = Path::new("/home/u");
+        let refused = |path: &str| system_cache_root_refusal(Path::new(path), Some(home)).is_some();
+
+        for allowed in [
+            "/var/cache/distfiles",
+            "/usr/portage/distfiles",
+            "/srv/distfiles",
+            "/home/u/distfiles",
+        ] {
+            assert!(!refused(allowed), "{allowed}");
+        }
+        for system in [
+            "/",
+            "/var",
+            "/var/cache",
+            "/var/lib/portage",
+            "/usr",
+            "/usr/portage",
+            "/usr/share",
+            "/etc",
+            "/lib64",
+            "/root",
+            "/home",
+            "/home/u",
+        ] {
+            assert!(refused(system), "{system}");
         }
     }
 
