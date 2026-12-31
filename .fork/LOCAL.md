@@ -12,7 +12,7 @@ Each concern has one owner (AGENTS.md layout and reuse map); `src/clean.rs`, `sr
 
 ## CLI crate and selection
 
-The CLI is built on `usage-rs` with completions for bash, zsh, fish, elvish, nu and PowerShell. `--all` never implies `--dev`, `--docker`, `--trim` or projects. `--full` selects everything except projects, implies `--deep`, never `--yes`. `--skip` only subtracts, and needs `--all` or `--full`. `--quiet` also hides the DRY RUN warning.
+The CLI is built on `usage-rs` with completions for bash, zsh, fish, elvish, nu and PowerShell. `--all` never implies `--dev`, `--docker`, `--trim` or projects. `--full` selects everything except projects, implies `--deep`, never `--yes`. `--skip` only subtracts: operation names need `--all` or `--full`, and tool names also work with `--dev`. `--quiet` also hides the DRY RUN warning.
 
 - Paths: `src/cli.rs`, `src/main.rs`
 - Check: `mise exec -- cargo test -- cli::tests test_generate_completion test_full_dry_run test_all_dry_run`
