@@ -8,6 +8,8 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Component, Path, PathBuf};
 
+use crate::exec;
+
 /// `$HOME` as set, without the passwd-database fallback `std` would apply: an
 /// unset HOME means "unknown", not "look somewhere else", because the result
 /// anchors deletion boundaries.
@@ -75,6 +77,32 @@ pub(crate) fn data_home(home: &Path, xdg_data_home: Option<&Path>) -> PathBuf {
 
 pub(crate) fn effective_uid() -> u32 {
     rustix::process::geteuid().as_raw()
+}
+
+/// `$HOME`, when root is running and that directory is not root's alone, as
+/// after `sudo -E`. Where a removal made there ends up is up to its owner, so
+/// root does no work in it.
+pub(crate) fn foreign_home() -> Option<PathBuf> {
+    foreign_home_of(effective_uid(), home_dir(), exec::look_at_dir)
+}
+
+/// A home that is missing or not a directory holds nothing to clean; one that
+/// cannot be looked at is not known to be root's.
+fn foreign_home_of(
+    uid: u32,
+    home: Option<PathBuf>,
+    look: impl FnOnce(&Path) -> io::Result<(bool, u32, u32)>,
+) -> Option<PathBuf> {
+    if uid != 0 {
+        return None;
+    }
+    let home = home?;
+    let foreign = match look(&home) {
+        Ok((true, owner, mode)) => !exec::only_root_can_change(owner, mode),
+        Ok((false, ..)) => false,
+        Err(error) => error.kind() != io::ErrorKind::NotFound,
+    };
+    foreign.then_some(home)
 }
 
 /// Outcome of checking an environment-derived user-cache root before traversal
@@ -433,6 +461,27 @@ mod tests {
         let cache = home.join("cache");
         fs::create_dir_all(&cache).unwrap();
         (base, home, cache)
+    }
+
+    #[test]
+    fn test_only_root_in_a_home_that_is_not_roots_alone_is_in_a_foreign_one() {
+        let home = || Some(PathBuf::from("/home/u"));
+        let foreign =
+            |found: io::Result<(bool, u32, u32)>| foreign_home_of(0, home(), |_| found).is_some();
+        for mode in [0o700, 0o750, 0o755] {
+            assert!(!foreign(Ok((true, 0, mode))), "{mode:o}");
+        }
+        assert!(foreign(Ok((true, 1000, 0o700))));
+        for mode in [0o720, 0o702, 0o775, 0o1777] {
+            assert!(foreign(Ok((true, 0, mode))), "{mode:o}");
+        }
+        assert!(!foreign(Ok((false, 1000, 0o644))));
+        assert!(!foreign(Err(io::ErrorKind::NotFound.into())));
+        assert!(foreign(Err(io::ErrorKind::PermissionDenied.into())));
+
+        let never = |_: &Path| -> io::Result<(bool, u32, u32)> { panic!("home was looked at") };
+        assert_eq!(foreign_home_of(1000, home(), never), None);
+        assert_eq!(foreign_home_of(0, None, never), None);
     }
 
     #[test]

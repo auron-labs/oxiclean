@@ -102,7 +102,9 @@ Run oxiclean as yourself; it asks for `sudo` where a step needs it. When it is
 started as root, it runs tools found through `PATH` only from directories that
 only root can change, and removes the environment variables that make a program
 load code from somewhere else (`LD_PRELOAD`, `PYTHONPATH` and the like). It says
-what it left out or removed.
+what it left out or removed. If `$HOME` is then not root's alone (`sudo -E`, or
+a sudoers file that keeps `HOME`), `--cache`, `--trash`, `--dev`, `--aur` and
+`--flatpak` are not run and the run fails; run them as that user.
 
 A cache directory is only emptied if it is yours and plainly a cache. Home,
 system directories, `~/.config`, `~/.local/share`, `~/.ssh`, Documents,

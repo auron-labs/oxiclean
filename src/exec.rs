@@ -49,7 +49,7 @@ const TRUSTED_BIN_DIRS: &[&str] = &[
 const NIXOS_WRAPPER_DIR: &str = "/run/wrappers/bin";
 const NIXOS_SYSTEM_DIR: &str = "/run/current-system/sw/bin";
 
-fn only_root_can_change(uid: u32, mode: u32) -> bool {
+pub(crate) fn only_root_can_change(uid: u32, mode: u32) -> bool {
     uid == 0 && mode & 0o022 == 0
 }
 
@@ -170,7 +170,7 @@ pub(crate) fn restrict_environment_for_root() -> Vec<String> {
 }
 
 /// What a directory is, as `(is a directory, owner, mode)`, following links.
-fn look_at_dir(dir: &Path) -> io::Result<(bool, u32, u32)> {
+pub(crate) fn look_at_dir(dir: &Path) -> io::Result<(bool, u32, u32)> {
     std::fs::metadata(dir).map(|m| (m.is_dir(), m.uid(), m.mode()))
 }
 

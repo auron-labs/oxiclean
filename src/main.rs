@@ -93,10 +93,12 @@ fn main() {
     let mut results: Vec<(Op, u64)> = Vec::new();
     let mut errors: Vec<(Op, String)> = Vec::new();
     let mut projects_report = None;
+    let foreign_home = roots::foreign_home();
     for &Selected { op, explicit } in selection.ops() {
         let opts = RunOptions { explicit, ..opts };
         let mark = output::failure_count();
         let freed = match op {
+            _ if refused_in_foreign_home(op, &sys, foreign_home.as_deref()) => 0,
             // A command-driven AUR helper's cache is cleaned by the AUR section
             // when it runs; a hand-pruned one's is always held back because it
             // stores state (aura's snapshots) that a wholesale wipe would destroy.
@@ -140,6 +142,30 @@ fn main() {
     if summary.failed() {
         std::process::exit(1);
     }
+}
+
+/// Whether `op` works in `home`, a home directory that is not root's while root
+/// is running. It is then reported as failed and must not run. An operation that
+/// would only say it has nothing to do is not refused.
+fn refused_in_foreign_home(op: Op, sys: &SystemInfo, home: Option<&Path>) -> bool {
+    let Some(home) = home else {
+        return false;
+    };
+    let section = match op {
+        Op::Cache => "User Cache",
+        Op::Aur if !sys.aur_helpers.is_empty() => "AUR Cache",
+        Op::Flatpak if sys.has_flatpak => "Flatpak",
+        Op::Trash => "Trash",
+        Op::Dev => "Dev Cache",
+        _ => return false,
+    };
+    output::section(section);
+    output::error(&format!(
+        "Not run: oxiclean is running as root, but $HOME ({}) is not root's. Run it as the \
+         user whose home that is, without sudo: it asks for sudo itself where a step needs it",
+        home.display()
+    ));
+    true
 }
 
 /// The failures recorded since `mark`, filed under `op`.
@@ -248,4 +274,38 @@ fn exit_invalid_projects_root(
         });
     }
     std::process::exit(2);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::detect::{DiskType, Distro};
+
+    #[test]
+    fn test_only_operations_with_work_in_a_foreign_home_are_refused() {
+        let sys = SystemInfo {
+            pretty_name: String::new(),
+            distro: Distro::Arch,
+            aur_helpers: Vec::new(),
+            has_flatpak: true,
+            has_snap: true,
+            has_nix: false,
+            disk_type: DiskType::SSD,
+        };
+        let refused: Vec<Op> = [
+            Op::Cache,
+            Op::Packages,
+            Op::Aur,
+            Op::Flatpak,
+            Op::Snap,
+            Op::Journal,
+            Op::Trash,
+            Op::Dev,
+        ]
+        .into_iter()
+        .filter(|&op| refused_in_foreign_home(op, &sys, Some(Path::new("/home/u"))))
+        .collect();
+        assert_eq!(refused, [Op::Cache, Op::Flatpak, Op::Trash, Op::Dev]);
+        assert!(!refused_in_foreign_home(Op::Cache, &sys, None));
+    }
 }
