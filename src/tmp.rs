@@ -13,16 +13,63 @@ use rustix::fs::{
 };
 
 const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+const VAR_TMP_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
 
-/// Remove stale regular files and inactive empty directories in `/tmp`, plus
-/// orphaned temporary files in the home directory.
+/// One cleanup run and what it treats as abandoned.
+struct Pass {
+    dry_run: bool,
+    now: SystemTime,
+    max_age: Duration,
+    /// The time a file's age is counted from.
+    last_used: fn(&Stat) -> SystemTime,
+}
+
+impl Pass {
+    fn tmp(dry_run: bool, now: SystemTime) -> Self {
+        Self {
+            dry_run,
+            now,
+            max_age: MAX_AGE,
+            last_used: accessed,
+        }
+    }
+
+    /// `/var/tmp` is for files that should outlive a reboot, so they are kept
+    /// longer unless `deep`. The status-change time covers copies that preserve
+    /// the original access and modification times (`cp -a`).
+    fn var_tmp(dry_run: bool, now: SystemTime, deep: bool) -> Self {
+        Self {
+            dry_run,
+            now,
+            max_age: if deep { MAX_AGE } else { VAR_TMP_MAX_AGE },
+            last_used: |stat| accessed(stat).max(modified(stat)).max(changed(stat)),
+        }
+    }
+
+    fn is_stale(&self, latest: SystemTime) -> bool {
+        is_stale(self.now, latest, self.max_age)
+    }
+}
+
+/// Remove stale regular files and inactive empty directories in `/tmp` and
+/// `/var/tmp`, plus orphaned temporary files in the home directory.
 /// Returns bytes freed (zero for a dry run).
 pub(crate) fn run(opts: RunOptions) -> u64 {
-    let dry_run = opts.dry_run;
     let now = SystemTime::now();
-    let mut freed = run_at(Path::new("/tmp"), dry_run, now).freed_bytes;
+    let tmp = Pass::tmp(opts.dry_run, now);
+    output::section("Temporary Files");
+    let mut freed = run_at(Path::new("/tmp"), &tmp).freed_bytes;
+    // Some distributions link `/var/tmp` to `/tmp`.
+    let var_tmp = Path::new("/var/tmp");
+    if var_tmp
+        .symlink_metadata()
+        .is_ok_and(|metadata| metadata.is_dir())
+    {
+        let pass = Pass::var_tmp(opts.dry_run, now, opts.deep);
+        freed = freed.saturating_add(run_at(var_tmp, &pass).freed_bytes);
+    }
     if let Some(home) = roots::home_dir() {
-        freed = freed.saturating_add(clean_home_tempfiles(&home, dry_run, now));
+        freed = freed.saturating_add(clean_home_tempfiles(&home, &tmp));
     }
     freed
 }
@@ -36,7 +83,7 @@ fn is_orphan_tempfile_name(name: &OsStr) -> bool {
         .is_some_and(|rest| rest.len() == 6 && rest.iter().all(u8::is_ascii_alphanumeric))
 }
 
-fn clean_home_tempfiles(home: &Path, dry_run: bool, now: SystemTime) -> u64 {
+fn clean_home_tempfiles(home: &Path, pass: &Pass) -> u64 {
     // The home directory itself may legitimately be a symlink, so it is opened
     // with symlinks followed; every entry below it is addressed no-follow.
     let Ok(home_handle) = openat(
@@ -63,7 +110,7 @@ fn clean_home_tempfiles(home: &Path, dry_run: bool, now: SystemTime) -> u64 {
         // nothing has read it.
         if FileType::from_raw_mode(stat.st_mode) != FileType::RegularFile
             || stat.st_uid != home_stat.st_uid
-            || !is_stale(now, modified(&stat), MAX_AGE)
+            || !pass.is_stale(modified(&stat))
         {
             continue;
         }
@@ -72,13 +119,12 @@ fn clean_home_tempfiles(home: &Path, dry_run: bool, now: SystemTime) -> u64 {
             name,
             &home.join(name),
             &stat,
-            dry_run,
-            now,
+            pass,
             &mut outcome,
         );
     }
 
-    if dry_run && outcome.candidates > 0 {
+    if pass.dry_run && outcome.candidates > 0 {
         output::success(&format!(
             "[DRY RUN] Would remove {} orphaned temporary file(s) from {}, freeing {}",
             outcome.candidates,
@@ -98,17 +144,17 @@ fn clean_home_tempfiles(home: &Path, dry_run: bool, now: SystemTime) -> u64 {
 
 /// Parameterized root and command time keep traversal behavior testable without
 /// ever running cleanup against the machine's real `/tmp` in tests.
-fn run_at(root: &Path, dry_run: bool, now: SystemTime) -> ScanOutcome {
-    output::section("Temporary Files");
+fn run_at(root: &Path, pass: &Pass) -> ScanOutcome {
     output::info(&format!(
-        "Scanning {} for files not accessed in 24 hours and inactive empty directories...",
-        root.display()
+        "Scanning {} for files unused for {} hours and inactive empty directories...",
+        root.display(),
+        pass.max_age.as_secs() / 3600
     ));
 
     let mut outcome = ScanOutcome::default();
-    scan_tree(root, dry_run, now, &mut outcome);
+    scan_tree(root, pass, &mut outcome);
 
-    if dry_run {
+    if pass.dry_run {
         if outcome.candidates > 0 || outcome.directory_candidates > 0 {
             output::success(&format!(
                 "[DRY RUN] Would remove {} file(s) and {} empty directories, freeing {}",
@@ -176,11 +222,11 @@ impl DirectoryFrame {
     }
 }
 
-fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutcome) {
+fn scan_tree(root: &Path, pass: &Pass, outcome: &mut ScanOutcome) {
     let root_stat = match statat(CWD, root, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
         Err(error) => {
-            report_io_failure(outcome, root, "cannot inspect /tmp", &error.into());
+            report_io_failure(outcome, root, "cannot inspect directory", &error.into());
             return;
         }
     };
@@ -195,14 +241,14 @@ fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutc
     let root_handle = match open_directory(CWD, root) {
         Ok(handle) => handle,
         Err(error) => {
-            report_io_failure(outcome, root, "cannot open /tmp", &error);
+            report_io_failure(outcome, root, "cannot open directory", &error);
             return;
         }
     };
     let opened_root_stat = match fstat(&root_handle) {
         Ok(stat) => stat,
         Err(error) => {
-            report_io_failure(outcome, root, "cannot verify /tmp", &error.into());
+            report_io_failure(outcome, root, "cannot verify directory", &error.into());
             return;
         }
     };
@@ -237,7 +283,7 @@ fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutc
         let Some(entry) = frame.entries.next() else {
             if let Some(completed) = directories.pop() {
                 let parent_handle = directories.last().map(|parent| &parent.handle);
-                let absent = finish_directory(completed, parent_handle, dry_run, outcome);
+                let absent = finish_directory(completed, parent_handle, pass.dry_run, outcome);
                 if let Some(parent) = directories.last_mut() {
                     parent.would_be_empty &= absent;
                 }
@@ -287,8 +333,8 @@ fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutc
                             if FileIdentity::from_stat(&stat)
                                 .is_same_directory(&FileIdentity::from_stat(&opened)) =>
                         {
-                            let inactive = is_stale(now, accessed(&stat), MAX_AGE)
-                                && is_stale(now, modified(&stat), MAX_AGE);
+                            let inactive =
+                                pass.is_stale(accessed(&stat)) && pass.is_stale(modified(&stat));
                             let child = DirectoryFrame::new(
                                 handle,
                                 display_path.clone(),
@@ -337,15 +383,8 @@ fn scan_tree(root: &Path, dry_run: bool, now: SystemTime, outcome: &mut ScanOutc
                 }
             }
             FileType::RegularFile if stat.st_dev == root_device => {
-                let absent = inspect_file(
-                    &frame.handle,
-                    &name,
-                    &display_path,
-                    &stat,
-                    dry_run,
-                    now,
-                    outcome,
-                );
+                let absent =
+                    inspect_file(&frame.handle, &name, &display_path, &stat, pass, outcome);
                 frame.would_be_empty &= absent;
             }
             _ => frame.would_be_empty = false,
@@ -418,22 +457,21 @@ fn finish_directory(
 }
 
 /// Re-stat `name` in `parent` right before removal and only unlink it if it is
-/// still the file that was scanned and has not been accessed since.
+/// still the file that was scanned and has not been used since.
 fn inspect_file(
     parent: impl AsFd,
     name: &OsStr,
     display_path: &Path,
     scanned: &Stat,
-    dry_run: bool,
-    now: SystemTime,
+    pass: &Pass,
     outcome: &mut ScanOutcome,
 ) -> bool {
-    let scanned_accessed = accessed(scanned);
-    if !is_stale(now, scanned_accessed, MAX_AGE) {
+    let scanned_used = (pass.last_used)(scanned);
+    if !pass.is_stale(scanned_used) {
         return false;
     }
 
-    if dry_run {
+    if pass.dry_run {
         outcome.candidates += 1;
         outcome.candidate_bytes = outcome.candidate_bytes.saturating_add(size(scanned));
         return true;
@@ -455,8 +493,7 @@ fn inspect_file(
     if !FileIdentity::from_stat(scanned).is_same_file(&FileIdentity::from_stat(&current)) {
         return false;
     }
-    let current_accessed = accessed(&current);
-    if current_accessed != scanned_accessed || !is_stale(now, current_accessed, MAX_AGE) {
+    if (pass.last_used)(&current) != scanned_used {
         return false;
     }
 
@@ -505,6 +542,11 @@ fn accessed(stat: &Stat) -> SystemTime {
 #[allow(clippy::unnecessary_cast)]
 fn modified(stat: &Stat) -> SystemTime {
     system_time(stat.st_mtime as i64, stat.st_mtime_nsec as u32)
+}
+
+#[allow(clippy::unnecessary_cast)]
+fn changed(stat: &Stat) -> SystemTime {
+    system_time(stat.st_ctime as i64, stat.st_ctime_nsec as u32)
 }
 
 fn system_time(secs: i64, nanos: u32) -> SystemTime {
@@ -592,9 +634,9 @@ mod tests {
         stale_file(&home.join(".tmp1234567"), old, old, b"seven");
         stale_file(&home.join("notes.tmp"), old, old, b"notes");
 
-        assert_eq!(clean_home_tempfiles(&home, true, now), 0);
+        assert_eq!(clean_home_tempfiles(&home, &Pass::tmp(true, now)), 0);
         assert!(home.join(".tmpAb12Cd").exists());
-        assert_eq!(clean_home_tempfiles(&home, false, now), 6);
+        assert_eq!(clean_home_tempfiles(&home, &Pass::tmp(false, now)), 6);
         assert!(!home.join(".tmpAb12Cd").exists());
         for kept in [".tmpWrit3s", ".tmp1234567", "notes.tmp"] {
             assert!(home.join(kept).exists(), "removed {kept}");
@@ -616,11 +658,36 @@ mod tests {
             b"stale by access time",
         );
 
-        let outcome = run_at(&root, false, now);
+        let outcome = run_at(&root, &Pass::tmp(false, now));
 
         assert!(!path.exists());
         assert_eq!(outcome.removed, 1);
         assert_eq!(outcome.freed_bytes, size);
+    }
+
+    #[test]
+    fn var_tmp_files_must_be_unread_unmodified_and_unmoved_for_three_days() {
+        let fixture = Fixture::new();
+        let root = fixture.root();
+        fs::create_dir(&root).unwrap();
+        // Only the clock can age a status-change time, so `now` moves instead.
+        let written = SystemTime::now();
+        let old = written - VAR_TMP_MAX_AGE * 2;
+        let day = Duration::from_secs(24 * 60 * 60);
+        let modified_later = root.join("modified-later");
+        let copied = root.join("copied-with-old-times");
+        stale_file(&modified_later, old, written + day * 2, b"in use");
+        stale_file(&copied, old, old, b"copied");
+
+        let early = run_at(&root, &Pass::var_tmp(false, written + day * 2, false));
+        assert_eq!(early.removed, 0);
+        let deep = run_at(&root, &Pass::var_tmp(true, written + day * 2, true));
+        assert_eq!(deep.candidates, 1, "a deep run waits one day");
+
+        let later = run_at(&root, &Pass::var_tmp(false, written + day * 4, false));
+        assert_eq!(later.removed, 1);
+        assert!(modified_later.exists());
+        assert!(!copied.exists());
     }
 
     #[test]
@@ -637,7 +704,7 @@ mod tests {
             b"recent by access time",
         );
 
-        let outcome = run_at(&root, false, now);
+        let outcome = run_at(&root, &Pass::tmp(false, now));
 
         assert!(path.exists());
         assert_eq!(outcome.removed, 0);
@@ -675,7 +742,7 @@ mod tests {
             b"remove",
         );
 
-        let outcome = run_at(&root, false, now);
+        let outcome = run_at(&root, &Pass::tmp(false, now));
 
         assert!(recent.exists());
         assert!(!stale.exists());
@@ -706,7 +773,7 @@ mod tests {
         set_times(&empty, old, old);
         set_times(&root, old, old);
 
-        let outcome = run_at(&root, false, now);
+        let outcome = run_at(&root, &Pass::tmp(false, now));
 
         assert!(root.is_dir(), "the selected root must never be removed");
         assert!(!empty.exists());
@@ -733,8 +800,8 @@ mod tests {
         set_times(&dry_root, old, old);
         set_times(&actual_root, old, old);
 
-        let dry_run = run_at(&dry_root, true, now);
-        let actual = run_at(&actual_root, false, now);
+        let dry_run = run_at(&dry_root, &Pass::tmp(true, now));
+        let actual = run_at(&actual_root, &Pass::tmp(false, now));
 
         assert!(dry_directory.is_dir());
         assert_eq!(dry_run.candidates, 0);
@@ -773,7 +840,7 @@ mod tests {
         set_times(&nested_recent, now - Duration::from_secs(60), old);
         set_times(&nested_parent, old, old);
 
-        let outcome = run_at(&root, false, now);
+        let outcome = run_at(&root, &Pass::tmp(false, now));
 
         assert!(recent_access.is_dir());
         assert!(recent_modification.is_dir());
@@ -803,7 +870,7 @@ mod tests {
         let old = now - MAX_AGE - Duration::from_secs(30);
         set_times(&directory, old, old);
 
-        let outcome = run_at(&root, false, now);
+        let outcome = run_at(&root, &Pass::tmp(false, now));
 
         assert!(directory.is_dir());
         assert!(recent.is_file());
@@ -838,7 +905,7 @@ mod tests {
         set_times(&empty, old, old);
         set_times(&root, old, old);
 
-        let outcome = run_at(&root, true, now);
+        let outcome = run_at(&root, &Pass::tmp(true, now));
 
         assert!(root.is_dir());
         assert!(empty.is_dir());
@@ -933,7 +1000,7 @@ mod tests {
             b"preview",
         );
 
-        let outcome = run_at(&root, true, now);
+        let outcome = run_at(&root, &Pass::tmp(true, now));
 
         assert!(path.exists());
         assert_eq!(outcome.candidates, 1);
@@ -951,7 +1018,7 @@ mod tests {
         let now = SystemTime::now();
         set_times(&path, now - MAX_AGE - Duration::from_secs(1), now);
 
-        let outcome = run_at(&root, true, now);
+        let outcome = run_at(&root, &Pass::tmp(true, now));
 
         assert_eq!(outcome.candidates, 1);
         assert_eq!(outcome.candidate_bytes, 0);
@@ -985,7 +1052,7 @@ mod tests {
         symlink(&outside_file, &file_link).unwrap();
         symlink(&outside_dir, &directory_link).unwrap();
 
-        run_at(&root, false, now);
+        run_at(&root, &Pass::tmp(false, now));
 
         assert!(file_link
             .symlink_metadata()
@@ -1018,7 +1085,14 @@ mod tests {
         set_times(&path, now - Duration::from_secs(60), now);
         let mut outcome = ScanOutcome::default();
 
-        inspect_file(&parent, name, &path, &scanned, false, now, &mut outcome);
+        inspect_file(
+            &parent,
+            name,
+            &path,
+            &scanned,
+            &Pass::tmp(false, now),
+            &mut outcome,
+        );
 
         assert!(path.exists());
         assert_eq!(outcome.removed, 0);
@@ -1033,7 +1107,7 @@ mod tests {
         let socket = root.join("socket");
         let _listener = UnixListener::bind(&socket).unwrap();
 
-        run_at(&root, false, SystemTime::now());
+        run_at(&root, &Pass::tmp(false, SystemTime::now()));
 
         assert!(socket.exists());
     }
@@ -1054,7 +1128,7 @@ mod tests {
         let root = fixture.root();
         symlink(&target, &root).unwrap();
 
-        let outcome = run_at(&root, false, now);
+        let outcome = run_at(&root, &Pass::tmp(false, now));
 
         assert!(outside.exists());
         assert_eq!(outcome.removed, 0);
@@ -1071,7 +1145,7 @@ mod tests {
             let expected_bytes = SIBLING_COUNT as u64 * STALE_FILE_BYTES
                 + expected_nested as u64 * NESTED_FILE_BYTES;
 
-            let dry_run = run_at(&root, true, now);
+            let dry_run = run_at(&root, &Pass::tmp(true, now));
             assert_eq!(dry_run.failures, 0, "dry run reported scan failures");
             assert_eq!(dry_run.candidates, expected_candidates);
             assert_eq!(dry_run.candidate_bytes, expected_bytes);
@@ -1085,7 +1159,7 @@ mod tests {
                 }
             }
 
-            let actual = run_at(&root, false, now);
+            let actual = run_at(&root, &Pass::tmp(false, now));
             assert_eq!(actual.failures, 0, "real run reported scan failures");
             assert_eq!(actual.candidates, expected_candidates);
             assert_eq!(actual.candidate_bytes, expected_bytes);

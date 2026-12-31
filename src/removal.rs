@@ -106,13 +106,22 @@ impl From<&Metadata> for FileStamp {
     }
 }
 
-/// Bytes in the tree below the directory `root`. A symlink counts as its own
+struct TreeUsage {
+    bytes: u64,
+    /// The latest modification of anything in the tree.
+    modified: SystemTime,
+}
+
+/// Measure the tree below the directory `root`. A symlink counts as its own
 /// length and is never followed, so the figure matches what removing the tree
 /// frees. With `lenient`, unreadable directories and entries are skipped
 /// instead of failing the walk. Iterative so a deep tree cannot overflow the
 /// stack.
-fn tree_bytes(root: &Path, lenient: bool) -> io::Result<u64> {
-    let mut total = 0u64;
+fn tree_usage(root: &Path, lenient: bool) -> io::Result<TreeUsage> {
+    let mut usage = TreeUsage {
+        bytes: 0,
+        modified: SystemTime::UNIX_EPOCH,
+    };
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let Some(entries) = tolerate(fs::read_dir(&dir), lenient)? else {
@@ -128,14 +137,15 @@ fn tree_bytes(root: &Path, lenient: bool) -> io::Result<u64> {
             let Some(metadata) = tolerate(entry.metadata(), lenient)? else {
                 continue;
             };
+            usage.modified = usage.modified.max(metadata.modified()?);
             if metadata.is_dir() {
                 stack.push(entry.path());
             } else {
-                total = total.saturating_add(metadata.len());
+                usage.bytes = usage.bytes.saturating_add(metadata.len());
             }
         }
     }
-    Ok(total)
+    Ok(usage)
 }
 
 fn tolerate<T>(result: io::Result<T>, lenient: bool) -> io::Result<Option<T>> {
@@ -146,11 +156,11 @@ fn tolerate<T>(result: io::Result<T>, lenient: bool) -> io::Result<Option<T>> {
     }
 }
 
-/// Size of `path` in bytes: the tree below a directory (see [`tree_bytes`]),
+/// Size of `path` in bytes: the tree below a directory (see [`tree_usage`]),
 /// else the length of the file or link itself. Unreadable entries count as 0.
 pub(crate) fn dir_size(path: &Path) -> u64 {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() => tree_bytes(path, true).unwrap_or(0),
+        Ok(metadata) if metadata.is_dir() => tree_usage(path, true).map_or(0, |usage| usage.bytes),
         Ok(metadata) => metadata.len(),
         Err(_) => 0,
     }
@@ -178,7 +188,7 @@ pub(crate) struct MeasuredContents {
 
 struct MeasuredEntry {
     path: PathBuf,
-    bytes: u64,
+    usage: TreeUsage,
     identity: FileIdentity,
 }
 
@@ -259,17 +269,25 @@ impl MeasuredContents {
                 continue;
             }
             let identity = FileIdentity::from_metadata(&metadata);
-            let size = if identity.kind == FileKind::Directory {
-                tree_bytes(&path, lenient)?
+            let modified = metadata.modified()?;
+            let usage = if identity.kind == FileKind::Directory {
+                let tree = tree_usage(&path, lenient)?;
+                TreeUsage {
+                    modified: tree.modified.max(modified),
+                    ..tree
+                }
             } else {
-                metadata.len()
+                TreeUsage {
+                    bytes: metadata.len(),
+                    modified,
+                }
             };
-            bytes = bytes.checked_add(size).ok_or_else(|| {
+            bytes = bytes.checked_add(usage.bytes).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "measured size overflow")
             })?;
             entries.push(MeasuredEntry {
                 path,
-                bytes: size,
+                usage,
                 identity,
             });
         }
@@ -285,6 +303,18 @@ impl MeasuredContents {
     /// Scan-time bytes, including link lengths (but not linked targets).
     pub(crate) fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// Leave out entries with anything modified less than `threshold` before
+    /// `now`. Returns their bytes.
+    pub(crate) fn keep_recent(&mut self, now: SystemTime, threshold: Duration) -> u64 {
+        let kept: u64 = self
+            .entries
+            .extract_if(.., |entry| !is_stale(now, entry.usage.modified, threshold))
+            .map(|entry| entry.usage.bytes)
+            .sum();
+        self.bytes -= kept;
+        kept
     }
 
     /// Remove matching entries only. Successful removals use recorded bytes
@@ -317,8 +347,10 @@ impl MeasuredContents {
                         && self.root_identity.is_at(&self.root)
                         && entry.identity.is_at(&entry.path)
                     {
-                        match tree_bytes(&entry.path, self.lenient) {
-                            Ok(remaining_bytes) => RemovalObservation::Partial { remaining_bytes },
+                        match tree_usage(&entry.path, self.lenient) {
+                            Ok(remaining) => RemovalObservation::Partial {
+                                remaining_bytes: remaining.bytes,
+                            },
                             Err(_) => RemovalObservation::Unknown,
                         }
                     } else {
@@ -331,7 +363,7 @@ impl MeasuredContents {
                 }
                 Err(_) => RemovalObservation::Unknown,
             };
-            freed = freed.saturating_add(credited_bytes(entry.bytes, observation));
+            freed = freed.saturating_add(credited_bytes(entry.usage.bytes, observation));
         }
         freed
     }

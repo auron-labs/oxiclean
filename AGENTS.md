@@ -46,9 +46,10 @@ OxiClean is a single-binary Rust 2021 Linux CLI for cleaning distro/package-mana
 
 ## Safety-Critical Behavior
 
-- Prefer `--dry-run` examples and tests; do not run real cleanup commands like `oxiclean --all`, `--dev`, `--deep`, `--trim`, or `--update` as verification unless explicitly requested.
+- Prefer `--dry-run` examples and tests; do not run real cleanup commands like `oxiclean --all`, `--full`, `--dev`, `--deep`, `--trim`, or `--update` as verification unless explicitly requested.
 - `--all` must not imply `--dev` or `--trim`; this invariant is encoded in `Selection::resolve` tests.
-- `--skip` is only valid with `--all` and only for operations where `Op::in_all()` (the clap value parser enforces it).
+- `--full` selects every operation except projects (which need `--projects-root`) and implies `--deep`, never `--yes`.
+- `--skip` is only valid with `--all`, for operations where `Op::in_all()`, or with `--full`; `Selection::resolve` enforces it.
 - `--json` declines every confirmation unless `--yes` is given (`output::confirm` returns false); `--deep` still gates deep steps.
 - JSON mode must print exactly one JSON object on stdout: no banner, colors, helper output, or prompts.
 - Quiet mode hides info/banner chatter but still prints action results; verbose mode restores helper output except JSON mode must own stdout.
@@ -65,7 +66,8 @@ Look here before writing a helper; each capability has one owner.
 | PATH lookup | `exec::resolve_user` / `exec::which` (user `PATH`), `exec::resolve_trusted` (trusted dirs); both use the `which` crate and require an executable file |
 | Trusted command exit status | `exec::status_trusted`; output via `exec::capture_trusted` (requires success) |
 | Privileged command, recorded escalator | `exec::elevated[_quiet]`, `exec::privilege()`; set once in `main` |
-| Age against a threshold | `removal::is_stale` |
+| Age against a threshold | `removal::is_stale`; leaving recently changed entries out of a removal, `MeasuredContents::keep_recent` |
+| A mise shim with no active tool version behind it | `exec::is_inactive_mise_shim` |
 | Directory-relative no-follow file operations (`openat`/`statat`/`unlinkat`) | rustix (`rustix::fs`), as `tmp.rs` and `update.rs` do |
 | Process-group kill, open flags | rustix (`kill_process_group`, `OFlags`), not hand-declared FFI or numeric flags |
 | File identity ("is this still the same inode") | `removal::FileIdentity`; with ctime/mode/uid, `removal::FileStamp` |

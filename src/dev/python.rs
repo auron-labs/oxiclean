@@ -29,8 +29,8 @@ pub(super) static PIP_CACHE: Tool = Tool {
 
 pub(super) static UV: Tool = Tool {
     name: "uv",
-    note: "safe",
-    redownload: false,
+    note: "re-download on next install",
+    redownload: true,
     busy: None,
     kind: Kind::OwnerOrRemove(
         || {

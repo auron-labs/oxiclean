@@ -71,6 +71,8 @@ enum Kind {
     Remove(Paths),
     /// The owner tool cleans; without it, delete the contents in place.
     OwnerOrRemove(Paths, Owner),
+    /// A Go build cache.
+    GoBuild(Paths),
     /// The owner tool cleans, so the row exists only while it is installed.
     Owner(Paths, Owner),
     /// Like `Owner`, but the roots hold more than the cache, so the row has no
@@ -130,6 +132,9 @@ struct Plan {
     /// Bytes the owner expects to reclaim, when it says; otherwise the roots
     /// are walked.
     reclaimable: Option<u64>,
+    /// Arguments that limit the owner command to `roots`, when it would
+    /// otherwise act on more.
+    targets: Vec<String>,
 }
 
 impl Owner {
@@ -140,9 +145,17 @@ impl Owner {
             .find(|program| exec::which(program))
     }
 
-    /// Run the owner for `c`, provided the roots `current` resolves to are
-    /// still the scanned ones. Returns the bytes freed.
-    fn run(&self, program: &str, c: &DevCache, ctx: &Ctx, current: Option<Vec<PathBuf>>) -> u64 {
+    /// Run the owner for `c` with `targets` appended to its arguments, provided
+    /// the roots `current` resolves to are still the scanned ones. Returns the
+    /// bytes freed.
+    fn run(
+        &self,
+        program: &str,
+        targets: &[String],
+        c: &DevCache,
+        ctx: &Ctx,
+        current: Option<Vec<PathBuf>>,
+    ) -> u64 {
         let root = c
             .roots
             .first()
@@ -157,9 +170,15 @@ impl Owner {
                 OwnerEnv::ParentOfRoot(key) => (key, root.parent().unwrap_or(root)),
             })
             .collect();
+        let args: Vec<&str> = self
+            .args
+            .iter()
+            .copied()
+            .chain(targets.iter().map(String::as_str))
+            .collect();
         let command = Invocation {
             program,
-            args: self.args,
+            args: &args,
         };
         scope::run_owner(&[c], ctx, current, &[command], &envs)
     }
@@ -189,6 +208,7 @@ impl Kind {
                 };
                 scope::scan_roots(ctx, tool, paths(), sizing)
             }
+            Kind::GoBuild(paths) => scope::scan_roots(ctx, tool, paths(), Sizing::Walk),
             Kind::Owner(paths, owner) => owner
                 .program()
                 .and_then(|_| scope::scan_roots(ctx, tool, paths(), Sizing::Walk)),
@@ -218,15 +238,19 @@ impl Kind {
         match self {
             Kind::Remove(_) => scope::clean_measured(c, ctx, |_, _| true),
             Kind::OwnerOrRemove(paths, owner) => match owner.program() {
-                Some(program) => owner.run(program, c, ctx, paths()),
+                Some(program) => owner.run(program, &[], c, ctx, paths()),
                 None => scope::clean_measured(c, ctx, |_, _| true),
             },
+            Kind::GoBuild(paths) => tools::clean_go_build(c, ctx, *paths),
             Kind::Owner(paths, owner) | Kind::Unsized { paths, owner, .. } => owner
                 .program()
-                .map_or(0, |program| owner.run(program, c, ctx, paths())),
+                .map_or(0, |program| owner.run(program, &[], c, ctx, paths())),
             Kind::Planned(planned) => planned.owner.program().map_or(0, |program| {
-                let current = (planned.plan)().map(|plan| plan.roots);
-                planned.owner.run(program, c, ctx, current)
+                let (current, targets) = match (planned.plan)() {
+                    Some(plan) => (Some(plan.roots), plan.targets),
+                    None => (None, Vec::new()),
+                };
+                planned.owner.run(program, &targets, c, ctx, current)
             }),
             Kind::Superseded(_) => node::clean_superseded(c, ctx),
             Kind::Pnpm => node::clean_pnpm(c, ctx),
@@ -249,6 +273,7 @@ impl Kind {
         Some(match self {
             Kind::Remove(paths)
             | Kind::OwnerOrRemove(paths, _)
+            | Kind::GoBuild(paths)
             | Kind::Owner(paths, _)
             | Kind::Superseded(paths)
             | Kind::Unsized { paths, .. } => paths().unwrap_or_default(),
@@ -354,6 +379,8 @@ static TOOLS: &[&Tool] = &[
     &rustup::TOOLCHAINS,
     &tools::GO,
     &tools::GO_BUILD,
+    &tools::GO_BUILD_DEFAULT,
+    &tools::GOLANGCI_LINT,
     &tools::GEM,
     &tools::COMPOSER,
     &tools::GRADLE_BUILD_CACHE,

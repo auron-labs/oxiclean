@@ -346,6 +346,22 @@ pub(crate) fn which(cmd: &str) -> bool {
     resolve_user(cmd).is_some()
 }
 
+/// Whether `cmd` is a mise shim that no active tool version backs. mise keeps
+/// a shim for every command any installed version provides, so the shim alone
+/// does not mean the tool is installed: running it only prints an error.
+pub(crate) fn is_inactive_mise_shim(cmd: &str) -> bool {
+    let Some(target) = resolve_user(cmd).and_then(|path| path.canonicalize().ok()) else {
+        return false;
+    };
+    if target.file_name() != Some(OsStr::new("mise")) {
+        return false;
+    }
+    target
+        .to_str()
+        .and_then(|mise| run_user_command(mise, &["which", cmd], PROBE_TIMEOUT, &[]))
+        .is_some_and(|output| !output.success)
+}
+
 /// Parse a command which reports exactly one filesystem path on stdout.
 pub(crate) fn parse_single_path(output: &str) -> Option<PathBuf> {
     let mut lines = output

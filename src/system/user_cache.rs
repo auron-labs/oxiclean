@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
 use colored::Colorize;
 
@@ -48,6 +49,12 @@ const RELOCATED_PROTECTED_ENV: &[&str] = &[
     "CODEX_SQLITE_HOME",
 ];
 
+/// Build trees and unfinished downloads also live in the cache directory, so an
+/// entry is only disposable once nothing in it has changed for this long.
+const MIN_IDLE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+/// The same under `--deep`.
+const DEEP_MIN_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+
 /// Top-level cache entries the wipe must leave alone.
 struct Protected {
     names: Vec<String>,
@@ -85,13 +92,22 @@ pub(crate) fn user_cache(opts: RunOptions, helpers: &[AurHelper], aur_running: b
             under: &[],
         })
     };
-    let (manifest, skipped) = match scan_cache(&cache, &protected.names, &mut browser_running) {
+    let (mut manifest, skipped) = match scan_cache(&cache, &protected.names, &mut browser_running) {
         Ok(scan) => scan,
         Err(error) => {
             output::error(&format!("Cannot read {}: {error}", cache.display()));
             return 0;
         }
     };
+    let min_idle = if opts.deep { DEEP_MIN_IDLE } else { MIN_IDLE };
+    let recent = manifest.keep_recent(SystemTime::now(), min_idle);
+    if recent > 0 {
+        output::skip(&format!(
+            "Kept {} changed in the last {} hours",
+            output::format_size(recent),
+            min_idle.as_secs() / 3600
+        ));
+    }
 
     // Only announce the skip when a dev-tool cache was actually spared, and
     // point the user at the flag that *can* clean it. Model caches are kept
@@ -118,6 +134,9 @@ pub(crate) fn user_cache(opts: RunOptions, helpers: &[AurHelper], aur_running: b
         output::skip("AUR helper cache skipped — clean it with --aur");
     }
 
+    if recent > 0 && manifest.bytes() == 0 {
+        return 0;
+    }
     remove_cache(manifest, opts.dry_run, &mut browser_running)
 }
 
@@ -426,6 +445,28 @@ mod tests {
 
         assert_eq!(freed, 10);
         assert!(!cache.join("disposable").exists());
+    }
+
+    #[test]
+    fn test_entry_with_a_recent_change_anywhere_inside_is_kept_whole() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        write(cache.join("build/deps/lib"), 10);
+        write(cache.join("build/deps/out"), 20);
+        write(cache.join("idle/data"), 5);
+        let now = SystemTime::now() + MIN_IDLE * 2;
+        fs::File::open(cache.join("build/deps/out"))
+            .unwrap()
+            .set_modified(now - MIN_IDLE / 2)
+            .unwrap();
+
+        let mut idle = |_: &[&str]| Some(false);
+        let (mut manifest, _) = scan_cache(cache, &[], &mut idle).unwrap();
+        assert_eq!(manifest.keep_recent(now, MIN_IDLE), 30);
+        assert_eq!(remove_cache(manifest, false, &mut idle), 5);
+
+        assert!(cache.join("build/deps/lib").exists());
+        assert!(!cache.join("idle").exists());
     }
 
     fn browser_cache() -> tempfile::TempDir {

@@ -125,8 +125,8 @@ pub(crate) struct RunOptions {
     /// `--yes`. Declined prompts are the default everywhere else, including
     /// `--json`, which never reads stdin.
     pub(crate) yes: bool,
-    /// The operation was named by its own flag rather than only by `--all`.
-    /// A missing tool is reported then and stays silent under `--all`.
+    /// The operation was named by its own flag rather than only by `--all` or
+    /// `--full`. A missing tool is reported then and stays silent otherwise.
     pub(crate) explicit: bool,
 }
 
@@ -157,6 +157,7 @@ pub(crate) struct RunOptions {
         "oxiclean --all --dev --dry-run",
         help = "Preview everything including dev caches"
     ),
+    example("oxiclean --full --dry-run", help = "Preview the deepest clean"),
     example(
         "oxiclean --generate-completion bash > ~/.local/share/bash-completion/completions/oxiclean",
         help = "Install bash completions"
@@ -203,8 +204,8 @@ pub(crate) struct Cli {
     #[usage(short = 'C', long)]
     pub(crate) coredumps: bool,
 
-    /// Clean stale files and empty directories in /tmp, plus orphaned
-    /// ~/.tmpXXXXXX temporary files (24 hours)
+    /// Clean stale files and empty directories in /tmp (24 hours) and
+    /// /var/tmp (3 days), plus orphaned ~/.tmpXXXXXX temporary files
     #[usage(long)]
     pub(crate) tmp: bool,
 
@@ -230,8 +231,13 @@ pub(crate) struct Cli {
     #[usage(short = 'A', long)]
     pub(crate) all: bool,
 
-    /// Skip specific operations when using --all (comma-separated). Only
-    /// meaningful together with --all; using it otherwise is an error.
+    /// Run every operation in deep mode: --all, --dev, --docker, --trim and
+    /// --deep. Add --projects-root DIR to include project artifacts.
+    #[usage(short = 'F', long)]
+    pub(crate) full: bool,
+
+    /// Skip specific operations when using --all or --full (comma-separated).
+    /// dev, docker and trim can only be skipped from --full.
     #[usage(
         long,
         value_name = "OPS",
@@ -246,7 +252,10 @@ pub(crate) struct Cli {
             "journal",
             "trash",
             "coredumps",
-            "tmp"
+            "tmp",
+            "dev",
+            "docker",
+            "trim"
         )
     )]
     pub(crate) skip: Vec<Op>,
@@ -319,7 +328,7 @@ impl Cli {
     pub(crate) fn run_options(&self) -> RunOptions {
         RunOptions {
             dry_run: self.dry_run,
-            deep: self.deep,
+            deep: self.deep || self.full,
             yes: self.yes,
             explicit: false,
         }
@@ -358,8 +367,9 @@ pub(crate) struct Selected {
 /// so it is held as that directory and runs after every other operation, which
 /// is also where it sorts.
 ///
-/// Two invariants are unit-tested: `--all` never selects an operation that is
-/// not [`Op::in_all`], and `--skip` only subtracts.
+/// Three invariants are unit-tested: `--all` never selects an operation that is
+/// not [`Op::in_all`], `--full` selects every operation that needs no further
+/// argument, and `--skip` only subtracts.
 #[derive(Debug)]
 pub(crate) struct Selection {
     ops: Vec<Selected>,
@@ -367,18 +377,25 @@ pub(crate) struct Selection {
 }
 
 impl Selection {
-    /// `--skip` without `--all` is the one usage error left to this layer, so
-    /// it reaches `--json` callers as a JSON error object like the rest.
+    /// Misplaced `--skip` values are the usage errors left to this layer, so
+    /// they reach `--json` callers as a JSON error object like the rest.
     pub(crate) fn resolve(cli: &Cli) -> Result<Selection, String> {
-        if !cli.skip.is_empty() && !cli.all {
-            return Err("--skip only works together with --all".to_string());
+        if !cli.skip.is_empty() && !cli.all && !cli.full {
+            return Err("--skip only works together with --all or --full".to_string());
+        }
+        if let Some(op) = cli.skip.iter().find(|op| !cli.full && !op.in_all()) {
+            return Err(format!(
+                "--skip {} only works together with --full",
+                op.name()
+            ));
         }
         let ops = Op::ALL
             .iter()
             .filter(|&&op| op != Op::Projects)
             .filter_map(|&op| {
                 let explicit = cli.requested(op);
-                let selected = (explicit || (cli.all && op.in_all())) && !cli.skip.contains(&op);
+                let selected =
+                    (explicit || cli.full || (cli.all && op.in_all())) && !cli.skip.contains(&op);
                 selected.then_some(Selected { op, explicit })
             })
             .collect();
@@ -460,6 +477,31 @@ mod tests {
     }
 
     #[test]
+    fn test_full_selects_every_operation_in_deep_mode() {
+        let cli = parse(&["oxiclean", "--full"]);
+        assert!(cli.run_options().deep);
+        assert!(!cli.run_options().yes, "prompts still apply");
+
+        let selection = Selection::resolve(&cli).unwrap();
+        let every: Vec<Op> = Op::ALL
+            .into_iter()
+            .filter(|&op| op != Op::Projects)
+            .collect();
+        assert_eq!(ops(&selection), every);
+        assert!(selection.ops().iter().all(|s| !s.explicit));
+
+        let selection = resolve(&["oxiclean", "--full", "--projects-root", "/tmp"]);
+        assert!(selection.contains(Op::Projects));
+
+        let selection = resolve(&["oxiclean", "--full", "--skip", "docker,trim,cache"]);
+        let kept: Vec<Op> = every
+            .into_iter()
+            .filter(|op| !matches!(op, Op::Docker | Op::Trim | Op::Cache))
+            .collect();
+        assert_eq!(ops(&selection), kept);
+    }
+
+    #[test]
     fn test_opt_in_operations_run_only_when_named() {
         let selection = resolve(&["oxiclean", "--dev", "--trim"]);
         assert_eq!(ops(&selection), [Op::Dev, Op::Trim]);
@@ -517,10 +559,14 @@ mod tests {
     #[test]
     fn test_skip_accepts_only_operations_that_all_enables() {
         for op in Op::ALL {
+            if op == Op::Projects {
+                continue;
+            }
             let name = op.name();
-            let accepted = !rejects(&["oxiclean", "--all", "--skip", name.as_str()]);
-            assert_eq!(accepted, op.in_all(), "{op:?}");
+            let cli = parse(&["oxiclean", "--all", "--skip", name.as_str()]);
+            assert_eq!(Selection::resolve(&cli).is_ok(), op.in_all(), "{op:?}");
         }
+        assert!(rejects(&["oxiclean", "--full", "--skip", "projects"]));
         assert!(rejects(&["oxiclean", "--all", "--skip", "bogus"]));
     }
 

@@ -101,7 +101,7 @@ pub(super) fn yarn_classic_paths() -> Option<PathBuf> {
     if let Some(path) = roots::env_path("YARN_CACHE_FOLDER") {
         return Some(path);
     }
-    if !exec::which("yarn") {
+    if !exec::which("yarn") || exec::is_inactive_mise_shim("yarn") {
         return roots::xdg_cache_join("yarn");
     }
 
@@ -305,10 +305,13 @@ pub(super) static COREPACK: Tool = Tool {
     ),
 };
 
-/// The first `pnpm` on `PATH` and every mise-installed one, each with its own
-/// store.
+/// The first working `pnpm` on `PATH` and every mise-installed one, each with
+/// its own store.
 fn pnpm_binaries() -> Vec<PathBuf> {
-    let mut binaries: Vec<PathBuf> = exec::resolve_user("pnpm").into_iter().collect();
+    let mut binaries: Vec<PathBuf> = exec::resolve_user("pnpm")
+        .filter(|_| !exec::is_inactive_mise_shim("pnpm"))
+        .into_iter()
+        .collect();
 
     let mise_data = roots::env_path("MISE_DATA_DIR").or_else(|| roots::xdg_data_join("mise"));
     if let Some(installs) = mise_data.map(|path| path.join("installs/pnpm")) {
@@ -445,6 +448,7 @@ fn parse_aube_prune_plan(output: &str) -> Option<Plan> {
     Some(Plan {
         roots,
         reclaimable: Some(plan.get("reclaimableBytesUpperBound")?.as_u64()?),
+        targets: Vec::new(),
     })
 }
 

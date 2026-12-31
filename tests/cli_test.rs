@@ -178,13 +178,15 @@ fn test_no_operation_exits_one_with_a_hint() {
     assert!(stdout.contains("--all"), "{stdout}");
 }
 
-/// A HOME with a cache file and a trashed file, and the paths of both.
+/// A HOME with a long unused cache file and a trashed file, and the paths of
+/// both.
 fn cache_and_trash_fixture(root: &Path) -> [PathBuf; 2] {
     let cache_file = root.join("home/.cache/app/data");
     let trash_file = root.join("home/.local/share/Trash/files/old");
     for file in [&cache_file, &trash_file] {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, b"fixture").unwrap();
+        make_old(&[file, file.parent().unwrap()]);
     }
     [cache_file, trash_file]
 }
@@ -245,6 +247,24 @@ fn test_all_dry_run_leaves_out_dev_and_trim_and_reports_deep() {
         assert!(operations.contains_key("cache") && operations.contains_key("trash"));
         assert!(!operations.contains_key("dev") && !operations.contains_key("trim"));
     }
+}
+
+#[test]
+fn test_full_dry_run_covers_every_operation_in_deep_mode() {
+    let root = temp_root();
+    let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
+        .args(["--full", "--skip", "trash", "--dry-run", "--json"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["deep"], true);
+    let operations = report["operations"].as_object().unwrap();
+    for name in ["cache", "tmp", "dev", "docker", "trim"] {
+        assert!(operations.contains_key(name), "missing {name}");
+    }
+    assert!(!operations.contains_key("trash") && !operations.contains_key("projects"));
 }
 
 #[test]
@@ -418,7 +438,7 @@ fn fake_mise(root: &Path) -> PathBuf {
     fake_tool(
         root,
         "mise",
-        "#!/bin/sh\n[ \"$*\" = 'ls --prunable --json' ] && { printf '%s' \"${MISE_FAKE_PRUNABLE:-}\"; exit 0; }\nprintf '%s\\n' \"$*\" >> \"$MISE_LOG\"\ncase \"$*\" in 'prune --tools') /bin/rm -rf \"$MISE_FAKE_PRUNE_DIR\"; exit 0 ;; 'cache path') ;; *) exit 8 ;; esac\n[ \"${MISE_FAKE_FAIL:-0}\" = 1 ] && exit 7\nprintf '%s' \"$MISE_FAKE_OUTPUT\"\n",
+        "#!/bin/sh\n[ \"$*\" = 'ls --prunable --json' ] && { printf '%s' \"${MISE_FAKE_PRUNABLE:-}\"; exit 0; }\nprintf '%s\\n' \"$*\" >> \"$MISE_LOG\"\ncase \"$*\" in 'prune --tools zig') /bin/rm -rf \"$MISE_FAKE_PRUNE_DIR\"; exit 0 ;; 'cache path') ;; *) exit 8 ;; esac\n[ \"${MISE_FAKE_FAIL:-0}\" = 1 ] && exit 7\nprintf '%s' \"$MISE_FAKE_OUTPUT\"\n",
     )
 }
 
@@ -743,8 +763,15 @@ fn test_mise_unused_versions_are_pruned_by_mise_outside_dry_run() {
     let unused = root.join("home/.local/share/mise/installs/zig/0.16.0");
     fs::create_dir_all(&unused).unwrap();
     fs::write(unused.join("zig"), b"fixture").unwrap();
+    let cargo_bin = root.join("home/.cargo/bin");
+    let linked = root.join("home/.local/share/mise/installs/rust/1.95.0");
+    fs::create_dir_all(&cargo_bin).unwrap();
+    fs::create_dir_all(linked.parent().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&cargo_bin, &linked).unwrap();
     let prunable = format!(
-        r#"{{"zig":[{{"version":"0.16.0","install_path":"{}","installed":true,"active":false}}]}}"#,
+        r#"{{"rust":[{{"version":"1.95.0","install_path":"{}","installed":true,"active":false}}],
+            "zig":[{{"version":"0.16.0","install_path":"{}","installed":true,"active":false}}]}}"#,
+        linked.display(),
         unused.display()
     );
     let bin = fake_mise(&root);
@@ -769,7 +796,7 @@ fn test_mise_unused_versions_are_pruned_by_mise_outside_dry_run() {
     assert!(fs::read_to_string(root.join("mise.log"))
         .unwrap()
         .lines()
-        .any(|line| line == "prune --tools"));
+        .any(|line| line == "prune --tools zig"));
 }
 
 #[test]
@@ -942,6 +969,7 @@ fn test_yarn_overrides_are_scoped_and_protected_from_generic_cache_cleanup() {
     ] {
         fs::create_dir_all(entry.parent().unwrap()).unwrap();
         fs::write(entry, b"fixture").unwrap();
+        make_old(&[entry, entry.parent().unwrap()]);
     }
 
     let protected = logged_command(&root, &empty_path, "yarn")
@@ -967,6 +995,7 @@ fn test_yarn_overrides_are_scoped_and_protected_from_generic_cache_cleanup() {
     let later_disposable = cache.join("later-disposable/package");
     fs::create_dir_all(later_disposable.parent().unwrap()).unwrap();
     fs::write(&later_disposable, b"fixture").unwrap();
+    make_old(&[&later_disposable, later_disposable.parent().unwrap()]);
     let no_yarn = logged_command(&root, &empty_path, "yarn")
         .args(["--cache", "--yes"])
         .output()
@@ -1017,6 +1046,7 @@ fn test_yarn_classic_probe_is_generation_aware_and_fail_closed() {
         for entry in [&probed_entry, &xdg_entry, &disposable] {
             fs::create_dir_all(entry.parent().unwrap()).unwrap();
             fs::write(entry, b"fixture").unwrap();
+            make_old(&[entry, entry.parent().unwrap()]);
         }
         let output_value = cache_output.replace("{cache}", &probed.to_string_lossy());
 
@@ -1073,6 +1103,36 @@ fn test_yarn_classic_probe_is_generation_aware_and_fail_closed() {
         } else {
             assert_eq!(calls, "--version\ncache dir\n", "{label}");
         }
+    }
+}
+
+#[test]
+fn test_yarn_shim_without_an_active_version_does_not_block_cache_cleanup() {
+    for (active, cleaned) in [(false, true), (true, false)] {
+        let root = temp_root();
+        let which = if active { "exit 0" } else { "exit 1" };
+        let bin = fake_tool(
+            &root,
+            "mise",
+            &format!("#!/bin/sh\n[ \"$*\" = 'which yarn' ] && {which}\nexit 1\n"),
+        );
+        std::os::unix::fs::symlink(bin.join("mise"), bin.join("yarn")).unwrap();
+        let yarn = root.join("home/.cache/yarn/package");
+        let disposable = root.join("home/.cache/disposable/package");
+        for entry in [&yarn, &disposable] {
+            fs::create_dir_all(entry.parent().unwrap()).unwrap();
+            fs::write(entry, b"fixture").unwrap();
+            make_old(&[entry, entry.parent().unwrap()]);
+        }
+
+        let output = isolated_command(&root, &bin, NO_ENVS)
+            .args(["--cache", "--yes"])
+            .output()
+            .unwrap();
+
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(!disposable.exists(), cleaned, "active: {active}");
+        assert!(yarn.exists(), "active: {active}");
     }
 }
 
@@ -1357,6 +1417,7 @@ fn test_cache_keeps_default_and_relocated_dev_cache_data() {
     ] {
         fs::create_dir_all(entry.parent().unwrap()).unwrap();
         fs::write(entry, b"fixture").unwrap();
+        make_old(&[entry, entry.parent().unwrap()]);
     }
     let empty_path = root.join("empty-bin");
     fs::create_dir_all(&empty_path).unwrap();
@@ -1520,7 +1581,11 @@ fn assert_usage_error(args: &[&str], message: &str) {
 fn test_skip_without_all_errors() {
     assert_usage_error(
         &["--cache", "--skip", "packages", "--dry-run"],
-        "--skip only works together with --all",
+        "--skip only works together with --all or --full",
+    );
+    assert_usage_error(
+        &["--all", "--skip", "docker", "--dry-run"],
+        "--skip docker only works together with --full",
     );
 }
 

@@ -39,22 +39,26 @@ Source installs can be rebuilt with `cargo install --path . --locked --force`.
 ```sh
 oxiclean --all --dry-run
 oxiclean --dev --dry-run
+oxiclean --full --dry-run
 oxiclean --projects-root "$HOME/Code" --projects-min-age 14 --dry-run
 ```
 
 Review the selected paths and actions before removing `--dry-run`. `--all`
 selects system cleanup; project artifacts, development caches, Docker, TRIM,
 and OpenCode conversation maintenance require their own explicit selection.
+`--full` selects everything `--all` does plus development caches, Docker and
+TRIM, all in `--deep` mode. Add `--projects-root DIR` to include project
+artifacts. The usual confirmation prompts still apply.
 
 ## Choose what to clean
 
 | Selection | Scope |
 | --- | --- |
-| `--cache` | User cache, with protected and tool-specific roots excluded |
+| `--cache` | User cache entries unchanged for 3 days (24 hours with `--deep`), with protected and tool-specific roots excluded |
 | `--packages`, `--orphans`, `--aur` | Detected package-manager cache, orphan packages, or Arch helper cache |
 | `--flatpak`, `--snap` | Unused Flatpak runtimes/cache or disabled Snap revisions/cache |
 | `--journal`, `--trash`, `--coredumps` | Journal retention, user trash, or saved crash reports |
-| `--tmp` | Native cleanup of stale files and empty directories in `/tmp`, plus orphaned `~/.tmpXXXXXX` temporary files (24-hour threshold) |
+| `--tmp` | Native cleanup of stale files and empty directories in `/tmp` and orphaned `~/.tmpXXXXXX` temporary files (24-hour threshold), and in `/var/tmp` (3-day threshold, 24 hours with `--deep`) |
 | `--dev` | Guarded development-tool caches; expensive downloads require `--deep` |
 | `--projects-root DIR` | Rebuildable project artifacts older than 7 whole days by default, or in clean Git worktrees already merged into the default branch; idle, clean, merged linked worktrees are removed whole |
 | `--docker` | Stopped containers, unused networks, dangling images and unused images created more than 30 days ago (every unused image with `--deep`), build cache, and all unused volumes including named volumes and their data |
@@ -83,8 +87,9 @@ oxiclean --docker --dry-run
 oxiclean --all --dry-run --json
 ```
 
-`--skip` requires `--all`. Accepted names are `cache`, `packages`, `orphans`,
-`aur`, `flatpak`, `snap`, `journal`, `trash`, `coredumps`, and `tmp`.
+`--skip` requires `--all` or `--full`. Accepted names are `cache`, `packages`,
+`orphans`, `aur`, `flatpak`, `snap`, `journal`, `trash`, `coredumps`, and `tmp`,
+plus `dev`, `docker` and `trim` with `--full`.
 `--deep` permits more aggressive cleanup and redownload costs; `--yes` skips
 ordinary confirmation prompts. Neither should be added to an unattended command
 until you understand the selected actions.
@@ -96,14 +101,16 @@ roots before direct deletion. It protects installed Cargo binaries, Poetry
 virtual environments, model weights, and other persistent state. pnpm store
 maintenance uses `pnpm store prune` rather than deleting the store directory,
 and aube uses `aube store prune`. Tool versions no mise config selects are
-removed with `mise prune --tools`. Superseded Codex daemon, T3 runtime, local T3
-builds (`t3code-local/build-*`), and Claude Code releases are removed when nothing runs from them and the tool no
+removed with `mise prune --tools`, except tools whose install is a link to files
+another installer owns, such as Rust toolchains. Superseded Codex daemon, T3 runtime, local T3
+builds (`~/.t3code/builds`), and Claude Code releases are removed when nothing runs from them and the tool no
 longer points at them. OpenCode undo snapshots are removed once their project
 directory is gone or after 30 days without a new snapshot. Older cached versions
 of a package in the bun install cache are removed while bun is not running,
 keeping the newest version of each package; `--deep` clears the whole cache.
 The Go build cache (`GOCACHE`) is cleared with `go clean -cache` while no `go`
-process is running.
+process is running; otherwise only entries unused for 24 hours are removed. When
+`GOCACHE` is set, the default `~/.cache/go-build` is cleaned the same way.
 With `--deep`, pinned Rust toolchains (`1.95.0`, `1.95`) that are not the
 default, an override, or selected for the current directory are removed with
 `rustup toolchain uninstall`; `stable`, `beta` and `nightly` toolchains are

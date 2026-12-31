@@ -5,7 +5,7 @@
 
 use std::ffi::{OsStr, OsString};
 use std::fs::{File, Metadata, OpenOptions};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use super::agents::codex_home;
@@ -25,8 +25,8 @@ pub(super) struct ReleaseLayout {
     keep_set: fn(root: &Path, releases: &Path) -> Option<Vec<OsString>>,
     /// Whether a directory entry is a complete release.
     is_release: fn(&Path, &Metadata) -> bool,
-    /// Codex serialises installs through `install.lock`; the row holds it from
-    /// scan to cleanup.
+    /// The installer serialises itself through `install.lock`; the row holds it
+    /// from scan to cleanup.
     install_lock: bool,
 }
 
@@ -63,13 +63,11 @@ static T3_RUNTIME_LAYOUT: ReleaseLayout = ReleaseLayout {
 };
 
 static T3_LOCAL_BUILDS_LAYOUT: ReleaseLayout = ReleaseLayout {
-    // The builds sit directly in `<xdg data home>/t3code-local`, so the data
-    // home is the root and `t3code-local` the release directory.
-    root: || roots::xdg_data_join(""),
-    releases_dir: "t3code-local",
+    root: || tool_home("T3CODE_LOCAL_PREFIX", ".t3code"),
+    releases_dir: "builds",
     keep_set: t3_local_builds_keep_set,
     is_release: is_t3_local_build,
-    install_lock: false,
+    install_lock: true,
 };
 
 static CLAUDE_LAYOUT: ReleaseLayout = ReleaseLayout {
@@ -138,11 +136,8 @@ fn release_pointer(releases: &Path, path: PathBuf) -> Option<OsString> {
 
 fn codex_daemon_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> {
     let current = root.join("current");
-    if !std::fs::symlink_metadata(&current)
-        .ok()?
-        .file_type()
-        .is_symlink()
-    {
+    let current_link = std::fs::symlink_metadata(&current).ok()?;
+    if !current_link.file_type().is_symlink() {
         return None;
     }
     let mut keep = vec![release_pointer(
@@ -158,7 +153,9 @@ fn codex_daemon_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> 
 
     match std::fs::read_to_string(root.join("selection-history")) {
         Ok(contents) => {
-            for line in contents.lines() {
+            let mut lines: Vec<&str> = contents.lines().collect();
+            lines.pop_if(|line| is_stamp_of(line, &current_link));
+            for line in lines {
                 if line.is_empty() {
                     return None;
                 }
@@ -171,6 +168,14 @@ fn codex_daemon_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> 
     keep.sort();
     keep.dedup();
     Some(keep)
+}
+
+/// Codex may end its selection history with the device, inode and timestamp of
+/// the `current` link the history was written for. A stamp of any other link
+/// means the history is out of date.
+fn is_stamp_of(line: &str, link: &Metadata) -> bool {
+    line.strip_prefix(&format!("{} {} ", link.dev(), link.ino()))
+        .is_some_and(|seconds| seconds.parse::<i64>().is_ok())
 }
 
 fn is_codex_release(path: &Path, metadata: &Metadata) -> bool {
@@ -219,42 +224,43 @@ fn is_t3_runtime_version(path: &Path, metadata: &Metadata) -> bool {
         && is_plain_file(&path.join(".install-complete"))
 }
 
+/// A finished build, named `<date>-<time>-<commit>`; the installer stages one
+/// as `<name>.partial`.
 fn is_t3_local_build(path: &Path, metadata: &Metadata) -> bool {
+    let digits =
+        |part: &str, len| part.len() == len && part.bytes().all(|byte| byte.is_ascii_digit());
     metadata.is_dir()
-        && !metadata.file_type().is_symlink()
         && path
             .file_name()
-            .is_some_and(|name| name.as_encoded_bytes().starts_with(b"build-"))
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| match *name.splitn(3, '-').collect::<Vec<_>>() {
+                [date, time, commit] => {
+                    digits(date, 8) && digits(time, 6) && !commit.ends_with(".partial")
+                }
+                _ => false,
+            })
         && is_plain_file(&path.join("bin.mjs"))
 }
 
-/// Locally built T3 trees live in `t3code-local/build-*` and nothing prunes
-/// them. `current` selects the active build, whose `previous-current` link
-/// names the build to roll back to; the newest build may be an install not yet
-/// switched to.
-fn t3_local_builds_keep_set(_root: &Path, releases: &Path) -> Option<Vec<OsString>> {
-    let current = std::fs::read_link(releases.join("current")).ok()?;
-    let mut keep = vec![release_pointer(releases, current.clone())?];
-
-    match std::fs::read_link(current.join("previous-current")) {
-        Ok(target) => keep.push(release_pointer(releases, target)?),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(_) => return None,
-    }
-
-    let mut newest: Option<(std::time::SystemTime, OsString)> = None;
+/// `current` selects the active build. The one before it stays for rolling
+/// back, and the newest one in case `current` was itself rolled back. Build
+/// names start with their timestamp, so they sort by age.
+fn t3_local_builds_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> {
+    let current = release_pointer(releases, std::fs::read_link(root.join("current")).ok()?)?;
+    let mut builds = Vec::new();
     for entry in std::fs::read_dir(releases).ok()? {
         let entry = entry.ok()?;
         let metadata = std::fs::symlink_metadata(entry.path()).ok()?;
-        if !is_t3_local_build(&entry.path(), &metadata) {
-            continue;
-        }
-        let modified = metadata.modified().ok()?;
-        if newest.as_ref().is_none_or(|(time, _)| modified > *time) {
-            newest = Some((modified, entry.file_name()));
+        if is_t3_local_build(&entry.path(), &metadata) {
+            builds.push(entry.file_name());
         }
     }
-    keep.extend(newest.map(|(_, name)| name));
+    let previous = builds.iter().filter(|name| **name < current).max().cloned();
+    let newest = builds.into_iter().max();
+    let mut keep: Vec<_> = [Some(current), previous, newest]
+        .into_iter()
+        .flatten()
+        .collect();
     keep.sort();
     keep.dedup();
     Some(keep)
@@ -590,6 +596,28 @@ mod tests {
     }
 
     #[test]
+    fn codex_daemon_history_may_end_with_a_stamp_of_the_current_link() {
+        let fixture = CodexDaemon::new();
+        let link = fs::symlink_metadata(fixture.root.join("current")).unwrap();
+        let history = |inode: u64| {
+            fs::write(
+                fixture.root.join("selection-history"),
+                format!("r4\nr2\n{} {inode} {}\n", link.dev(), link.mtime()),
+            )
+            .unwrap();
+        };
+
+        history(link.ino() + 1);
+        assert!(fixture.scan().is_none(), "accepted a stale stamp");
+
+        history(link.ino());
+        let mut cache = fixture.scan().expect("r1 is eligible");
+        assert_eq!(crate::dev::clean_row(&mut cache, &fixture.ctx), 1);
+        assert!(!fixture.releases.join("r1").exists());
+        assert!(fixture.releases.join("r2").exists());
+    }
+
+    #[test]
     fn codex_daemon_running_candidate_is_not_selected() {
         let fixture = CodexDaemon::new();
         fs::write(fixture.releases.join("r1/busy"), b"").unwrap();
@@ -717,38 +745,25 @@ mod tests {
     }
 
     #[test]
-    fn t3_local_builds_keep_current_rollback_and_newest() {
+    fn t3_local_builds_keep_current_previous_and_newest() {
         let base = tempfile::tempdir().unwrap();
         let ctx = ctx_in(&base);
-        let root = base.path().join("share");
-        let builds = root.join("t3code-local");
-        let day = Duration::from_secs(24 * 60 * 60);
-        let now = SystemTime::now();
-        let ages = [
-            ("build-a", 5),
-            ("build-b", 4),
-            ("build-c", 3),
-            ("build-d", 2),
+        let root = base.path().canonicalize().unwrap().join(".t3code");
+        let builds = root.join("builds");
+        let [oldest, previous, current, newest, partial, unrelated] = [
+            "20261201-090000-aaaaaaaaaaa",
+            "20261202-090000-bbbbbbbbbbb-dirty",
+            "20261203-090000-ccccccccccc",
+            "20261204-090000-ddddddddddd",
+            "20261130-090000-eeeeeeeeeee.partial",
+            "notes",
         ];
-        for (name, _) in ages {
+        for name in [oldest, previous, current, newest, partial, unrelated] {
             fs::create_dir_all(builds.join(name)).unwrap();
             fs::write(builds.join(name).join("bin.mjs"), b"x").unwrap();
         }
-        fs::create_dir_all(builds.join("build-incomplete")).unwrap();
-        let builds = builds.canonicalize().unwrap();
-        symlink(builds.join("build-c"), builds.join("current")).unwrap();
-        symlink(
-            builds.join("build-b"),
-            builds.join("build-c/previous-current"),
-        )
-        .unwrap();
-        // Set after the links: adding one touches its directory's mtime.
-        for (name, age_days) in ages {
-            File::open(builds.join(name))
-                .unwrap()
-                .set_times(FileTimes::new().set_modified(now - day * age_days))
-                .unwrap();
-        }
+        fs::write(root.join("install.lock"), b"").unwrap();
+        symlink(builds.join(current), root.join("current")).unwrap();
         let scan = || {
             scan(
                 &ctx,
@@ -758,25 +773,25 @@ mod tests {
             )
         };
 
-        let mut cache = scan().expect("build-a is superseded");
+        let mut cache = scan().expect("the oldest build is superseded");
         assert_eq!(cache.size, 1);
         assert_eq!(crate::dev::clean_row(&mut cache, &ctx), 1);
-        assert!(!builds.join("build-a").exists());
-        for kept in ["build-b", "build-c", "build-d", "build-incomplete"] {
+        drop(cache);
+        assert!(!builds.join(oldest).exists());
+        for kept in [previous, current, newest, partial, unrelated] {
             assert!(builds.join(kept).exists(), "removed {kept}");
         }
 
-        fs::create_dir_all(builds.join("build-old")).unwrap();
-        fs::write(builds.join("build-old/bin.mjs"), b"x").unwrap();
-        fs::remove_file(builds.join("build-c/previous-current")).unwrap();
-        symlink(
-            base.path().join("outside"),
-            builds.join("build-c/previous-current"),
-        )
-        .unwrap();
-        assert!(scan().is_none(), "pruned with an unreadable rollback link");
-        fs::remove_file(builds.join("current")).unwrap();
+        fs::create_dir_all(builds.join(oldest)).unwrap();
+        fs::write(builds.join(oldest).join("bin.mjs"), b"x").unwrap();
+        fs::remove_file(root.join("current")).unwrap();
         assert!(scan().is_none(), "pruned without a current build");
+
+        symlink(builds.join(current), root.join("current")).unwrap();
+        fs::remove_file(root.join("install.lock")).unwrap();
+        let installing = File::create(root.join("install.lock")).unwrap();
+        installing.try_lock().unwrap();
+        assert!(scan().is_none(), "pruned during an install");
     }
 
     #[test]
