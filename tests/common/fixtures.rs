@@ -15,10 +15,27 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime};
 
 /// Writes `contents` to `path` (creating parent directories) and marks it executable.
+///
+/// A child process does the writing: a file open for writing in this process can
+/// be inherited by a child another thread is starting, and running it at that
+/// moment fails with ETXTBSY.
 pub fn write_executable(path: &Path, contents: &str) {
     fs::create_dir_all(path.parent().unwrap()).unwrap();
-    fs::write(path, contents).unwrap();
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    let mut writer = Command::new("/bin/sh")
+        .args(["-c", r#"cat > "$1" && chmod 755 "$1""#, "sh"])
+        .arg(path)
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writer
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(contents.as_bytes())
+        .unwrap();
+    let status = writer.wait().unwrap();
+    assert!(status.success(), "{} not written: {status}", path.display());
 }
 
 /// A child process posing as a running tool (its argv0 and trailing arguments

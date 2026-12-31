@@ -159,7 +159,7 @@ fn validated_prune_target(cache_base: &Path, cache_dir: &Path, dir: &str) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::block;
+    use crate::test_support::{block, on_disk};
     use std::fs;
     use tempfile::TempDir;
 
@@ -189,6 +189,70 @@ mod tests {
             prune_dirs: &["builds"],
             prune_dirs_deep,
         }
+    }
+
+    /// A command-driven helper that runs the given shell scripts.
+    fn shell_helper(clean: &str, deep_clean: &str) -> AurHelper {
+        let args = |script: &str| -> &'static [&'static str] {
+            let script: &'static str = script.to_string().leak();
+            Vec::leak(vec!["-c", script])
+        };
+        AurHelper {
+            bin: "sh",
+            clean: Some(args(clean)),
+            deep_clean: Some(args(deep_clean)),
+            prune_dirs: &[],
+            prune_dirs_deep: &[],
+        }
+    }
+
+    #[test]
+    fn test_a_deep_clean_runs_with_deep_and_never_on_yes_alone() {
+        let (tmp, _cache, root) = cache_fixture();
+        let marker = tmp.path().join("deep-ran");
+        let helper = shell_helper("true", &format!("touch '{}'", marker.display()));
+
+        clean_helper(&helper, &root, yes());
+        assert!(!marker.exists());
+
+        clean_helper(
+            &helper,
+            &root,
+            RunOptions {
+                deep: true,
+                ..yes()
+            },
+        );
+        assert!(marker.exists());
+    }
+
+    #[test]
+    fn test_what_a_clean_command_removes_is_freed_and_a_failed_one_stops_there() {
+        let (tmp, cache, root) = cache_fixture();
+        let package = cache.join("sh/clone/pkg");
+        fs::create_dir_all(package.parent().unwrap()).unwrap();
+        fs::write(&package, [1u8; 8192]).unwrap();
+        let size = on_disk(&package);
+        let marker = tmp.path().join("deep-ran");
+        let deep = format!("touch '{}'", marker.display());
+        let opts = RunOptions {
+            deep: true,
+            ..yes()
+        };
+
+        assert_eq!(clean_helper(&shell_helper("exit 3", &deep), &root, opts), 0);
+        assert!(
+            !marker.exists(),
+            "the deep command ran after a failed clean"
+        );
+        assert!(package.exists());
+
+        let remove = format!("rm '{}'", package.display());
+        assert_eq!(
+            clean_helper(&shell_helper(&remove, "true"), &root, opts),
+            size
+        );
+        assert!(!package.exists());
     }
 
     #[test]
