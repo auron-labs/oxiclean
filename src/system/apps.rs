@@ -115,6 +115,25 @@ fn clear_var_tmp_caches(dir: &Path) -> u64 {
     }
 }
 
+/// The `(name, revision)` of each disabled revision in `snap list --all`.
+///
+/// The columns are `Name Version Rev Tracking Publisher Notes`, and Notes is a
+/// comma-separated list. Only it decides: a snap or publisher with `disabled` in
+/// its name is not a disabled revision.
+fn disabled_revisions(listing: &str) -> Vec<(&str, &str)> {
+    listing
+        .lines()
+        .filter_map(|line| {
+            let fields: Vec<&str> = line.split_whitespace().collect();
+            let notes = fields.last().filter(|_| fields.len() >= 6)?;
+            notes
+                .split(',')
+                .any(|note| note == "disabled")
+                .then(|| (fields[0], fields[2]))
+        })
+        .collect()
+}
+
 pub(crate) fn snap(opts: RunOptions, sys: &SystemInfo) -> u64 {
     if !sys.has_snap {
         if opts.explicit {
@@ -135,14 +154,7 @@ pub(crate) fn snap(opts: RunOptions, sys: &SystemInfo) -> u64 {
         Listing::Found(out) => out.as_str(),
         _ => "",
     };
-    let disabled: Vec<(&str, &str)> = out
-        .lines()
-        .filter(|l| l.contains("disabled"))
-        .filter_map(|l| {
-            let parts: Vec<&str> = l.split_whitespace().collect();
-            (parts.len() >= 3).then(|| (parts[0], parts[2]))
-        })
-        .collect();
+    let disabled = disabled_revisions(out);
 
     if listing == Listing::Failed {
         output::error("Could not list snaps (snap list --all failed)");
@@ -190,6 +202,25 @@ mod tests {
         assert_eq!(
             var_tmp_caches(dir.path()),
             [dir.path().join("flatpak-cache-abc")]
+        );
+    }
+
+    #[test]
+    fn test_only_the_notes_column_decides_what_is_a_disabled_revision() {
+        let listing = "\
+Name            Version       Rev    Tracking       Publisher     Notes
+chromium        98.0.4758.80  1899   latest/stable  canonical*    disabled
+chromium        99.0.4844.51  1927   latest/stable  canonical*    -
+code            d6ee99e4      87     latest/stable  vscode*       disabled,classic
+core18          20211028      2253   latest/stable  canonical*    base,disabled
+disabled-notes  1.0           5      latest/stable  someone       -
+undisabled      2.0           6      latest/stable  disabled-dev  classic
+odd-notes       1.0           8      latest/stable  pub           redisabled
+short row 1 2 disabled
+";
+        assert_eq!(
+            disabled_revisions(listing),
+            [("chromium", "1899"), ("code", "87"), ("core18", "2253")]
         );
     }
 }
