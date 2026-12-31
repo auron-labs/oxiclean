@@ -151,9 +151,23 @@ Sizes are the disk space files occupy, not their length. A file with several
 hard links counts only when all of them are being removed, so a pnpm store that
 projects link into is worth less than it looks.
 
-`--skip` requires `--all` or `--full`. Accepted names are `cache`, `packages`,
-`orphans`, `aur`, `flatpak`, `snap`, `journal`, `trash`, `coredumps`, and `tmp`,
-plus `dev`, `docker` and `trim` with `--full`.
+`--skip` leaves names, separated by commas, out of a run. With `--all` or
+`--full` they are operations: `cache`, `packages`, `orphans`, `aur`, `flatpak`,
+`snap`, `journal`, `trash`, `coredumps`, and `tmp`, plus `dev`, `docker` and
+`trim` with `--full`. With `--dev` or `--full` they are development tools: `npm`
+(npx included), `yarn`, `bun`, `corepack`, `pnpm`, `aube`, `deno`, `codex`,
+`t3`, `claude`, `opencode`, `gh`, `mise`, `pip`, `uv`, `pipenv`, `poetry`,
+`conda`, `ccache`, `nuget`, `cargo`, `rustup`, `go`, `golangci-lint`, `gem`,
+`composer`, `gradle`, and `maven`. `--dev` does not look at or start a tool that
+is left out, and `--cache` still spares its cache.
+
+`OXICLEAN_SKIP` takes the same names for every run, and adds to the flag; a run
+says what it left out. On the command line a name has to suit the run, while the
+variable's names that do not are passed over, so `OXICLEAN_SKIP=aur,uv` works
+with both `--all` and `--dev`. It never removes an operation you name without
+`--all` or `--full`. An unknown name, in either, ends the run with status 2
+before anything is removed. If everything is left out, the run says so and exits
+with status 1.
 `--deep` permits more aggressive cleanup and redownload costs; `--yes` skips
 ordinary confirmation prompts. Neither should be added to an unattended command
 until you understand the selected actions.

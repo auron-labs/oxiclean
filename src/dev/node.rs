@@ -41,6 +41,7 @@ fn npm_cacache() -> Option<Vec<PathBuf>> {
 
 pub(super) static NPM: Tool = Tool {
     name: "npm",
+    skip_name: "npm",
     note: "re-download on next install",
     redownload: true,
     busy: Some(NPM_BUSY),
@@ -49,6 +50,7 @@ pub(super) static NPM: Tool = Tool {
 
 pub(super) static NPM_VERIFY: Tool = Tool {
     name: "npm cache verify",
+    skip_name: "npm",
     note: "gc unreferenced",
     redownload: false,
     busy: Some(NPM_BUSY),
@@ -65,6 +67,7 @@ pub(super) static NPM_VERIFY: Tool = Tool {
 
 pub(super) static NPM_LOGS: Tool = Tool {
     name: "npm logs",
+    skip_name: "npm",
     note: "diagnostics",
     redownload: false,
     busy: Some(NPM_BUSY),
@@ -79,6 +82,7 @@ pub(super) static NPM_LOGS: Tool = Tool {
 
 pub(super) static NPX: Tool = Tool {
     name: "npx",
+    skip_name: "npm",
     note: "re-download on next run",
     redownload: true,
     busy: Some(Busy {
@@ -122,6 +126,7 @@ pub(super) fn yarn_classic_paths() -> Option<PathBuf> {
 
 pub(super) static YARN_CLASSIC: Tool = Tool {
     name: "yarn (classic)",
+    skip_name: "yarn",
     note: "re-download on next install",
     redownload: true,
     busy: None,
@@ -130,6 +135,7 @@ pub(super) static YARN_CLASSIC: Tool = Tool {
 
 pub(super) static YARN_BERRY: Tool = Tool {
     name: "yarn (berry)",
+    skip_name: "yarn",
     note: "re-download on next install",
     redownload: true,
     busy: None,
@@ -148,6 +154,7 @@ fn bun_cache() -> Option<Vec<PathBuf>> {
 
 pub(super) static BUN: Tool = Tool {
     name: "bun",
+    skip_name: "bun",
     note: "re-download on next install",
     redownload: true,
     busy: None,
@@ -169,6 +176,7 @@ pub(super) static BUN: Tool = Tool {
 /// `node_modules`, so the space actually freed can be less than measured.
 pub(super) static BUN_SUPERSEDED: Tool = Tool {
     name: "bun superseded versions",
+    skip_name: "bun",
     note: "superseded versions",
     redownload: false,
     busy: Some(Busy {
@@ -286,6 +294,7 @@ pub(super) fn clean_superseded(c: &mut DevCache, ctx: &Ctx) -> u64 {
 
 pub(super) static COREPACK: Tool = Tool {
     name: "corepack",
+    skip_name: "corepack",
     note: "re-download package managers",
     redownload: true,
     busy: None,
@@ -407,6 +416,7 @@ pub(super) fn clean_pnpm(c: &DevCache, ctx: &Ctx) -> u64 {
 
 pub(super) static PNPM: Tool = Tool {
     name: "pnpm",
+    skip_name: "pnpm",
     note: "store prune",
     redownload: false,
     busy: Some(Busy {
@@ -454,6 +464,7 @@ fn parse_aube_prune_plan(output: &str) -> Option<Plan> {
 
 pub(super) static AUBE: Tool = Tool {
     name: "aube",
+    skip_name: "aube",
     note: "store prune",
     redownload: false,
     busy: None,
@@ -483,6 +494,7 @@ const DENO_CACHE_DIRS: &[&str] = &["deps", "remote", "gen", "npm", "registries",
 
 pub(super) static DENO: Tool = Tool {
     name: "deno",
+    skip_name: "deno",
     note: "safe (KV and localStorage kept)",
     redownload: false,
     busy: None,

@@ -52,6 +52,7 @@ const CODEX_BUSY: Busy = Busy {
 
 pub(super) static CODEX_LOGS: Tool = Tool {
     name: "codex logs",
+    skip_name: "codex",
     note: "logs older than 30 days",
     redownload: false,
     busy: Some(CODEX_BUSY),
@@ -63,6 +64,7 @@ pub(super) static CODEX_LOGS: Tool = Tool {
 
 pub(super) static CODEX_STAGING: Tool = Tool {
     name: "codex marketplace staging",
+    skip_name: "codex",
     note: "abandoned upgrades older than 24 hours",
     redownload: false,
     busy: Some(Busy {
@@ -77,6 +79,7 @@ pub(super) static CODEX_STAGING: Tool = Tool {
 
 pub(super) static OPENCODE: Tool = Tool {
     name: "opencode",
+    skip_name: "opencode",
     note: "re-download provider packages",
     redownload: true,
     busy: Some(Busy {
@@ -89,6 +92,7 @@ pub(super) static OPENCODE: Tool = Tool {
 
 pub(super) static OPENCODE_SNAPSHOTS: Tool = Tool {
     name: "opencode snapshots",
+    skip_name: "opencode",
     note: "orphaned or idle 30+ days",
     redownload: false,
     busy: None,

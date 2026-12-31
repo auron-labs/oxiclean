@@ -255,6 +255,7 @@ pub(super) mod tests {
 
     pub(in crate::dev) static TEST_TOOL: Tool = Tool {
         name: "fixture",
+        skip_name: "fixture",
         note: "",
         redownload: false,
         busy: None,

@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::cli::RunOptions;
 use crate::detect::AurHelper;
-use crate::{keep, output, process, removal, roots};
+use crate::{keep, output, process, removal, roots, skip};
 
 // Caches under the user cache dir that a blanket `--cache`/`--all` wipe must
 // never touch. Split by kind because they are reported differently:
@@ -17,7 +17,8 @@ use crate::{keep, output, process, removal, roots};
 //   * Dev-tool caches — whatever `dev::protected_user_cache_paths` reports
 //     `--dev` owns and cleans with the correct per-tool command. When one of
 //     these is present we skip it here and print a single hint pointing the
-//     user at `--dev`.
+//     user at `--dev`, unless `--dev` runs in the same command or leaves that
+//     tool out: the hint would lead nowhere.
 //   * `PROTECTED_STATE_DIRS` — application data that is not a cache and that no
 //     cleaner owns; kept silently.
 
@@ -63,7 +64,7 @@ const DEEP_MIN_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
 /// Top-level cache entries the wipe must leave alone.
 struct Protected {
     names: Vec<String>,
-    /// The entries `--dev` cleans, which earn the user a hint.
+    /// The entries a run of `--dev` would clean, which earn the user a hint.
     dev_owned: Vec<String>,
 }
 
@@ -72,6 +73,8 @@ pub(crate) fn user_cache(
     helpers: &[AurHelper],
     aur_running: bool,
     keep: &keep::List,
+    skip: &skip::List,
+    dev_runs: bool,
 ) -> u64 {
     output::section("User Cache");
 
@@ -91,7 +94,7 @@ pub(crate) fn user_cache(
     // caches: model weights that cost gigabytes to re-download (HuggingFace,
     // torch) and dev-tool caches that `--dev` manages deliberately with the
     // right per-tool commands.
-    let Some(mut protected) = protected_cache_names(&cache, helpers, aur_running) else {
+    let Some(mut protected) = protected_cache_names(&cache, helpers, aur_running, skip) else {
         output::skip("Protected cache location unknown — user cache skipped");
         return 0;
     };
@@ -136,9 +139,10 @@ pub(crate) fn user_cache(
     // point the user at the flag that *can* clean it. Model caches are kept
     // silently: neither `--cache` nor `--dev` removes them, so naming them
     // would be noise (and "clean with --dev" a false lead).
-    if skipped
-        .iter()
-        .any(|name| protected.dev_owned.contains(name))
+    if !dev_runs
+        && skipped
+            .iter()
+            .any(|name| protected.dev_owned.contains(name))
     {
         output::skip("Some dev-tool caches skipped — remove them with --dev");
     }
@@ -209,19 +213,26 @@ fn protected_cache_names(
     cache_base: &Path,
     helpers: &[AurHelper],
     aur_running: bool,
+    skip: &skip::List,
 ) -> Option<Protected> {
     let mut names = base_protected_names(helpers, aur_running);
     let relocated = relocated_paths(|var| std::env::var(var).ok());
-    let dev_owned =
-        protected_top_level_names(cache_base, &crate::dev::protected_user_cache_paths()?)?;
+    let dev_paths = crate::dev::protected_user_cache_paths()?;
+    let all: Vec<PathBuf> = dev_paths.iter().map(|(_, path)| path.clone()).collect();
+    let cleanable: Vec<PathBuf> = dev_paths
+        .into_iter()
+        .filter(|(tool, _)| !skip.leaves_out(tool))
+        .map(|(_, path)| path)
+        .collect();
     for name in protected_top_level_names(cache_base, &relocated)?
-        .iter()
-        .chain(&dev_owned)
+        .into_iter()
+        .chain(protected_top_level_names(cache_base, &all)?)
     {
-        if !names.contains(name) {
-            names.push(name.clone());
+        if !names.contains(&name) {
+            names.push(name);
         }
     }
+    let dev_owned = protected_top_level_names(cache_base, &cleanable)?;
     Some(Protected { names, dev_owned })
 }
 
@@ -702,12 +713,14 @@ esac
             fs::write(store_entry.join("store/data"), b"x").unwrap();
 
             if mode != "success" {
-                let keep = keep::List::default();
-                assert_eq!(user_cache(RunOptions::default(), &[], false, &keep), 0);
+                let (keep, skip) = (keep::List::default(), skip::List::default());
+                let freed = user_cache(RunOptions::default(), &[], false, &keep, &skip, false);
+                assert_eq!(freed, 0);
                 assert!(store_entry.is_dir() && unrelated.is_dir());
                 return;
             }
-            let protected = protected_cache_names(&cache, &[], false).unwrap();
+            let skip = skip::List::default();
+            let protected = protected_cache_names(&cache, &[], false, &skip).unwrap();
             let mut idle = |_: &[&str]| Some(false);
             let (manifest, skipped) = scan_cache(&cache, &protected.names, &mut idle).unwrap();
             assert!(skipped.contains(&"relocated-pnpm".to_string()));

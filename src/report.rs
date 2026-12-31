@@ -8,6 +8,7 @@ use crate::cli::{Op, RunOptions};
 use crate::detect::{DiskType, Distro, SystemInfo};
 use crate::output::{self, outln};
 use crate::projects::{ProjectStatus, ProjectsReport};
+use crate::skip;
 
 pub(crate) struct Summary<'a> {
     pub(crate) distro: &'a str,
@@ -39,12 +40,21 @@ const JSON_SCHEMA: u32 = 1;
 
 /// The detected system and the mode banners; nothing in `--json` mode.
 /// `--quiet` drops the machine's description and the dry-run banner.
-pub(crate) fn print_system_info(sys: &SystemInfo, opts: RunOptions) {
+/// `skipped` is what `OXICLEAN_SKIP` leaves out, which the command does not show.
+pub(crate) fn print_system_info(sys: &SystemInfo, opts: RunOptions, skipped: &[&str]) {
     if output::is_json() {
         return;
     }
     if !output::is_quiet() {
         print_machine(sys);
+        if !skipped.is_empty() {
+            outln!(
+                "  {} {} {}",
+                "Skipping:".white().bold(),
+                skipped.join(", ").cyan(),
+                format!("({})", skip::ENV).dimmed()
+            );
+        }
         if opts.dry_run {
             outln!();
             outln!(
@@ -99,7 +109,22 @@ fn print_machine(sys: &SystemInfo) {
     }
 }
 
-pub(crate) fn print_no_operation_selected() {
+/// `emptied` is the flag whose whole selection was left out, if that is why
+/// there is nothing to run.
+pub(crate) fn print_no_operation_selected(emptied: Option<&str>) {
+    if let Some(flag) = emptied {
+        let why = format!(
+            "everything that {flag} selects is left out by --skip or {}",
+            skip::ENV
+        );
+        if output::is_json() {
+            print_json_error(&format!("nothing left to do: {why}"));
+        } else {
+            outln!("  {} Nothing left to do: {why}.", "✘".red().bold());
+            outln!();
+        }
+        return;
+    }
     if output::is_json() {
         print_json_error("no operation selected");
         return;

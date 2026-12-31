@@ -4,12 +4,10 @@
 use std::path::PathBuf;
 use std::str::FromStr;
 
-use usage_rs::spec::ValueEnum as _;
-
-use crate::{keep, projects};
+use crate::{keep, projects, skip};
 
 /// One cleanup operation. Declaration order is the order they run in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, usage_rs::ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum Op {
     Cache,
     Packages,
@@ -92,16 +90,6 @@ impl Op {
                 | Op::Coredumps
                 | Op::Trim
         )
-    }
-}
-
-/// A `--skip` value is converted through the same operation names the JSON
-/// report uses; the flag's choices are what limits it to `--all` operations.
-impl FromStr for Op {
-    type Err = String;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        Self::from_choice(value).ok_or_else(|| format!("unknown operation '{value}'"))
     }
 }
 
@@ -236,12 +224,15 @@ pub(crate) struct Cli {
     #[usage(short = 'F', long)]
     pub(crate) full: bool,
 
-    /// Skip specific operations when using --all or --full (comma-separated).
-    /// dev, docker and trim can only be skipped from --full.
+    /// Leave operations (with --all or --full) or dev tools (with --dev or
+    /// --full) out of the run, comma-separated. dev, docker and trim can only
+    /// be left out of --full. OXICLEAN_SKIP adds names for every run.
+    // The choices are for help and completion; `skip::List::check` validates.
     #[usage(
         long,
-        value_name = "OPS",
+        value_name = "NAMES",
         delimiter = ',',
+        choices_strict = false,
         choices(
             "cache",
             "packages",
@@ -255,10 +246,38 @@ pub(crate) struct Cli {
             "tmp",
             "dev",
             "docker",
-            "trim"
+            "trim",
+            "npm",
+            "yarn",
+            "bun",
+            "corepack",
+            "pnpm",
+            "aube",
+            "deno",
+            "codex",
+            "t3",
+            "claude",
+            "opencode",
+            "gh",
+            "mise",
+            "pip",
+            "uv",
+            "pipenv",
+            "poetry",
+            "conda",
+            "ccache",
+            "nuget",
+            "cargo",
+            "rustup",
+            "go",
+            "golangci-lint",
+            "gem",
+            "composer",
+            "gradle",
+            "maven"
         )
     )]
-    pub(crate) skip: Vec<Op>,
+    pub(crate) skip: Vec<String>,
 
     /// Keep entries of the cache directory when cleaning it (--cache, --all,
     /// --full): names or paths, separated by ':'. A path keeps the whole entry
@@ -375,35 +394,42 @@ pub(crate) struct Selected {
 ///
 /// Three invariants are unit-tested: `--all` never selects an operation that is
 /// not [`Op::in_all`], `--full` selects every operation that needs no further
-/// argument, and `--skip` only subtracts.
+/// argument, and `--skip` and `OXICLEAN_SKIP` only subtract.
 #[derive(Debug)]
 pub(crate) struct Selection {
     ops: Vec<Selected>,
     projects_root: Option<PathBuf>,
     keep: keep::List,
+    skip: skip::List,
+    scope: skip::Scope,
 }
 
 impl Selection {
-    /// Misplaced `--skip` and `--keep` values are the usage errors left to
+    /// Unusable `--skip` and `--keep` values are the usage errors left to
     /// this layer, so they reach `--json` callers as a JSON error object like
     /// the rest. `env` reads a variable, as [`env_text`] does.
     pub(crate) fn resolve(cli: &Cli, env: &EnvText) -> Result<Selection, String> {
-        if !cli.skip.is_empty() && !cli.all && !cli.full {
-            return Err("--skip only works together with --all or --full".to_string());
-        }
-        if let Some(op) = cli.skip.iter().find(|op| !cli.full && !op.in_all()) {
-            return Err(format!(
-                "--skip {} only works together with --full",
-                op.name()
-            ));
-        }
+        let scope = skip::Scope {
+            all: cli.all,
+            full: cli.full,
+            dev: cli.dev,
+        };
+        let from_env = if scope.takes_names() {
+            env(skip::ENV)?
+        } else {
+            None
+        };
+        let skip = skip::List::parse(&cli.skip, from_env.as_deref());
+        skip.check(scope)?;
         let ops: Vec<Selected> = Op::ALL
             .iter()
             .filter(|&&op| op != Op::Projects)
             .filter_map(|&op| {
                 let explicit = cli.requested(op);
-                let selected =
-                    (explicit || cli.full || (cli.all && op.in_all())) && !cli.skip.contains(&op);
+                // Leaving out takes only from what `--all` or `--full` select.
+                let left_out =
+                    scope.suits(skip::Kind::Operation(op)) && skip.leaves_out(&op.name());
+                let selected = (explicit || cli.full || (cli.all && op.in_all())) && !left_out;
                 selected.then_some(Selected { op, explicit })
             })
             .collect();
@@ -412,7 +438,31 @@ impl Selection {
             keep: keep_list(cli, cleans_cache, env)?,
             ops,
             projects_root: cli.projects_root.clone(),
+            skip,
+            scope,
         })
+    }
+
+    /// The names that are left out.
+    pub(crate) fn skip(&self) -> &skip::List {
+        &self.skip
+    }
+
+    /// What `OXICLEAN_SKIP` alone leaves out of this run.
+    pub(crate) fn skipped_by_variable(&self) -> Vec<&str> {
+        self.skip.left_out_by_the_variable(self.scope)
+    }
+
+    /// The flag whose whole selection was left out, when that left nothing to
+    /// run.
+    pub(crate) fn emptied_by_skip(&self) -> Option<&'static str> {
+        if !self.is_empty() {
+            None
+        } else if self.scope.full {
+            Some("--full")
+        } else {
+            self.scope.all.then_some("--all")
+        }
     }
 
     /// What `--cache` keeps because it was asked to.
@@ -620,8 +670,81 @@ mod tests {
             let cli = parse(&["oxiclean", "--all", "--skip", name.as_str()]);
             assert_eq!(try_resolve(&cli).is_ok(), op.in_all(), "{op:?}");
         }
-        assert!(rejects(&["oxiclean", "--full", "--skip", "projects"]));
-        assert!(rejects(&["oxiclean", "--all", "--skip", "bogus"]));
+        for name in ["projects", "bogus"] {
+            assert!(try_resolve(&parse(&["oxiclean", "--full", "--skip", name])).is_err());
+        }
+    }
+
+    /// The choices are spelled out in the attribute, so they can fall behind.
+    #[test]
+    fn test_skip_offers_exactly_the_names_it_takes() {
+        let kdl = Cli::to_kdl();
+        let at = kdl.find("flag --skip ").expect("--skip is in the spec");
+        let choices = kdl[at..]
+            .lines()
+            .find_map(|line| line.trim_start().strip_prefix("choices strict=#false "))
+            .expect("--skip has choices");
+        let offered: Vec<&str> = choices.split_whitespace().collect();
+        let taken: Vec<String> = Op::ALL
+            .into_iter()
+            .filter(|&op| op != Op::Projects)
+            .map(Op::name)
+            .chain(crate::dev::tool_names().map(str::to_string))
+            .collect();
+        assert_eq!(offered, taken);
+    }
+
+    fn skipping(args: &[&str], env: Result<Option<&str>, &str>) -> Result<Selection, String> {
+        let env = env
+            .map(|value| value.map(str::to_string))
+            .map_err(str::to_string);
+        Selection::resolve(&parse(args), &move |name| match name {
+            skip::ENV => env.clone(),
+            _ => Ok(None),
+        })
+    }
+
+    #[test]
+    fn test_the_skip_variable_only_subtracts_from_what_all_and_full_select() {
+        let env = Ok(Some("cache,dev,uv"));
+        let all = skipping(&["oxiclean", "--all", "--skip", "journal"], env).unwrap();
+        assert!(!all.contains(Op::Cache) && !all.contains(Op::Journal));
+        assert!(all.contains(Op::Trash) && !all.contains(Op::Dev));
+        assert_eq!(all.skipped_by_variable(), ["cache"]);
+
+        // What is named without --all or --full runs.
+        let named = skipping(&["oxiclean", "--cache", "--dev"], env).unwrap();
+        assert!(named.contains(Op::Cache) && named.contains(Op::Dev));
+        assert_eq!(named.skipped_by_variable(), ["uv"]);
+
+        let full = skipping(&["oxiclean", "--full"], env).unwrap();
+        assert!(!full.contains(Op::Cache) && !full.contains(Op::Dev));
+        assert!(full.contains(Op::Docker));
+        assert_eq!(full.skipped_by_variable(), ["cache", "dev", "uv"]);
+    }
+
+    #[test]
+    fn test_only_a_run_with_something_to_leave_out_of_reads_the_skip_variable() {
+        for env in [Ok(Some("pacakges")), Err("unreadable")] {
+            assert!(skipping(&["oxiclean", "--trash"], env).is_ok());
+            for flag in ["--all", "--full", "--dev"] {
+                assert!(skipping(&["oxiclean", flag], env).is_err(), "{flag}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_leaving_out_the_whole_selection_is_told_from_selecting_nothing() {
+        let every = Op::ALL
+            .into_iter()
+            .filter(|op| op.in_all())
+            .map(Op::name)
+            .collect::<Vec<_>>()
+            .join(",");
+        let emptied = resolve(&["oxiclean", "--all", "--skip", &every]);
+        assert_eq!(emptied.emptied_by_skip(), Some("--all"));
+        assert_eq!(resolve(&["oxiclean"]).emptied_by_skip(), None);
+        assert_eq!(resolve(&["oxiclean", "--all"]).emptied_by_skip(), None);
     }
 
     #[test]
@@ -702,9 +825,9 @@ mod tests {
         let env = env
             .map(|value| value.map(str::to_string))
             .map_err(str::to_string);
-        Selection::resolve(&parse(args), &move |name| {
-            assert_eq!(name, keep::ENV);
-            env.clone()
+        Selection::resolve(&parse(args), &move |name| match name {
+            keep::ENV => env.clone(),
+            _ => Ok(None),
         })
         .map(|selection| selection.keep().clone())
     }

@@ -21,6 +21,7 @@ fn pip_cache() -> Option<Vec<PathBuf>> {
 
 pub(super) static PIP_CACHE: Tool = Tool {
     name: "pip",
+    skip_name: "pip",
     note: "re-download on next install",
     redownload: true,
     busy: None,
@@ -29,6 +30,7 @@ pub(super) static PIP_CACHE: Tool = Tool {
 
 pub(super) static UV: Tool = Tool {
     name: "uv",
+    skip_name: "uv",
     note: "re-download on next install",
     redownload: true,
     busy: None,
@@ -50,6 +52,7 @@ pub(super) static UV: Tool = Tool {
 
 pub(super) static PIPENV: Tool = Tool {
     name: "pipenv",
+    skip_name: "pipenv",
     note: "safe",
     redownload: false,
     busy: None,
@@ -59,6 +62,7 @@ pub(super) static PIPENV: Tool = Tool {
 /// Only `cache/`: the sibling `virtualenvs/` holds environments, not a cache.
 pub(super) static POETRY: Tool = Tool {
     name: "poetry",
+    skip_name: "poetry",
     note: "safe (virtualenvs preserved)",
     redownload: false,
     busy: None,
@@ -83,6 +87,7 @@ fn parse_conda_pkgs_dirs(json: &str) -> Option<Vec<PathBuf>> {
 
 pub(super) static CONDA: Tool = Tool {
     name: "conda",
+    skip_name: "conda",
     note: "safe",
     redownload: false,
     busy: None,

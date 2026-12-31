@@ -14,6 +14,7 @@ mod projects;
 mod removal;
 mod report;
 mod roots;
+mod skip;
 mod system;
 #[cfg(test)]
 mod test_support;
@@ -77,13 +78,13 @@ fn main() {
         output::warning(warning);
     }
     if selection.is_empty() {
-        report::print_no_operation_selected();
+        report::print_no_operation_selected(selection.emptied_by_skip());
         std::process::exit(1);
     }
 
     let opts = cli.run_options();
     let sys = SystemInfo::detect();
-    report::print_system_info(&sys, opts);
+    report::print_system_info(&sys, opts, &selection.skipped_by_variable());
 
     if selection.needs_privileges() && !opts.dry_run {
         acquire_privileges();
@@ -109,6 +110,8 @@ fn main() {
                 &sys.aur_helpers,
                 selection.contains(Op::Aur),
                 selection.keep(),
+                selection.skip(),
+                selection.contains(Op::Dev),
             ),
             Op::Packages => system::pkg_cache(opts, &sys),
             Op::Orphans => system::orphans(opts, &sys.distro),
@@ -119,7 +122,7 @@ fn main() {
             Op::Trash => system::trash(opts),
             Op::Coredumps => system::coredumps(opts),
             Op::Tmp => tmp::run(opts),
-            Op::Dev => dev::run(opts),
+            Op::Dev => dev::run(opts, selection.skip()),
             Op::Docker => docker::run(opts),
             Op::Trim => system::trim(opts, &sys),
             Op::Projects => unreachable!("projects run from the selection's root below"),

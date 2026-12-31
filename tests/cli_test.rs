@@ -1680,7 +1680,7 @@ fn assert_usage_error(args: &[&str], message: &str) {
 fn test_skip_without_all_errors() {
     assert_usage_error(
         &["--cache", "--skip", "packages", "--dry-run"],
-        "--skip only works together with --all or --full",
+        "--skip packages only works together with --all or --full",
     );
     assert_usage_error(
         &["--all", "--skip", "docker", "--dry-run"],
@@ -2941,4 +2941,114 @@ fn test_keep_entry_that_cannot_be_used_stops_the_run() {
     assert_eq!(doc["status"], "error", "{doc}");
     let error = doc["error"].as_str().unwrap();
     assert!(error.starts_with("--keep: '../x' "), "{error}");
+}
+
+/// The operations of `--all` that look at the host system.
+const SYSTEM_OPERATIONS: &str = "packages,orphans,aur,flatpak,snap,journal,coredumps,tmp";
+
+fn skip_run(root: &Path, args: &[&str], list: &str) -> std::process::Output {
+    isolated_command(root, &root.join("bin"), [("OXICLEAN_SKIP", list)])
+        .args(args)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_skip_variable_leaves_operations_out_of_all_and_says_so() {
+    let root = temp_root();
+    let [cache_file, trash_file] = cache_and_trash_fixture(&root);
+    let list = format!("{SYSTEM_OPERATIONS},uv");
+    let out = skip_run(&root, &["--all", "--yes", "--skip", "cache"], &list);
+    assert!(out.status.success(), "{out:?}");
+    assert!(cache_file.exists() && !trash_file.exists());
+    let line = format!(
+        "Skipping: {} (OXICLEAN_SKIP)\n",
+        SYSTEM_OPERATIONS.replace(',', ", ")
+    );
+    assert!(said(&out).contains(&line), "{out:?}");
+
+    let quiet = skip_run(&root, &["--all", "--dry-run", "--quiet"], &list);
+    assert!(!said(&quiet).contains("Skipping:"), "{quiet:?}");
+}
+
+#[test]
+fn test_leaving_everything_out_of_all_leaves_nothing_to_do() {
+    let root = temp_root();
+    let list = format!("{SYSTEM_OPERATIONS},cache,trash");
+    let why = "everything that --all selects is left out by --skip or OXICLEAN_SKIP";
+    let out = skip_run(&root, &["--all", "--dry-run"], &list);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        said(&out).contains(&format!("Nothing left to do: {why}.")),
+        "{out:?}"
+    );
+
+    let out = skip_run(&root, &["--all", "--dry-run", "--json"], &list);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["error"], format!("nothing left to do: {why}"));
+}
+
+#[test]
+fn test_an_unknown_skip_name_stops_the_run() {
+    let root = temp_root();
+    let [cache_file, trash_file] = cache_and_trash_fixture(&root);
+    let out = skip_run(&root, &["--all", "--dry-run", "--json"], "aur,pacakges");
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    let error = doc["error"].as_str().unwrap();
+    assert!(
+        error.starts_with("OXICLEAN_SKIP: unknown name 'pacakges'. "),
+        "{error}"
+    );
+    assert!(cache_file.exists() && trash_file.exists());
+}
+
+#[test]
+fn test_a_dev_tool_that_is_left_out_is_neither_started_nor_cleaned() {
+    let root = temp_root();
+    fake_tool(
+        &root,
+        "uv",
+        "#!/bin/sh\necho \"$*\" >> \"$HOME/uv-calls\"\nprintf '%s\\n' \"$HOME/.cache/uv\"\n",
+    );
+    let uv = root.join("home/.cache/uv/entry");
+    let cargo = root.join("home/.cargo/registry/cache/index/foo.crate");
+    let npm = root.join("home/.npm/_cacache/entry");
+    for file in [&uv, &cargo, &npm] {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"fixture").unwrap();
+    }
+
+    let out = skip_run(
+        &root,
+        &["--dev", "--yes", "--deep", "--skip", "uv"],
+        "cargo",
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert!(uv.exists() && cargo.exists(), "{out:?}");
+    assert!(!npm.exists(), "{out:?}");
+    assert!(!root.join("home/uv-calls").exists(), "uv was started");
+}
+
+#[test]
+fn test_cache_points_at_dev_only_when_that_would_clean_something() {
+    const HINT: &str = "Some dev-tool caches skipped";
+    let root = temp_root();
+    let uv = root.join("home/.cache/uv/archive/a");
+    fs::create_dir_all(uv.parent().unwrap()).unwrap();
+    fs::write(&uv, b"fixture").unwrap();
+    let all = format!("{SYSTEM_OPERATIONS},trash");
+
+    for (args, list, hinted) in [
+        // `--cache` alone does not read the variable.
+        (&["--cache"][..], "uv", true),
+        (&["--cache", "--dev"], "", false),
+        (&["--all"], &*format!("{all},pip"), true),
+        (&["--all"], &*format!("{all},uv"), false),
+    ] {
+        let out = skip_run(&root, &[args, &["--dry-run"]].concat(), list);
+        assert!(out.status.success(), "{out:?}");
+        assert_eq!(said(&out).contains(HINT), hinted, "{args:?} {list}");
+    }
 }

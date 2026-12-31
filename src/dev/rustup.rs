@@ -11,6 +11,7 @@ use crate::exec;
 
 pub(super) static TOOLCHAINS: Tool = Tool {
     name: "rust toolchains",
+    skip_name: "rustup",
     note: "re-download when a project pins it",
     redownload: true,
     busy: Some(Busy {

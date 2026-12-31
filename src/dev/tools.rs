@@ -15,6 +15,7 @@ use crate::{exec, output, removal, roots};
 
 pub(super) static GH: Tool = Tool {
     name: "gh",
+    skip_name: "gh",
     note: "safe",
     redownload: false,
     busy: Some(Busy {
@@ -34,6 +35,7 @@ pub(super) static GH: Tool = Tool {
 
 pub(super) static MISE: Tool = Tool {
     name: "mise",
+    skip_name: "mise",
     note: "safe",
     redownload: false,
     busy: Some(Busy {
@@ -91,6 +93,7 @@ fn parse_mise_prunable(output: &str) -> Option<Vec<(String, Vec<PathBuf>)>> {
 
 pub(super) static MISE_UNUSED: Tool = Tool {
     name: "mise unused versions",
+    skip_name: "mise",
     note: "mise prune",
     redownload: false,
     busy: None,
@@ -132,6 +135,7 @@ fn parse_ccache_cache_dir(output: &str) -> Option<Vec<PathBuf>> {
 
 pub(super) static CCACHE: Tool = Tool {
     name: "ccache",
+    skip_name: "ccache",
     note: "empties the compile cache; next build recompiles",
     redownload: true,
     busy: None,
@@ -176,6 +180,7 @@ fn cargo_dir(suffix: &str) -> Option<Vec<PathBuf>> {
 
 pub(super) static CARGO_REGISTRY_SRC: Tool = Tool {
     name: "cargo registry/src",
+    skip_name: "cargo",
     note: "re-extract; offline/IDE impact",
     redownload: true,
     busy: Some(CARGO_BUSY),
@@ -184,6 +189,7 @@ pub(super) static CARGO_REGISTRY_SRC: Tool = Tool {
 
 pub(super) static CARGO_GIT_CHECKOUTS: Tool = Tool {
     name: "cargo git/checkouts",
+    skip_name: "cargo",
     note: "re-extract; offline/IDE impact",
     redownload: true,
     busy: Some(CARGO_BUSY),
@@ -192,6 +198,7 @@ pub(super) static CARGO_GIT_CHECKOUTS: Tool = Tool {
 
 pub(super) static CARGO_REGISTRY_CACHE: Tool = Tool {
     name: "cargo registry/cache",
+    skip_name: "cargo",
     note: "re-download on next build",
     redownload: true,
     busy: Some(CARGO_BUSY),
@@ -200,6 +207,7 @@ pub(super) static CARGO_REGISTRY_CACHE: Tool = Tool {
 
 pub(super) static CARGO_GIT_DB: Tool = Tool {
     name: "cargo git/db",
+    skip_name: "cargo",
     note: "re-download on next build",
     redownload: true,
     busy: Some(CARGO_BUSY),
@@ -222,6 +230,7 @@ fn go_modcache() -> Option<Vec<PathBuf>> {
 
 pub(super) static GO: Tool = Tool {
     name: "go modules",
+    skip_name: "go",
     note: "re-download on next build",
     redownload: true,
     busy: None,
@@ -245,6 +254,7 @@ fn go_build_cache() -> Option<Vec<PathBuf>> {
 
 pub(super) static GO_BUILD: Tool = Tool {
     name: "go build cache",
+    skip_name: "go",
     note: "safe",
     redownload: false,
     // A running build limits the cleanup instead of blocking it.
@@ -263,6 +273,7 @@ fn default_go_build_cache() -> Option<Vec<PathBuf>> {
 
 pub(super) static GO_BUILD_DEFAULT: Tool = Tool {
     name: "go build cache (default)",
+    skip_name: "go",
     note: "safe",
     redownload: false,
     busy: None,
@@ -340,6 +351,7 @@ fn remove_idle_go_entries(root: &Path, ctx: &Ctx) -> u64 {
 
 pub(super) static GOLANGCI_LINT: Tool = Tool {
     name: "golangci-lint",
+    skip_name: "golangci-lint",
     note: "safe",
     redownload: false,
     busy: Some(Busy {
@@ -369,6 +381,7 @@ fn gem_paths() -> Option<Vec<PathBuf>> {
 /// `bundle install` again.
 pub(super) static GEM: Tool = Tool {
     name: "ruby gems (old versions)",
+    skip_name: "gem",
     note: "old versions; locked projects need bundle install",
     redownload: true,
     busy: None,
@@ -455,6 +468,7 @@ fn composer_cache() -> Option<Vec<PathBuf>> {
 
 pub(super) static COMPOSER: Tool = Tool {
     name: "composer",
+    skip_name: "composer",
     note: "safe",
     redownload: false,
     busy: None,
@@ -480,6 +494,7 @@ fn gradle_dir(suffix: &str) -> Option<Vec<PathBuf>> {
 
 pub(super) static GRADLE_BUILD_CACHE: Tool = Tool {
     name: "gradle build cache",
+    skip_name: "gradle",
     note: "safe",
     redownload: false,
     busy: Some(GRADLE_BUSY),
@@ -488,6 +503,7 @@ pub(super) static GRADLE_BUILD_CACHE: Tool = Tool {
 
 pub(super) static GRADLE_DEPENDENCIES: Tool = Tool {
     name: "gradle dependencies",
+    skip_name: "gradle",
     note: "re-download on next build",
     redownload: true,
     busy: Some(GRADLE_BUSY),
@@ -496,6 +512,7 @@ pub(super) static GRADLE_DEPENDENCIES: Tool = Tool {
 
 pub(super) static MAVEN: Tool = Tool {
     name: "maven (.m2)",
+    skip_name: "maven",
     note: "re-download on next build; what was installed here is kept",
     redownload: true,
     busy: None,

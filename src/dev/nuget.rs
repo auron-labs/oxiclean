@@ -13,6 +13,7 @@ const GLOBAL_PACKAGES: &str = "nuget global packages";
 
 pub(super) static NUGET: Tool = Tool {
     name: TRANSIENT,
+    skip_name: "nuget",
     note: "transient locals",
     redownload: false,
     busy: None,

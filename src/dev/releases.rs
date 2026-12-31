@@ -81,6 +81,7 @@ static CLAUDE_LAYOUT: ReleaseLayout = ReleaseLayout {
 
 pub(super) static CODEX_DAEMON: Tool = Tool {
     name: "codex daemon releases",
+    skip_name: "codex",
     note: "superseded releases",
     redownload: false,
     busy: None,
@@ -89,6 +90,7 @@ pub(super) static CODEX_DAEMON: Tool = Tool {
 
 pub(super) static T3_RUNTIME: Tool = Tool {
     name: "t3 runtime versions",
+    skip_name: "t3",
     note: "superseded releases",
     redownload: false,
     busy: None,
@@ -97,6 +99,7 @@ pub(super) static T3_RUNTIME: Tool = Tool {
 
 pub(super) static T3_LOCAL_BUILDS: Tool = Tool {
     name: "t3 local builds",
+    skip_name: "t3",
     note: "superseded releases",
     redownload: false,
     busy: None,
@@ -105,6 +108,7 @@ pub(super) static T3_LOCAL_BUILDS: Tool = Tool {
 
 pub(super) static CLAUDE: Tool = Tool {
     name: "claude versions",
+    skip_name: "claude",
     note: "superseded releases",
     redownload: false,
     busy: None,

@@ -41,7 +41,7 @@ use std::time::SystemTime;
 
 use crate::cli::RunOptions;
 use crate::removal::MeasuredContents;
-use crate::{exec, output, process, roots};
+use crate::{exec, output, process, roots, skip};
 use paths::Paths;
 use scope::{Ctx, Invocation, Sizing};
 
@@ -49,6 +49,8 @@ use scope::{Ctx, Invocation, Sizing};
 /// resolved, scanned, guarded and cleaned.
 struct Tool {
     name: &'static str,
+    /// What `--skip` calls the tool; rows of one tool share it.
+    skip_name: &'static str,
     /// Short note shown in the summary (e.g. "store prune", "re-extract only").
     note: &'static str,
     /// Cleaning means downloading, compiling or installing again on the next
@@ -412,25 +414,48 @@ static TOOLS: &[&Tool] = &[
     &tools::MAVEN,
 ];
 
-fn scan_all(ctx: &Ctx) -> Vec<DevCache> {
+/// The names `--skip` knows the tools by, in the order of the summary. The rows
+/// of one tool are next to each other in [`TOOLS`].
+pub(crate) fn tool_names() -> impl Iterator<Item = &'static str> {
+    let mut names: Vec<&'static str> = TOOLS.iter().map(|tool| tool.skip_name).collect();
+    names.dedup();
+    names.into_iter()
+}
+
+/// A tool that is left out is not looked at, so nothing of it is started.
+fn scan_all(ctx: &Ctx, skip: &skip::List) -> Vec<DevCache> {
     TOOLS
         .iter()
+        .filter(|tool| !skip.leaves_out(tool.skip_name))
         .flat_map(|&tool| tool.kind.scan(tool, ctx))
         .collect()
 }
 
-/// The user-cache children dev tools default to. They stay protected when a
-/// tool is relocated, because data left at the default still belongs to it.
-const DEFAULT_USER_CACHES: &[&str] = &[
-    "uv", "pip", "pipenv", "pypoetry", "deno", "ccache", "yarn", "gh", "mise", "node", "opencode",
-    "aube", "composer", "go-build",
+/// The user-cache children dev tools default to, each with the tool's
+/// `skip_name`. They stay protected when a tool is relocated, because data left
+/// at the default still belongs to it.
+const DEFAULT_USER_CACHES: &[(&str, &str)] = &[
+    ("uv", "uv"),
+    ("pip", "pip"),
+    ("pipenv", "pipenv"),
+    ("poetry", "pypoetry"),
+    ("deno", "deno"),
+    ("ccache", "ccache"),
+    ("yarn", "yarn"),
+    ("gh", "gh"),
+    ("mise", "mise"),
+    ("corepack", "node"),
+    ("opencode", "opencode"),
+    ("aube", "aube"),
+    ("composer", "composer"),
+    ("go", "go-build"),
 ];
 
 /// Every cache directory the `--dev` scan would resolve, wherever the tool is
 /// configured to keep it (`CARGO_HOME`, `UV_CACHE_DIR`, `CODEX_HOME`, ...) and
 /// whether or not the tool is installed, plus the stores of every installed
-/// pnpm. Cleaners of shared locations such as `~/.cache` use it to leave what
-/// `--dev` owns alone.
+/// pnpm, each with the `skip_name` of its tool. Cleaners of shared locations
+/// such as `~/.cache` use it to leave what `--dev` owns alone.
 ///
 /// A returned path is the directory a row cleans, which can be a child of the
 /// directory a user thinks of as the tool's cache (`~/.cache/pypoetry/cache`,
@@ -440,18 +465,19 @@ const DEFAULT_USER_CACHES: &[&str] = &[
 ///
 /// `None` when an installed yarn or pnpm cannot report its cache location: it
 /// could be anywhere, so the caller must not delete anything.
-pub(crate) fn protected_user_cache_paths() -> Option<Vec<PathBuf>> {
+pub(crate) fn protected_user_cache_paths() -> Option<Vec<(&'static str, PathBuf)>> {
     if exec::which("yarn") && node::yarn_classic_paths().is_none() {
         return None;
     }
-    let mut paths: Vec<PathBuf> = DEFAULT_USER_CACHES
+    let mut paths: Vec<(&'static str, PathBuf)> = DEFAULT_USER_CACHES
         .iter()
-        .filter_map(|name| roots::xdg_cache_join(name))
+        .filter_map(|&(tool, dir)| Some((tool, roots::xdg_cache_join(dir)?)))
         .collect();
     for tool in TOOLS {
         for path in tool.kind.cache_paths()? {
-            if !paths.contains(&path) {
-                paths.push(path);
+            let owned = (tool.skip_name, path);
+            if !paths.contains(&owned) {
+                paths.push(owned);
             }
         }
     }
@@ -550,7 +576,7 @@ fn clean_group(rows: &mut [DevCache], ctx: &Ctx) -> u64 {
     }
 }
 
-pub(crate) fn run(opts: RunOptions) -> u64 {
+pub(crate) fn run(opts: RunOptions, skip: &skip::List) -> u64 {
     let RunOptions {
         dry_run, deep, yes, ..
     } = opts;
@@ -558,7 +584,7 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
 
     output::info("Scanning...");
     let ctx = Ctx::new(deep, process::process_running);
-    let mut caches = scan_all(&ctx);
+    let mut caches = scan_all(&ctx, skip);
     print_summary(&caches, deep);
     if caches.is_empty() {
         return 0;
@@ -741,7 +767,11 @@ mod tests {
             return;
         };
 
-        let protected = protected_user_cache_paths().expect("no yarn or pnpm on the test PATH");
+        let protected: Vec<PathBuf> = protected_user_cache_paths()
+            .expect("no yarn or pnpm on the test PATH")
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
         for expected in [
             root.join("uv"),
             root.join("pip"),
