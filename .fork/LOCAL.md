@@ -100,7 +100,7 @@ Caches and releases in use by a running tool or browser are left alone, and an u
 
 ## Release signatures
 
-Fork releases are not signed for now:  `--update` and `install.sh` do not require a signature. Upstream's key cannot verify fork releases.
+Fork releases are not signed for now: `--update` and `install.sh` do not require a signature. Upstream's key cannot verify fork releases.
 
 - Paths: `src/update.rs`, `install.sh`, `.goreleaser.yaml`
 - Check: `test ! -e minisign.pub && sh tests/install_test.sh`
