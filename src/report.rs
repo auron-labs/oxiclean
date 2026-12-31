@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use crate::cli::{Op, RunOptions};
 use crate::detect::{DiskType, Distro, SystemInfo};
-use crate::output;
+use crate::output::{self, outln};
 use crate::projects::ProjectsReport;
 
 pub(crate) struct Summary<'a> {
@@ -29,8 +29,8 @@ pub(crate) fn print_system_info(sys: &SystemInfo, opts: RunOptions) {
     if output::is_json() {
         return;
     }
-    println!("  {} {}", "System:".white().bold(), sys.pretty_name.cyan());
-    println!(
+    outln!("  {} {}", "System:".white().bold(), sys.pretty_name.cyan());
+    outln!(
         "  {} {} ({})",
         "Distro:".white().bold(),
         sys.distro.name().cyan(),
@@ -38,35 +38,35 @@ pub(crate) fn print_system_info(sys: &SystemInfo, opts: RunOptions) {
     );
     if !sys.aur_helpers.is_empty() {
         let names: Vec<&str> = sys.aur_helpers.iter().map(|h| h.bin).collect();
-        println!("  {} {}", "AUR:".white().bold(), names.join(", ").cyan());
+        outln!("  {} {}", "AUR:".white().bold(), names.join(", ").cyan());
     }
     if sys.has_flatpak {
-        println!("  {} {}", "Flatpak:".white().bold(), "detected ✔".green());
+        outln!("  {} {}", "Flatpak:".white().bold(), "detected ✔".green());
     }
     if sys.has_snap {
-        println!("  {} {}", "Snap:".white().bold(), "detected ✔".green());
+        outln!("  {} {}", "Snap:".white().bold(), "detected ✔".green());
     }
     // On NixOS it is obvious.
     if sys.has_nix && sys.distro != Distro::Nix {
-        println!("  {} {}", "Nix:".white().bold(), "detected ✔".green());
+        outln!("  {} {}", "Nix:".white().bold(), "detected ✔".green());
     }
     if sys.disk_type == DiskType::HDD {
-        println!(
+        outln!(
             "  {} {}",
             "⚠".yellow().bold(),
             "HDD detected — cleanup may take longer".yellow()
         );
     }
     if opts.dry_run && !output::is_quiet() {
-        println!();
-        println!(
+        outln!();
+        outln!(
             "  {}",
             "⚠  DRY RUN MODE — no changes will be made".yellow().bold()
         );
     }
     if opts.deep {
-        println!();
-        println!(
+        outln!();
+        outln!(
             "  {}",
             "⚠  DEEP CLEAN MODE — aggressive cleaning enabled"
                 .red()
@@ -80,15 +80,15 @@ pub(crate) fn print_no_operation_selected() {
         print_json_error("no operation selected");
         return;
     }
-    println!(
+    outln!(
         "  {} No operation selected. Use {} for all, or select specific operations.",
         "✘".red().bold(),
         "--all".cyan()
     );
-    println!();
-    println!("  Quick start:  {} {}", "oxiclean".green(), "--all".cyan());
-    println!("  See help:     {} {}", "oxiclean".green(), "--help".cyan());
-    println!();
+    outln!();
+    outln!("  Quick start:  {} {}", "oxiclean".green(), "--all".cyan());
+    outln!("  See help:     {} {}", "oxiclean".green(), "--help".cyan());
+    outln!();
 }
 
 /// The end of the run: the totals block, or in `--json` mode the one object.
@@ -104,28 +104,28 @@ fn print_totals(summary: &Summary) {
     let rule = "══════════════════════════════════════════════"
         .cyan()
         .dimmed();
-    println!();
-    println!("  {rule}");
-    println!(
+    outln!();
+    outln!("  {rule}");
+    outln!(
         "  {} {}",
         "⚡ Total freed:".white().bold(),
         output::format_size(summary.total_freed()).green().bold()
     );
-    println!(
+    outln!(
         "  {} {:.2}s",
         "⏱  Completed in:".white().bold(),
         summary.elapsed.as_secs_f64()
     );
     if summary.opts.dry_run && !output::is_quiet() {
-        println!(
+        outln!(
             "  {}",
             "📋 This was a dry run — no changes were made"
                 .yellow()
                 .bold()
         );
     }
-    println!("  {rule}");
-    println!();
+    outln!("  {rule}");
+    outln!();
 }
 
 /// One line of valid JSON and nothing else on stdout, so it pipes into `jq`.
@@ -137,7 +137,7 @@ fn print_json_report(summary: &Summary) {
         .iter()
         .map(|(op, bytes)| (op.name(), *bytes))
         .collect();
-    println!(
+    outln!(
         "{}",
         serde_json::json!({
             "version": env!("CARGO_PKG_VERSION"),
@@ -153,5 +153,5 @@ fn print_json_report(summary: &Summary) {
 }
 
 pub(crate) fn print_json_error(message: &str) {
-    println!("{}", serde_json::json!({ "error": message }));
+    outln!("{}", serde_json::json!({ "error": message }));
 }

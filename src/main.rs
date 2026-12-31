@@ -1,3 +1,6 @@
+// `println!` panics on a stdout that cannot be written; use `output::outln!`.
+#![cfg_attr(not(test), deny(clippy::print_stdout))]
+
 mod cli;
 mod detect;
 mod dev;
@@ -24,6 +27,7 @@ use std::time::{Duration, Instant, SystemTime};
 use crate::cli::{Cli, Op, RunOptions, Selected, Selection};
 use crate::detect::SystemInfo;
 use crate::exec::Privilege;
+use crate::output::{out, outln};
 use crate::report::Summary;
 
 fn main() {
@@ -33,7 +37,7 @@ fn main() {
     // Answer the completion protocol before parsing: a request is not part of
     // the CLI's grammar. `try_parse_from` does not intercept it, unlike `parse`.
     if let Some(answer) = Cli::completion_request(words) {
-        print!("{answer}");
+        out!("{answer}");
         return;
     }
 
@@ -42,7 +46,7 @@ fn main() {
 
     if let Some(shell) = cli.generate_completion.as_deref() {
         let shell = usage_rs::complete::Shell::from_name(shell).expect("the parser validates it");
-        print!("{}", Cli::completion_script(shell));
+        out!("{}", Cli::completion_script(shell));
         return;
     }
 
@@ -145,8 +149,8 @@ fn acquire_privileges() {
         std::process::exit(1);
     }
     if privilege != Privilege::Root && !output::is_json() {
-        println!();
-        println!(
+        outln!();
+        outln!(
             "  {}",
             format!("🔐 Requesting privileges ({})...", privilege.name()).yellow()
         );
@@ -166,11 +170,11 @@ fn acquire_privileges() {
 fn exit_parse_error<'v>(argv: &[&'v OsStr], error: usage_rs::Error<'static, 'v>) -> ! {
     match error {
         usage_rs::Error::Help { cmd, long } => {
-            print!("{}", Cli::render_help(cmd, long).unwrap_or_default());
+            out!("{}", Cli::render_help(cmd, long).unwrap_or_default());
             std::process::exit(0);
         }
         usage_rs::Error::Version { .. } => {
-            println!("oxiclean {}", env!("CARGO_PKG_VERSION"));
+            outln!("oxiclean {}", env!("CARGO_PKG_VERSION"));
             std::process::exit(0);
         }
         error => {

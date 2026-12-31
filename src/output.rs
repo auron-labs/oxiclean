@@ -1,8 +1,34 @@
 //! Output mode (quiet / JSON / verbose) and the status lines every operation prints.
 
 use colored::Colorize;
+use std::fmt;
 use std::io::{self, Write};
 use std::sync::OnceLock;
+
+/// Writes to stdout, dropping what cannot be written: `println!` panics on a
+/// closed pipe or a full disk, which would end the run before it cleaned.
+pub(crate) fn write_stdout(args: fmt::Arguments<'_>) {
+    let _ = io::stdout().lock().write_fmt(args);
+}
+
+/// `print!` through [`write_stdout`].
+macro_rules! out {
+    ($($arg:tt)*) => {
+        $crate::output::write_stdout(format_args!($($arg)*))
+    };
+}
+
+/// `println!` through [`write_stdout`].
+macro_rules! outln {
+    () => {
+        $crate::output::write_stdout(format_args!("\n"))
+    };
+    ($($arg:tt)*) => {
+        $crate::output::write_stdout(format_args!("{}\n", format_args!($($arg)*)))
+    };
+}
+
+pub(crate) use {out, outln};
 
 #[derive(Clone, Copy, Default)]
 struct Mode {
@@ -54,7 +80,7 @@ pub(crate) fn confirm(msg: &str) -> bool {
     if is_json() {
         return false;
     }
-    print!("  {} {} ", "?".cyan().bold(), msg);
+    out!("  {} {} ", "?".cyan().bold(), msg);
     io::stdout().flush().ok();
     let mut input = String::new();
     io::stdin().read_line(&mut input).ok();
@@ -65,24 +91,24 @@ pub(crate) fn banner() {
     if is_quiet() || is_json() {
         return;
     }
-    println!();
-    println!(
+    outln!();
+    outln!(
         "    {} {}  {}",
         "⚡ Oxi".cyan().bold(),
         "Clean".white().bold(),
         concat!("v", env!("CARGO_PKG_VERSION")).dimmed()
     );
-    println!(
+    outln!(
         "    {}",
         "Fast Cross-Distribution Linux System Cleaner".white()
     );
-    println!(
+    outln!(
         "    {}",
         "──────────────────────────────────────────────"
             .cyan()
             .dimmed()
     );
-    println!();
+    outln!();
 }
 
 // Section, success, warning and error lines are action results: only JSON mode
@@ -92,29 +118,29 @@ pub(crate) fn section(title: &str) {
     if is_json() {
         return;
     }
-    println!();
-    println!("  {} {}", "━━▶".cyan().bold(), title.white().bold());
+    outln!();
+    outln!("  {} {}", "━━▶".cyan().bold(), title.white().bold());
 }
 
 pub(crate) fn success(msg: &str) {
     if is_json() {
         return;
     }
-    println!("    {} {}", "✔".green().bold(), msg);
+    outln!("    {} {}", "✔".green().bold(), msg);
 }
 
 pub(crate) fn warning(msg: &str) {
     if is_json() {
         return;
     }
-    println!("    {} {}", "⚠".yellow().bold(), msg);
+    outln!("    {} {}", "⚠".yellow().bold(), msg);
 }
 
 pub(crate) fn error(msg: &str) {
     if is_json() {
         return;
     }
-    println!("    {} {}", "✘".red().bold(), msg);
+    outln!("    {} {}", "✘".red().bold(), msg);
 }
 
 // Info, skip and detail lines are chatter: quiet mode hides them too.
@@ -123,14 +149,14 @@ pub(crate) fn info(msg: &str) {
     if is_quiet() || is_json() {
         return;
     }
-    println!("    {} {}", "ℹ".blue(), msg);
+    outln!("    {} {}", "ℹ".blue(), msg);
 }
 
 pub(crate) fn skip(msg: &str) {
     if is_quiet() || is_json() {
         return;
     }
-    println!("    {} {}", "⊘".dimmed(), msg.dimmed());
+    outln!("    {} {}", "⊘".dimmed(), msg.dimmed());
 }
 
 /// Indented row beneath an action result.
@@ -138,7 +164,7 @@ pub(crate) fn detail(msg: &str) {
     if is_quiet() || is_json() {
         return;
     }
-    println!("      {msg}");
+    outln!("      {msg}");
 }
 
 pub(crate) fn format_size(bytes: u64) -> String {

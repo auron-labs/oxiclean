@@ -4,7 +4,7 @@ mod common;
 use common::*;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 fn oxiclean() -> Command {
     Command::new(env!("CARGO_BIN_EXE_oxiclean"))
@@ -2275,5 +2275,46 @@ fn test_projects_mixed_monorepo_ownership_order_and_aggregate_contract() {
             "normal run must preserve {}",
             artifact.display()
         );
+    }
+}
+
+/// Every write to `/dev/full` fails, as one to a closed pipe or a full disk does.
+fn stdout_that_fails() -> Stdio {
+    Stdio::from(
+        fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap(),
+    )
+}
+
+#[test]
+fn test_a_stdout_that_cannot_be_written_does_not_end_the_run() {
+    let root = temp_root();
+    let files = cache_and_trash_fixture(&root);
+    let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
+        .args(["--cache", "--trash", "--yes"])
+        .stdout(stdout_that_fails())
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(files.iter().all(|file| !file.exists()), "{output:?}");
+}
+
+#[test]
+fn test_a_json_run_and_the_refusals_keep_their_exit_status_without_a_stdout() {
+    let root = temp_root();
+    for (args, status) in [
+        (vec!["--cache", "--json", "--yes"], 0),
+        (vec![], 1),
+        (vec!["--update", "--json"], 2),
+    ] {
+        let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
+            .args(&args)
+            .stdout(stdout_that_fails())
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
     }
 }

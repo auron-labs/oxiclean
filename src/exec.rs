@@ -14,7 +14,7 @@ use std::sync::mpsc::{self, TryRecvError};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use crate::output;
+use crate::output::{self, outln};
 use crate::roots;
 
 pub(crate) const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
@@ -162,7 +162,7 @@ fn replay_stderr(stderr: &[u8]) {
     }
     let text = String::from_utf8_lossy(stderr);
     for line in text.lines().filter(|l| !l.trim().is_empty()).take(5) {
-        println!("      {}", line.dimmed());
+        outln!("      {}", line.dimmed());
     }
 }
 

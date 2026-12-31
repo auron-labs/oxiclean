@@ -27,9 +27,10 @@ use semver::Version;
 use serde::Deserialize;
 use tempfile::TempDir;
 
+use crate::exec;
+use crate::output::{self, outln};
 use crate::removal::FileIdentity;
 use crate::roots::effective_uid;
-use crate::{exec, output};
 
 const REPO: &str = "auron-labs/oxiclean";
 
@@ -494,7 +495,7 @@ fn run_with_backend<B: UpdateBackend>(backend: &mut B, yes: bool) -> i32 {
         return 0;
     }
 
-    println!(
+    outln!(
         "  {} {} {} {}",
         "Update available:".bold(),
         current.yellow(),
@@ -503,11 +504,11 @@ fn run_with_backend<B: UpdateBackend>(backend: &mut B, yes: bool) -> i32 {
     );
     let notes = release.body.as_deref().unwrap_or("").trim();
     if !notes.is_empty() && !output::is_quiet() {
-        println!();
+        outln!();
         for line in notes.lines() {
-            println!("  {line}");
+            outln!("  {line}");
         }
-        println!();
+        outln!();
     }
 
     if !yes && !output::confirm(&format!("Upgrade to {latest}? [y/N]:")) {
