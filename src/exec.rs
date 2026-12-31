@@ -107,8 +107,9 @@ fn trusted_command(cmd: &str, args: &[&str], envs: &[(&str, &Path)]) -> Command 
 // ── Trusted execution ──
 
 /// Run a trusted command with visible output in human mode; JSON captures it.
+#[must_use]
 pub(crate) fn run(cmd: &str, args: &[&str]) -> bool {
-    run_trusted(cmd, args, &[], !output::is_json())
+    finish(trusted_command(cmd, args, &[]), !output::is_json())
 }
 
 /// Run a trusted command without letting its own chatter into our report.
@@ -132,12 +133,14 @@ pub(crate) fn run(cmd: &str, args: &[&str]) -> bool {
 ///
 /// `envs` are added to the child's environment (e.g. a validated
 /// `XDG_CACHE_HOME`), on top of the trusted `PATH`.
+#[must_use]
 pub(crate) fn run_quiet(cmd: &str, args: &[&str], envs: &[(&str, &Path)]) -> bool {
-    run_trusted(cmd, args, envs, output::is_verbose())
+    finish(trusted_command(cmd, args, envs), output::is_verbose())
 }
 
-fn run_trusted(cmd: &str, args: &[&str], envs: &[(&str, &Path)], inherit_stdio: bool) -> bool {
-    let mut command = trusted_command(cmd, args, envs);
+/// Run `command` to completion, either inheriting stdio or capturing it and
+/// replaying what a failure printed.
+fn finish(mut command: Command, inherit_stdio: bool) -> bool {
     if inherit_stdio {
         return command.status().is_ok_and(|s| s.success());
     }
@@ -150,6 +153,12 @@ fn run_trusted(cmd: &str, args: &[&str], envs: &[(&str, &Path)], inherit_stdio: 
         }
         Err(_) => false,
     }
+}
+
+/// [`replay_stderr`], falling back to stdout: some tools report errors there.
+fn replay_failure(stdout: &[u8], stderr: &[u8]) {
+    let blank = stderr.trim_ascii().is_empty();
+    replay_stderr(if blank { stdout } else { stderr });
 }
 
 /// Print a failed command's captured stderr, indented and dimmed to read as
@@ -196,6 +205,68 @@ pub(crate) fn capture_trusted(cmd: &str, args: &[&str]) -> Option<String> {
     out.status
         .success()
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+/// What a listing command came to. A tool that cannot look prints nothing, the
+/// same as one that found nothing.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Listing {
+    Found(String),
+    Nothing,
+    /// It could not be run or it failed; what it said has been shown.
+    Failed,
+}
+
+/// How a tool exits when it has nothing to list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WhenEmpty {
+    Exit0,
+    /// Status 1 with no output, as `pacman -Qdtq` does. It fails with status 1
+    /// too, but then prints an `error:` line.
+    Exit1,
+}
+
+fn classify_listing(code: Option<i32>, stdout: &str, stderr: &str, empty: WhenEmpty) -> Listing {
+    let stdout = stdout.trim();
+    let failed = || stderr.lines().any(|line| line.starts_with("error:"));
+    match code {
+        Some(0) if stdout.is_empty() => Listing::Nothing,
+        Some(0) => Listing::Found(stdout.to_string()),
+        Some(1) if empty == WhenEmpty::Exit1 && stdout.is_empty() && !failed() => Listing::Nothing,
+        _ => Listing::Failed,
+    }
+}
+
+/// [`capture_trusted`] for a listing, telling an empty one from a failed one.
+pub(crate) fn list_trusted(cmd: &str, args: &[&str], empty: WhenEmpty) -> Listing {
+    let Some(target) = resolve_trusted(cmd) else {
+        note(&format!("{cmd} is not in a directory trusted for root"));
+        return Listing::Failed;
+    };
+    let out = match trusted_command(&target, args, &[]).output() {
+        Ok(out) => out,
+        Err(error) => {
+            note(&format!("{cmd} could not be started: {error}"));
+            return Listing::Failed;
+        }
+    };
+    let listing = classify_listing(
+        out.status.code(),
+        &String::from_utf8_lossy(&out.stdout),
+        &String::from_utf8_lossy(&out.stderr),
+        empty,
+    );
+    if listing == Listing::Failed {
+        replay_failure(&out.stdout, &out.stderr);
+    }
+    listing
+}
+
+/// A dimmed line of explanation, indented like a replayed failure.
+fn note(msg: &str) {
+    if !output::is_json() {
+        outln!("      {}", msg.dimmed());
+    }
 }
 
 // ── Privilege ──
@@ -266,48 +337,105 @@ pub(crate) fn privilege() -> Privilege {
 
 /// Run `cmd` through the recorded privilege helper with visible output
 /// (see [`run`]).
+#[must_use]
 pub(crate) fn elevated(cmd: &str, args: &[&str]) -> bool {
     elevate_with(privilege(), cmd, args, false)
 }
 
 /// Like [`elevated`], but captured per [`run_quiet`].
+#[must_use]
 pub(crate) fn elevated_quiet(cmd: &str, args: &[&str]) -> bool {
     elevate_with(privilege(), cmd, args, true)
 }
 
-/// The single choke point for privileged execution. `Root` runs the command
-/// directly because we are already uid 0; `None` means no escalation tool
-/// exists, so nothing is spawned (the caller should already have warned the
-/// user).
+/// [`elevated_quiet`] for a command that only takes "yes" at a prompt: `input`
+/// is written to its stdin. True when it exited 0 and got all of `input`.
+#[must_use]
+pub(crate) fn elevated_quiet_with_input(cmd: &str, args: &[&str], input: &[u8]) -> bool {
+    elevate_with_input(privilege(), cmd, args, input)
+}
+
+/// The command that runs `cmd` with root rights, or why there is none. `Root`
+/// runs it directly because we are already uid 0.
 ///
-/// Both the helper and the target command are resolved through
-/// [`resolve_trusted`], so neither is looked up in the caller's `$PATH`. Callers
-/// keep passing bare names and inherit the guarantee.
+/// Both the helper and the target command are resolved through `resolve`
+/// ([`resolve_trusted`]), so neither is looked up in the caller's `$PATH`.
+/// Callers keep passing bare names and inherit the guarantee. There is no
+/// fallback: with root behind the call, "not in a trusted directory" must never
+/// mean "try anywhere".
+fn elevated_command(
+    privilege: Privilege,
+    cmd: &str,
+    args: &[&str],
+    resolve: impl Fn(&str) -> Option<String>,
+) -> Result<Command, String> {
+    if privilege == Privilege::None {
+        return Err("not run: not root, and neither sudo nor doas was found".to_string());
+    }
+    let trusted = |name: &str| {
+        resolve(name).ok_or_else(|| {
+            format!(
+                "not run: {name} is not in a directory trusted for root ({})",
+                TRUSTED_BIN_DIRS.join(", ")
+            )
+        })
+    };
+    let target = trusted(cmd)?;
+    if privilege == Privilege::Root {
+        return Ok(trusted_command(&target, args, &[]));
+    }
+    let mut command = trusted_command(&trusted(privilege.name())?, &[&target], &[]);
+    command.args(args);
+    Ok(command)
+}
+
+/// The single choke point for privileged execution (see [`elevated_command`]).
 fn elevate_with(privilege: Privilege, cmd: &str, args: &[&str], quiet: bool) -> bool {
-    // Refuse rather than fall back to a $PATH lookup: with root behind the
-    // call, "not in a trusted directory" must never mean "try anywhere".
-    let Some(target) = resolve_trusted(cmd) else {
+    match elevated_command(privilege, cmd, args, resolve_trusted) {
+        Ok(command) => {
+            let inherit_stdio = if quiet {
+                output::is_verbose()
+            } else {
+                !output::is_json()
+            };
+            finish(command, inherit_stdio)
+        }
+        Err(reason) => {
+            note(&reason);
+            false
+        }
+    }
+}
+
+fn elevate_with_input(privilege: Privilege, cmd: &str, args: &[&str], input: &[u8]) -> bool {
+    let mut command = match elevated_command(privilege, cmd, args, resolve_trusted) {
+        Ok(command) => command,
+        Err(reason) => {
+            note(&reason);
+            return false;
+        }
+    };
+    command.stdin(Stdio::piped());
+    if !output::is_verbose() {
+        command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    }
+    let Ok(mut child) = command.spawn() else {
         return false;
     };
-    let run_it = |cmd: &str, args: &[&str]| {
-        if quiet {
-            run_quiet(cmd, args, &[])
-        } else {
-            run(cmd, args)
-        }
+    // Written from a thread: the command may fill its output pipes before it
+    // reads, which would deadlock a writer that nobody is draining them for.
+    let writer = child.stdin.take().map(|mut stdin| {
+        let input = input.to_vec();
+        std::thread::spawn(move || stdin.write_all(&input).is_ok())
+    });
+    let Ok(out) = child.wait_with_output() else {
+        return false;
     };
-    match privilege {
-        Privilege::Root => run_it(&target, args),
-        Privilege::Sudo | Privilege::Doas => {
-            let Some(helper) = resolve_trusted(privilege.name()) else {
-                return false;
-            };
-            let mut helper_args = vec![target.as_str()];
-            helper_args.extend_from_slice(args);
-            run_it(&helper, &helper_args)
-        }
-        Privilege::None => false,
+    let delivered = writer.is_some_and(|writer| writer.join().unwrap_or(false));
+    if !out.status.success() {
+        replay_failure(&out.stdout, &out.stderr);
     }
+    delivered && out.status.success()
 }
 
 /// Cache the user's password / authorisation for `privilege`.
@@ -512,6 +640,37 @@ pub(crate) fn capture_user_env(
         .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_string())
 }
 
+/// [`run`] for the caller's own tool, found on their `PATH`. No time limit, for
+/// work that can take minutes.
+#[must_use]
+pub(crate) fn run_user(cmd: &str, args: &[&str]) -> bool {
+    let Some(target) = resolve_user(cmd) else {
+        note(&format!("{cmd} was not found in your PATH"));
+        return false;
+    };
+    let mut command = Command::new(target);
+    command.args(args);
+    finish(command, !output::is_json())
+}
+
+/// Stdout of [`run_user`]'s kind of command when it succeeded, trimmed.
+pub(crate) fn capture_user_unbounded(cmd: &str, args: &[&str]) -> Option<String> {
+    let Some(target) = resolve_user(cmd) else {
+        note(&format!("{cmd} was not found in your PATH"));
+        return None;
+    };
+    let out = Command::new(target)
+        .args(args)
+        .stdin(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        replay_failure(&out.stdout, &out.stderr);
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
 /// Run a bounded user command without allowing its normal chatter into reports.
 pub(crate) fn run_quiet_user(
     cmd: &str,
@@ -526,13 +685,7 @@ pub(crate) fn run_quiet_user(
         let _ = io::stdout().write_all(&output.stdout);
         let _ = io::stderr().write_all(&output.stderr);
     } else if !output.success {
-        // MSBuild-based tools report errors on stdout.
-        let explanation = if output.stderr.trim_ascii().is_empty() {
-            &output.stdout
-        } else {
-            &output.stderr
-        };
-        replay_stderr(explanation);
+        replay_failure(&output.stdout, &output.stderr);
     }
     output.success
 }
@@ -891,6 +1044,62 @@ esac
             true
         ));
         assert!(!acquire_privilege(Privilege::None));
+    }
+
+    #[test]
+    fn test_input_reaches_each_prompt_of_an_elevated_command() {
+        let script = "read first && read second && [ \"$first$second\" = yn ]";
+        assert!(elevate_with_input(
+            Privilege::Root,
+            "sh",
+            &["-c", script],
+            b"y\nn\n"
+        ));
+        assert!(!elevate_with_input(
+            Privilege::Root,
+            "sh",
+            &["-c", script],
+            b"y\ny\n"
+        ));
+    }
+
+    #[test]
+    fn test_a_command_that_is_not_started_says_why() {
+        let reason = |privilege, found: &[&str]| {
+            elevated_command(privilege, "pacman", &[], |name| {
+                found.contains(&name).then(|| format!("/usr/bin/{name}"))
+            })
+            .err()
+            .unwrap_or_default()
+        };
+        assert!(reason(Privilege::None, &["pacman"]).contains("neither sudo nor doas"));
+        assert!(reason(Privilege::Sudo, &["sudo"]).starts_with("not run: pacman is not in"));
+        assert!(reason(Privilege::Doas, &["pacman"]).starts_with("not run: doas is not in"));
+        assert_eq!(reason(Privilege::Sudo, &["pacman", "sudo"]), "");
+    }
+
+    #[test]
+    fn test_a_failed_listing_is_not_an_empty_one() {
+        use Listing::{Failed, Found, Nothing};
+        use WhenEmpty::{Exit0, Exit1};
+        let warning = "warning: database file for 'core' does not exist";
+        let error = "error: failed to initialize alpm library";
+        for (code, stdout, stderr, empty, expected) in [
+            (Some(0), "a\nb\n", "", Exit0, Found("a\nb".to_string())),
+            (Some(0), "\n", "", Exit0, Nothing),
+            (Some(1), "", "", Exit0, Failed),
+            (Some(1), "", "", Exit1, Nothing),
+            (Some(1), "", warning, Exit1, Nothing),
+            (Some(1), "", error, Exit1, Failed),
+            (Some(1), "a", "", Exit1, Failed),
+            (None, "", "", Exit1, Failed),
+        ] {
+            assert_eq!(
+                classify_listing(code, stdout, stderr, empty),
+                expected,
+                "{code:?} {stdout:?} {stderr:?}"
+            );
+        }
     }
 
     #[test]

@@ -6,6 +6,7 @@ use colored::Colorize;
 use super::{elevated_delete_under, elevated_rm, Delete};
 use crate::cli::RunOptions;
 use crate::detect::SystemInfo;
+use crate::exec::{Listing, WhenEmpty};
 use crate::{exec, output, removal, roots};
 
 /// Number of installed Flatpak refs across both the user and system
@@ -45,8 +46,10 @@ pub(crate) fn flatpak(opts: RunOptions, sys: &SystemInfo) -> u64 {
     // they want to know is how many runtimes went away.
     let before = flatpak_ref_count();
 
-    let user_ok = exec::run_quiet("flatpak", &["uninstall", "--unused", "-y"], &[]);
-    let system_ok = exec::elevated_quiet("flatpak", &["uninstall", "--unused", "-y"]);
+    // Without a scope flag each run reaches for both installations: the user
+    // one would ask for authorisation, and the root one would take root's own.
+    let user_ok = exec::run_quiet("flatpak", &["uninstall", "--user", "--unused", "-y"], &[]);
+    let system_ok = exec::elevated_quiet("flatpak", &["uninstall", "--system", "--unused", "-y"]);
     if !user_ok {
         output::error("Failed to remove unused runtimes from the user installation");
     }
@@ -71,7 +74,9 @@ pub(crate) fn flatpak(opts: RunOptions, sys: &SystemInfo) -> u64 {
     let mut freed =
         roots::xdg_data_join("flatpak/repo/tmp").map_or(0, |dir| removal::rm_contents(&dir));
     freed += clear_var_tmp_caches(Path::new("/var/tmp"));
-    elevated_delete_under(Path::new("/var/lib/flatpak/repo/tmp"), Delete::Contents);
+    if !elevated_delete_under(Path::new("/var/lib/flatpak/repo/tmp"), Delete::Contents) {
+        output::error("Could not clear /var/lib/flatpak/repo/tmp");
+    }
 
     // The runtime count above is already this section's result line, so only
     // add a second one when the tmp-dir sweep actually reclaimed something.
@@ -125,7 +130,11 @@ pub(crate) fn snap(opts: RunOptions, sys: &SystemInfo) -> u64 {
         return 0;
     }
 
-    let out = exec::capture_trusted("snap", &["list", "--all"]).unwrap_or_default();
+    let listing = exec::list_trusted("snap", &["list", "--all"], WhenEmpty::Exit0);
+    let out = match &listing {
+        Listing::Found(out) => out.as_str(),
+        _ => "",
+    };
     let disabled: Vec<(&str, &str)> = out
         .lines()
         .filter(|l| l.contains("disabled"))
@@ -135,7 +144,9 @@ pub(crate) fn snap(opts: RunOptions, sys: &SystemInfo) -> u64 {
         })
         .collect();
 
-    if disabled.is_empty() {
+    if listing == Listing::Failed {
+        output::error("Could not list snaps (snap list --all failed)");
+    } else if disabled.is_empty() {
         output::info("No disabled snap revisions found");
     } else {
         output::info(&format!("Found {} disabled revision(s)", disabled.len()));

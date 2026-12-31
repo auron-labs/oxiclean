@@ -5,6 +5,7 @@ use colored::Colorize;
 use super::{elevated_delete_under, elevated_rm, nix, should_deep, Delete};
 use crate::cli::RunOptions;
 use crate::detect::{self, DiskType, Distro, SystemInfo};
+use crate::exec::{Listing, WhenEmpty};
 use crate::{exec, output, removal};
 
 const PACMAN_CACHE: &str = "/var/cache/pacman/pkg";
@@ -35,8 +36,8 @@ fn rpm_manager() -> &'static str {
 /// See https://forum.endeavouros.com/t/error-cleaning-package-cache/73965
 pub(super) fn cleanup_pacman_partial_downloads() {
     let leftovers = find_partial_downloads(Path::new(PACMAN_CACHE));
-    if !leftovers.is_empty() {
-        elevated_rm(&leftovers, true);
+    if !leftovers.is_empty() && !elevated_rm(&leftovers, true) {
+        output::warning("Could not remove pacman's partial downloads first");
     }
 }
 
@@ -292,7 +293,9 @@ fn run_cache_cleaners(
                 opts,
                 "Run pacman -Scc? (removes ALL cached packages) [y/N]:",
             ) {
-                if exec::elevated_quiet("pacman", &["-Scc", "--noconfirm"]) {
+                // `--noconfirm` takes each prompt's default, and "remove all
+                // files from cache?" defaults to no.
+                if exec::elevated_quiet_with_input("pacman", &["-Scc"], b"y\ny\n") {
                     output::success("pacman deep clean done");
                 } else {
                     output::error("pacman -Scc failed");
@@ -356,6 +359,9 @@ fn run_cache_cleaners(
                 if !clean_all {
                     output::skip("Cached current versions kept — remove them with --deep");
                 }
+            } else if !cache_dir.is_some_and(Path::is_dir) {
+                // It exits 1 when there is no cache directory at all.
+                output::skip("No xbps cache directory — nothing to clean");
             } else {
                 output::error(&format!("xbps-remove {flag} failed"));
             }
@@ -409,7 +415,9 @@ fn run_cache_cleaners(
                     if exec::elevated_quiet("eclean", &["packages"]) {
                         output::success("Binary packages cleaned");
                     } else {
-                        output::error("eclean packages failed");
+                        // Not a failure of the run: it is unknown how it exits
+                        // when there are no binary packages.
+                        output::warning("eclean packages did not finish cleanly");
                     }
                 }
             } else {
@@ -479,11 +487,17 @@ pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
 
     match distro {
         Distro::Arch => {
-            let out = exec::capture_trusted("pacman", &["-Qdtq"]).unwrap_or_default();
-            if out.is_empty() {
-                output::success("No orphans found");
-                return 0;
-            }
+            let out = match exec::list_trusted("pacman", &["-Qdtq"], WhenEmpty::Exit1) {
+                Listing::Found(out) => out,
+                Listing::Nothing => {
+                    output::success("No orphans found");
+                    return 0;
+                }
+                Listing::Failed => {
+                    output::error("Could not list orphaned packages (pacman -Qdtq failed)");
+                    return 0;
+                }
+            };
             let pkgs: Vec<&str> = out.lines().collect();
             output::info(&format!("Found {} orphan(s):", pkgs.len()));
             for p in &pkgs {
@@ -532,8 +546,17 @@ pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
         }
 
         Distro::Suse => {
-            let out =
-                exec::capture_trusted("zypper", &["packages", "--orphaned"]).unwrap_or_default();
+            let args = ["packages", "--orphaned"];
+            let out = match exec::list_trusted("zypper", &args, WhenEmpty::Exit0) {
+                Listing::Found(out) => out,
+                Listing::Nothing => String::new(),
+                Listing::Failed => {
+                    output::error(
+                        "Could not list orphaned packages (zypper packages --orphaned failed)",
+                    );
+                    return 0;
+                }
+            };
             let pkgs: Vec<&str> = out
                 .lines()
                 .filter(|l| l.contains('|') && !l.contains("---") && !l.contains("Name"))
@@ -572,10 +595,11 @@ pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
                 return 0;
             }
             output::info("Removing orphans...");
+            // Exits 0 with nothing to remove, which does not say anything was.
             if exec::elevated("xbps-remove", &["-o", "-y"]) {
-                output::success("Orphans removed");
+                output::success("Orphan removal finished");
             } else {
-                output::warning("No orphans found or removal failed");
+                output::error("xbps-remove -o failed");
             }
         }
 
@@ -608,7 +632,7 @@ pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
             }
             output::info("Removing orphans...");
             if exec::elevated("eopkg", &["remove-orphans", "-y"]) {
-                output::success("Orphans removed");
+                output::success("Orphan removal finished");
             } else {
                 output::warning("No orphans or removal failed");
             }

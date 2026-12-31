@@ -24,6 +24,10 @@ pub(super) fn nix_gc(opts: RunOptions, disk_type: DiskType) -> u64 {
 /// multi-user installs and skips `nix store --optimise` on HDDs, where it can
 /// take hours.
 ///
+/// The user's own collection and profile history run from their `PATH`: a
+/// single-user install keeps Nix in `~/.nix-profile/bin`, which the trusted
+/// lookup cannot see.
+///
 /// Nix prints what it freed on its last stdout line, counted from each store
 /// path as it deletes it. That is exact and free, where measuring it means
 /// walking a store that is routinely tens of gigabytes. Runs whose output is
@@ -35,7 +39,7 @@ pub(super) fn collect_garbage(opts: RunOptions, disk_type: DiskType) -> u64 {
     let mut freed = 0u64;
 
     output::info("Collecting garbage (user)...");
-    match exec::capture_trusted("nix-collect-garbage", &[]) {
+    match exec::capture_user_unbounded("nix-collect-garbage", &[]) {
         Some(out) => freed += parse_nix_freed(&out).unwrap_or(0),
         None => output::error("Nix garbage collection (user) failed"),
     }
@@ -52,7 +56,7 @@ pub(super) fn collect_garbage(opts: RunOptions, disk_type: DiskType) -> u64 {
         "Delete old Nix generations? (removes all but current) [y/N]:",
     ) {
         output::info("Removing old generations...");
-        let user_ok = exec::run("nix-collect-garbage", &["-d"]);
+        let user_ok = exec::run_user("nix-collect-garbage", &["-d"]);
         let system_ok = !multiuser || exec::elevated("nix-collect-garbage", &["-d"]);
         if user_ok && system_ok {
             output::success("Old generations removed");
@@ -66,17 +70,24 @@ pub(super) fn collect_garbage(opts: RunOptions, disk_type: DiskType) -> u64 {
         // versions of the default profile so their store paths become
         // collectable. It needs the new `nix` CLI with flakes enabled, so a
         // failure is a warning, not an error.
-        if exec::which_trusted("nix") && !exec::run("nix", &["profile", "wipe-history"]) {
+        if exec::which("nix") && !exec::run_user("nix", &["profile", "wipe-history"]) {
             output::warning("nix profile wipe-history failed (flakes may be disabled)");
         }
 
         if disk_type == DiskType::HDD {
             output::info(
-                "Skipping store optimise on HDD (too slow). Run manually: nix store --optimise",
+                "Skipping store optimise on HDD (too slow). Run manually: nix-store --optimise",
             );
         } else {
             output::info("Optimising Nix store (hard-linking identical files)...");
-            if exec::elevated("nix", &["store", "--optimise"]) {
+            // A daemon-owned store takes root; a single-user one is the user's.
+            let args = ["--optimise"];
+            let optimised = if multiuser {
+                exec::elevated("nix-store", &args)
+            } else {
+                exec::run_user("nix-store", &args)
+            };
+            if optimised {
                 output::success("Store optimised");
             } else {
                 output::error("Store optimise failed");
@@ -114,6 +125,50 @@ fn parse_nix_freed(text: &str) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{isolated, write_executable};
+    use std::fs;
+
+    #[test]
+    fn test_nix_tools_found_only_on_the_user_path_collect_the_users_garbage() {
+        let Some(dir) = isolated(
+            concat!(
+                module_path!(),
+                "::test_nix_tools_found_only_on_the_user_path_collect_the_users_garbage"
+            ),
+            "profile",
+            |dir| {
+                for tool in ["nix", "nix-store", "nix-collect-garbage"] {
+                    write_executable(
+                        &dir.join(tool),
+                        "#!/bin/sh\necho \"${0##*/} $*\" >> \"$LOG\"\n\
+                         echo '3 store paths deleted, 2.0 KiB freed'\n",
+                    );
+                }
+                vec![("PATH", dir.into()), ("LOG", dir.join("log").into())]
+            },
+        ) else {
+            return;
+        };
+        let opts = RunOptions {
+            deep: true,
+            ..RunOptions::default()
+        };
+
+        assert_eq!(collect_garbage(opts, DiskType::SSD), 2048);
+
+        // No privilege helper is recorded here, so nothing runs as root; a
+        // daemon-owned store is optimised only as root.
+        let mut expected = vec![
+            "nix-collect-garbage ",
+            "nix-collect-garbage -d",
+            "nix profile wipe-history",
+        ];
+        if !detect::nix_is_multiuser() {
+            expected.push("nix-store --optimise");
+        }
+        let log = fs::read_to_string(dir.join("log")).unwrap();
+        assert_eq!(log.lines().collect::<Vec<_>>(), expected);
+    }
 
     #[test]
     fn test_parse_nix_freed_reads_the_size_not_the_path_count() {

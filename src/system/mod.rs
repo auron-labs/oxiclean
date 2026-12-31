@@ -71,6 +71,7 @@ pub(super) enum Delete {
 
 /// Delete entries under a root-owned directory through the privilege helper.
 /// A directory that does not exist has nothing to delete and counts as success.
+#[must_use]
 pub(super) fn elevated_delete_under(dir: &Path, what: Delete) -> bool {
     if !dir.is_dir() {
         return true;
@@ -96,6 +97,7 @@ fn rm_args(paths: &[PathBuf], recursive: bool) -> Option<Vec<&str>> {
 }
 
 /// Remove exactly `paths` through the privilege helper.
+#[must_use]
 pub(super) fn elevated_rm(paths: &[PathBuf], recursive: bool) -> bool {
     rm_args(paths, recursive).is_some_and(|args| exec::elevated_quiet("rm", &args))
 }
