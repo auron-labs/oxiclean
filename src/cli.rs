@@ -6,7 +6,7 @@ use std::str::FromStr;
 
 use usage_rs::spec::ValueEnum as _;
 
-use crate::projects;
+use crate::{keep, projects};
 
 /// One cleanup operation. Declaration order is the order they run in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, usage_rs::ValueEnum)]
@@ -260,6 +260,12 @@ pub(crate) struct Cli {
     )]
     pub(crate) skip: Vec<Op>,
 
+    /// Keep entries of the cache directory when cleaning it (--cache, --all,
+    /// --full): names or paths, separated by ':'. A path keeps the whole entry
+    /// it lies in. Adds to what is kept anyway and to OXICLEAN_KEEP.
+    #[usage(long, value_name = "NAMES")]
+    pub(crate) keep: Vec<String>,
+
     /// Enable aggressive/deep cleaning mode
     #[usage(short = 'd', long)]
     pub(crate) deep: bool,
@@ -374,12 +380,14 @@ pub(crate) struct Selected {
 pub(crate) struct Selection {
     ops: Vec<Selected>,
     projects_root: Option<PathBuf>,
+    keep: keep::List,
 }
 
 impl Selection {
-    /// Misplaced `--skip` values are the usage errors left to this layer, so
-    /// they reach `--json` callers as a JSON error object like the rest.
-    pub(crate) fn resolve(cli: &Cli) -> Result<Selection, String> {
+    /// Misplaced `--skip` and `--keep` values are the usage errors left to
+    /// this layer, so they reach `--json` callers as a JSON error object like
+    /// the rest. `env` reads a variable, as [`env_text`] does.
+    pub(crate) fn resolve(cli: &Cli, env: &EnvText) -> Result<Selection, String> {
         if !cli.skip.is_empty() && !cli.all && !cli.full {
             return Err("--skip only works together with --all or --full".to_string());
         }
@@ -389,7 +397,7 @@ impl Selection {
                 op.name()
             ));
         }
-        let ops = Op::ALL
+        let ops: Vec<Selected> = Op::ALL
             .iter()
             .filter(|&&op| op != Op::Projects)
             .filter_map(|&op| {
@@ -399,10 +407,17 @@ impl Selection {
                 selected.then_some(Selected { op, explicit })
             })
             .collect();
+        let cleans_cache = ops.iter().any(|s| s.op == Op::Cache);
         Ok(Selection {
+            keep: keep_list(cli, cleans_cache, env)?,
             ops,
             projects_root: cli.projects_root.clone(),
         })
+    }
+
+    /// What `--cache` keeps because it was asked to.
+    pub(crate) fn keep(&self) -> &keep::List {
+        &self.keep
     }
 
     pub(crate) fn ops(&self) -> &[Selected] {
@@ -428,6 +443,40 @@ impl Selection {
     /// when it is present.
     pub(crate) fn projects_root(&self) -> Option<&std::path::Path> {
         self.projects_root.as_deref()
+    }
+}
+
+/// Reads an environment variable that holds text.
+pub(crate) type EnvText = dyn Fn(&str) -> Result<Option<String>, String>;
+
+/// `None` when `name` is not set. A value that is not valid UTF-8 is an error: a
+/// setting that cannot be read must not pass for one that is not there.
+pub(crate) fn env_text(name: &str) -> Result<Option<String>, String> {
+    match std::env::var(name) {
+        Ok(value) => Ok(Some(value)),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(format!("{name} is not valid UTF-8")),
+    }
+}
+
+/// Only a run that cleans the cache reads the variable, so a value it cannot use
+/// stops no other run.
+fn keep_list(cli: &Cli, cleans_cache: bool, env: &EnvText) -> Result<keep::List, String> {
+    if !cleans_cache {
+        if cli.keep.is_empty() {
+            return Ok(keep::List::default());
+        }
+        return Err(if cli.all || cli.full {
+            "--keep has nothing to keep: --skip cache leaves the cache alone"
+        } else {
+            "--keep only works when the cache is cleaned (--cache, --all or --full)"
+        }
+        .to_string());
+    }
+    let list = keep::List::parse(&cli.keep, env(keep::ENV)?.as_deref());
+    match list.problem() {
+        Some(why) => Err(why),
+        None => Ok(list),
     }
 }
 
@@ -458,8 +507,13 @@ mod tests {
         Cli::render_failure(&argv, &error)
     }
 
+    /// Resolution with no variable set.
+    fn try_resolve(cli: &Cli) -> Result<Selection, String> {
+        Selection::resolve(cli, &|_| Ok(None))
+    }
+
     fn resolve(args: &[&str]) -> Selection {
-        Selection::resolve(&parse(args)).unwrap()
+        try_resolve(&parse(args)).unwrap()
     }
 
     fn ops(selection: &Selection) -> Vec<Op> {
@@ -482,7 +536,7 @@ mod tests {
         assert!(cli.run_options().deep);
         assert!(!cli.run_options().yes, "prompts still apply");
 
-        let selection = Selection::resolve(&cli).unwrap();
+        let selection = try_resolve(&cli).unwrap();
         let every: Vec<Op> = Op::ALL
             .into_iter()
             .filter(|&op| op != Op::Projects)
@@ -564,7 +618,7 @@ mod tests {
             }
             let name = op.name();
             let cli = parse(&["oxiclean", "--all", "--skip", name.as_str()]);
-            assert_eq!(Selection::resolve(&cli).is_ok(), op.in_all(), "{op:?}");
+            assert_eq!(try_resolve(&cli).is_ok(), op.in_all(), "{op:?}");
         }
         assert!(rejects(&["oxiclean", "--full", "--skip", "projects"]));
         assert!(rejects(&["oxiclean", "--all", "--skip", "bogus"]));
@@ -641,6 +695,70 @@ mod tests {
     #[test]
     fn test_skip_without_all_is_rejected() {
         let cli = parse(&["oxiclean", "--cache", "--skip", "packages"]);
-        assert!(Selection::resolve(&cli).is_err());
+        assert!(try_resolve(&cli).is_err());
+    }
+
+    fn keeping(args: &[&str], env: Result<Option<&str>, &str>) -> Result<keep::List, String> {
+        let env = env
+            .map(|value| value.map(str::to_string))
+            .map_err(str::to_string);
+        Selection::resolve(&parse(args), &move |name| {
+            assert_eq!(name, keep::ENV);
+            env.clone()
+        })
+        .map(|selection| selection.keep().clone())
+    }
+
+    fn list(flag: &[&str], env: Option<&str>) -> keep::List {
+        let flag: Vec<String> = flag.iter().map(|piece| piece.to_string()).collect();
+        keep::List::parse(&flag, env)
+    }
+
+    #[test]
+    fn test_every_selection_that_cleans_the_cache_takes_the_keep_list() {
+        for args in [
+            &["oxiclean", "--cache", "--keep", "a", "--keep=b:c"][..],
+            &["oxiclean", "--all", "--keep", "a", "--keep=b:c"],
+            &["oxiclean", "--full", "--keep", "a", "--keep=b:c"],
+        ] {
+            assert_eq!(
+                keeping(args, Ok(Some("d"))),
+                Ok(list(&["a", "b:c"], Some("d"))),
+                "{args:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_keep_is_refused_where_the_cache_is_not_cleaned() {
+        for args in [
+            &["oxiclean", "--keep", "a"][..],
+            &["oxiclean", "--packages", "--keep", "a"],
+            &["oxiclean", "--dev", "--keep", "a"],
+        ] {
+            let why = keeping(args, Ok(None)).unwrap_err();
+            assert!(why.starts_with("--keep only works"), "{why}");
+        }
+        let why = keeping(
+            &["oxiclean", "--all", "--skip", "cache", "--keep", "a"],
+            Ok(None),
+        )
+        .unwrap_err();
+        assert!(why.starts_with("--keep has nothing to keep"), "{why}");
+    }
+
+    #[test]
+    fn test_only_a_run_that_cleans_the_cache_reads_the_keep_variable() {
+        for env in [Ok(Some("../x")), Err("unreadable")] {
+            assert_eq!(
+                keeping(&["oxiclean", "--dev"], env),
+                Ok(keep::List::default())
+            );
+            let why = keeping(&["oxiclean", "--cache"], env).unwrap_err();
+            assert!(
+                why == "unreadable" || why.starts_with("OXICLEAN_KEEP: '../x' "),
+                "{why}"
+            );
+        }
     }
 }

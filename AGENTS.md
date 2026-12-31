@@ -29,7 +29,8 @@ OxiClean is a single-binary Rust 2021 Linux CLI for cleaning distro/package-mana
 ## Repository Layout
 
 - `src/main.rs` parses, runs the selected operations in order through one `match`, and exits; it holds no policy.
-- `src/cli.rs` owns the clap `Cli`, the `Op` enum (every operation once: name, `in_all`, `needs_privileges`), `Selection` (resolved operations plus the projects root), and `RunOptions` (`dry_run`, `deep`, `yes`, `explicit`) that every operation entry point takes.
+- `src/cli.rs` owns the clap `Cli`, the `Op` enum (every operation once: name, `in_all`, `needs_privileges`), `Selection` (resolved operations, the projects root and the `--keep` list), and `RunOptions` (`dry_run`, `deep`, `yes`, `explicit`) that every operation entry point takes.
+- `src/keep.rs` owns `--keep` and `OXICLEAN_KEEP`: parsing the list and what each entry comes to for a cache directory. `cli.rs` reads and validates it; `system/user_cache.rs` adds its names to the protected ones.
 - `src/report.rs` owns the system header, totals block, the single `--json` object and `--json` error objects (all via `serde_json`).
 - `src/detect.rs` detects distro family, AUR helpers, disk type, and read-only roots, and bundles them as `SystemInfo` (mount facts come from `mounts`).
 - `src/mounts.rs` owns the one `/proc/self/mountinfo` parser (`MountTable`: covering mount, writability, nested mounts, octal-unescaped mount points).

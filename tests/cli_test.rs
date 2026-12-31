@@ -2,8 +2,10 @@
 mod common;
 
 use common::*;
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -2814,4 +2816,129 @@ fn test_cache_and_trash_are_emptied_of_read_only_trees_or_the_run_fails() {
             .starts_with("Could not remove 1 of 1 item(s)"),
         "{report}"
     );
+}
+
+const MOZILLA: [&str; 2] = ["mozilla/firefox/cache2/entry", "mozilla/extensions/x"];
+const CHROMIUM: &str = "chromium/Default/Cache/data_0";
+const THUMBNAILS: &str = "thumbnails/large/a.png";
+const MODEL: &str = "huggingface/hub/model.bin";
+
+/// A HOME whose cache entries have long been idle, and a document.
+fn home_with_cache() -> Root {
+    let root = temp_root();
+    for rel in MOZILLA.iter().chain(&[CHROMIUM, THUMBNAILS, MODEL]) {
+        let file = root.join("home/.cache").join(rel);
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(&file, b"fixture").unwrap();
+        let cache = root.join("home/.cache");
+        let idle: Vec<&Path> = file.ancestors().take_while(|path| *path != cache).collect();
+        make_old(&idle);
+    }
+    fs::create_dir_all(root.join("home/Documents")).unwrap();
+    fs::write(root.join("home/Documents/thesis.txt"), b"fixture").unwrap();
+    root
+}
+
+/// The fixture files that are still there, named as in the constants above.
+fn remaining(root: &Path) -> Vec<&'static str> {
+    MOZILLA
+        .into_iter()
+        .chain([CHROMIUM, THUMBNAILS, MODEL])
+        .filter(|rel| root.join("home/.cache").join(rel).exists())
+        .collect()
+}
+
+fn keep_run(root: &Path, args: &[&str], list: Option<&OsStr>) -> std::process::Output {
+    isolated_command(
+        root,
+        &root.join("bin"),
+        list.map(|list| ("OXICLEAN_KEEP", list)),
+    )
+    .args(args)
+    .output()
+    .unwrap()
+}
+
+fn said(output: &std::process::Output) -> String {
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn test_keep_flag_and_variable_add_up_and_are_said() {
+    let root = home_with_cache();
+    let out = keep_run(
+        &root,
+        &["--cache", "--yes", "--keep", "mozilla"],
+        Some(OsStr::new("chromium:huggingface:nowhere")),
+    );
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(remaining(&root), [MOZILLA[0], MOZILLA[1], CHROMIUM, MODEL]);
+    let said = said(&out);
+    assert!(said.contains("Kept because of --keep: mozilla\n"), "{said}");
+    // Neither what is spared anyway nor what is not there is put down to the list.
+    assert!(
+        said.contains("Kept because of OXICLEAN_KEEP: chromium\n"),
+        "{said}"
+    );
+}
+
+#[test]
+fn test_keep_path_keeps_the_whole_entry_it_lies_in() {
+    let root = home_with_cache();
+    let full = root.join("home/.cache/chromium/Default");
+    let list = format!("~/.cache/mozilla/firefox:{}", full.display());
+    let out = keep_run(&root, &["--cache", "--yes"], Some(OsStr::new(&list)));
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(remaining(&root), [MOZILLA[0], MOZILLA[1], CHROMIUM, MODEL]);
+}
+
+#[test]
+fn test_keeping_the_cache_directory_itself_cleans_nothing() {
+    let root = home_with_cache();
+    let out = keep_run(&root, &["--cache", "--yes", "--keep", "~/.cache/"], None);
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(remaining(&root).len(), 5);
+    assert!(
+        said(&out).contains("Nothing cleaned: --keep names the cache directory itself"),
+        "{out:?}"
+    );
+}
+
+#[test]
+fn test_keep_entry_that_cannot_be_used_stops_the_run() {
+    let root = home_with_cache();
+    for (args, list, message) in [
+        (
+            &["--cache", "--yes", "--keep", "mozilla:../Documents"][..],
+            None,
+            "--keep: '../Documents' has .. in it",
+        ),
+        (
+            &["--cache", "--yes"],
+            Some(OsStr::new("mozilla:~bob/x")),
+            "OXICLEAN_KEEP: '~bob/x' ",
+        ),
+        (
+            &["--cache", "--yes"],
+            Some(OsStr::from_bytes(b"mozilla:\xff")),
+            "OXICLEAN_KEEP is not valid UTF-8",
+        ),
+        (
+            &["--trash", "--yes", "--keep", "mozilla"],
+            None,
+            "--keep only works when the cache is cleaned",
+        ),
+    ] {
+        let out = keep_run(&root, args, list);
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(said(&out).contains(message), "{message}: {out:?}");
+        assert_eq!(remaining(&root).len(), 5, "{args:?}");
+    }
+
+    let out = keep_run(&root, &["--cache", "--json", "--keep", "../x"], None);
+    assert_eq!(out.status.code(), Some(2), "{out:?}");
+    let doc: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(doc["status"], "error", "{doc}");
+    let error = doc["error"].as_str().unwrap();
+    assert!(error.starts_with("--keep: '../x' "), "{error}");
 }

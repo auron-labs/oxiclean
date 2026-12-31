@@ -95,6 +95,7 @@ Common previews:
 
 ```sh
 oxiclean --cache --trash --dry-run
+oxiclean --cache --keep mozilla:chromium --dry-run
 oxiclean --all --skip journal,trash --dry-run
 oxiclean --dev --deep --dry-run
 oxiclean --docker --dry-run
@@ -118,6 +119,17 @@ a sudoers file that keeps `HOME`), `--cache`, `--trash`, `--dev`, `--aur` and
 application data stored there: JetBrains and Android Studio (`~/.cache/Google`)
 Local History, and Vim's swap, undo and backup files. A dry run names the ten
 biggest entries that would go.
+
+To keep more of the cache, name entries with `--keep`, or in `OXICLEAN_KEEP`
+for every run. Entries are separated by `:` and are names in the cache directory
+(`mozilla`) or paths (`~/.cache/mozilla`); a path inside an entry keeps the whole
+entry, and there are no patterns. The flag and the variable add up and only add
+to what is kept anyway. A run says what it kept because of them, and nothing for
+a name that is not in the cache. An entry with `..` in it, `~name` or a bare `.`
+ends the run with status 2 before anything is removed. Naming the cache directory
+itself cleans nothing. `--keep` is an error where the cache is not cleaned, the
+variable is not read there, and neither affects what `--dev` or `--aur` cleans.
+`sudo` usually drops `OXICLEAN_KEEP`, so run oxiclean as yourself.
 
 A cache directory is only emptied if it is yours and plainly a cache. Home,
 system directories, `~/.config`, `~/.local/share`, `~/.ssh`, Documents,

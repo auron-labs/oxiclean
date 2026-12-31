@@ -6,6 +6,7 @@ mod detect;
 mod dev;
 mod docker;
 mod exec;
+mod keep;
 mod mounts;
 mod output;
 mod process;
@@ -64,7 +65,8 @@ fn main() {
         std::process::exit(update::run(cli.yes));
     }
 
-    let selection = Selection::resolve(&cli).unwrap_or_else(|message| exit_user_error(&message));
+    let selection = Selection::resolve(&cli, &cli::env_text)
+        .unwrap_or_else(|message| exit_user_error(&message));
     let projects_root = selection.projects_root().map(|requested| {
         projects::resolve_projects_root(requested)
             .unwrap_or_else(|error| exit_invalid_projects_root(&error, requested, &cli))
@@ -102,7 +104,12 @@ fn main() {
             // A command-driven AUR helper's cache is cleaned by the AUR section
             // when it runs; a hand-pruned one's is always held back because it
             // stores state (aura's snapshots) that a wholesale wipe would destroy.
-            Op::Cache => system::user_cache(opts, &sys.aur_helpers, selection.contains(Op::Aur)),
+            Op::Cache => system::user_cache(
+                opts,
+                &sys.aur_helpers,
+                selection.contains(Op::Aur),
+                selection.keep(),
+            ),
             Op::Packages => system::pkg_cache(opts, &sys),
             Op::Orphans => system::orphans(opts, &sys.distro),
             Op::Aur => system::aur_cache(opts, &sys),

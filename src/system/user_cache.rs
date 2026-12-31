@@ -6,7 +6,7 @@ use std::time::{Duration, SystemTime};
 
 use crate::cli::RunOptions;
 use crate::detect::AurHelper;
-use crate::{output, process, removal, roots};
+use crate::{keep, output, process, removal, roots};
 
 // Caches under the user cache dir that a blanket `--cache`/`--all` wipe must
 // never touch. Split by kind because they are reported differently:
@@ -67,7 +67,12 @@ struct Protected {
     dev_owned: Vec<String>,
 }
 
-pub(crate) fn user_cache(opts: RunOptions, helpers: &[AurHelper], aur_running: bool) -> u64 {
+pub(crate) fn user_cache(
+    opts: RunOptions,
+    helpers: &[AurHelper],
+    aur_running: bool,
+    keep: &keep::List,
+) -> u64 {
     output::section("User Cache");
 
     let cache = match roots::user_cache_base_from_environment() {
@@ -86,10 +91,22 @@ pub(crate) fn user_cache(opts: RunOptions, helpers: &[AurHelper], aur_running: b
     // caches: model weights that cost gigabytes to re-download (HuggingFace,
     // torch) and dev-tool caches that `--dev` manages deliberately with the
     // right per-tool commands.
-    let Some(protected) = protected_cache_names(&cache, helpers, aur_running) else {
+    let Some(mut protected) = protected_cache_names(&cache, helpers, aur_running) else {
         output::skip("Protected cache location unknown — user cache skipped");
         return 0;
     };
+    let home = roots::home_dir();
+    let asked = keep.held(&cache, home.as_deref());
+    if let Some(origin) = keep::names_the_cache(&asked) {
+        output::skip(&format!(
+            "Nothing cleaned: {origin} names the cache directory itself"
+        ));
+        return 0;
+    }
+    let added = keep::names_to_add(&asked, &protected.names);
+    protected
+        .names
+        .extend(added.iter().map(|(name, _)| name.clone()));
     let mut browser_running = |names: &[&str]| {
         process::process_running(&process::ProcessMatcher {
             names,
@@ -104,6 +121,7 @@ pub(crate) fn user_cache(opts: RunOptions, helpers: &[AurHelper], aur_running: b
             return 0;
         }
     };
+    keep::say_kept(&added, &skipped);
     let min_idle = if opts.deep { DEEP_MIN_IDLE } else { MIN_IDLE };
     let recent = manifest.keep_recent(SystemTime::now(), min_idle);
     if recent > 0 {
@@ -684,7 +702,8 @@ esac
             fs::write(store_entry.join("store/data"), b"x").unwrap();
 
             if mode != "success" {
-                assert_eq!(user_cache(RunOptions::default(), &[], false), 0);
+                let keep = keep::List::default();
+                assert_eq!(user_cache(RunOptions::default(), &[], false, &keep), 0);
                 assert!(store_entry.is_dir() && unrelated.is_dir());
                 return;
             }
