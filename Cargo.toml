@@ -21,6 +21,40 @@ ureq = { version = "3", features = ["json"] }
 usage-rs = { version = "7.6", features = ["completions"] }
 which = "8"
 
+[lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+# Panic safety: handle errors instead of crashing.
+expect_used = "deny"
+panic = "deny"
+panic_in_result_fn = "deny"
+unwrap_used = "deny"
+
+# Lints are fixed, not silenced.
+allow_attributes = "deny"
+
+# No debug leftovers or unfinished code.
+dbg_macro = "deny"
+print_stderr = "deny"
+print_stdout = "deny"
+todo = "deny"
+unimplemented = "deny"
+
+# Holding a lock across an await deadlocks.
+await_holding_lock = "deny"
+
+# Return errors to the caller instead of exiting.
+exit = "deny"
+
+# Pedantic lints that are too noisy to enforce.
+doc_markdown = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+similar_names = "allow"
+too_many_lines = "allow"
+
 [profile.release]
 opt-level = "z"
 strip = true

@@ -1,4 +1,11 @@
-#[allow(dead_code)] // each test crate uses a subset
+#![expect(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "a test reports a broken expectation by panicking"
+)]
+
+#[expect(dead_code)] // each test crate uses a subset
 mod common;
 
 use common::*;
@@ -186,6 +193,7 @@ fn test_no_operation_exits_one_with_a_hint() {
 }
 
 /// How the output names `blocks` small files' worth of disk.
+#[expect(clippy::cast_precision_loss, reason = "a few small test files")]
 fn kb(blocks: u64) -> String {
     format!("{:.2} KB", (blocks * block()) as f64 / 1024.0)
 }
@@ -287,8 +295,7 @@ fn test_generate_completion_bash() {
     assert!(stdout.contains("oxiclean"));
     assert!(
         stdout.contains("complete -F") || stdout.contains("_oxiclean"),
-        "bash completion output looks wrong. stdout was:\n{}",
-        stdout
+        "bash completion output looks wrong. stdout was:\n{stdout}"
     );
 }
 
@@ -819,7 +826,11 @@ fn test_mise_cache_root_precedence_is_configured_then_probed_then_xdg() {
         ] {
             let file = root.join(relative);
             fs::create_dir_all(file.parent().unwrap()).unwrap();
-            fs::write(&file, vec![b'x'; (blocks * block()) as usize]).unwrap();
+            fs::write(
+                &file,
+                vec![b'x'; usize::try_from(blocks * block()).unwrap()],
+            )
+            .unwrap();
         }
         let bin = if probed {
             fake_mise(&root)
@@ -1580,7 +1591,7 @@ fn test_dev_dry_run_scans_relocated_codex_marketplace_staging() {
     fs::write(&candidate, b"staged package").unwrap();
     fs::File::open(candidate.parent().unwrap())
         .unwrap()
-        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(25 * 60 * 60))
+        .set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(25))
         .unwrap();
 
     let output = isolated_command(&root, &root.join("bin"), [("CODEX_HOME", &codex_home)])
@@ -2727,6 +2738,7 @@ fn test_cache_refuses_settings_and_state_directories() {
 /// mounted inside the cache. A bind mount is the same file system on both sides,
 /// so only the list of mounts shows it.
 #[test]
+#[expect(clippy::print_stderr, reason = "says why a test was skipped")]
 fn test_cache_keeps_what_is_mounted_inside_it() {
     let root = temp_root();
     let home = fs::canonicalize(&root).unwrap().join("home");

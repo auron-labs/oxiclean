@@ -13,10 +13,10 @@ use super::{Busy, DevCache, Held, Kind, Stale, Tool};
 use crate::removal::MeasuredContents;
 use crate::roots;
 
-const DAY: Duration = Duration::from_secs(24 * 60 * 60);
-const CODEX_LOG_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const DAY: Duration = Duration::from_hours(24);
+const CODEX_LOG_RETENTION: Duration = Duration::from_hours(720);
 const CODEX_STAGING_RETENTION: Duration = DAY;
-const OPENCODE_SNAPSHOT_RETENTION: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+const OPENCODE_SNAPSHOT_RETENTION: Duration = Duration::from_hours(720);
 
 /// `$CODEX_HOME`, else `~/.codex`.
 pub(super) fn codex_home() -> Option<PathBuf> {
@@ -430,7 +430,7 @@ mod tests {
             path
         };
         let fresh = Duration::from_secs(60);
-        let idle_for = Duration::from_secs(40 * 24 * 60 * 60);
+        let idle_for = Duration::from_hours(960);
         let orphan = repo("p1", "orphan", Some(&base.path().join("missing")), fresh);
         let active = repo("p1", "active", Some(&live), fresh);
         let stale = repo("p2", "stale", Some(&live), idle_for);

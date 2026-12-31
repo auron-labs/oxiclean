@@ -118,6 +118,10 @@ fn read_repository(root: &Path, mounted: &[PathBuf]) -> Repository {
         let Some(listing) = Listing::read(&dir) else {
             continue;
         };
+        #[expect(
+            clippy::case_sensitive_file_extension_comparisons,
+            reason = "Maven writes these extensions in lower case"
+        )]
         let unrecorded_artifact = listing.subdirs.is_empty()
             && listing
                 .files

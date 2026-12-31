@@ -168,11 +168,8 @@ impl Owner {
         ctx: &Ctx,
         current: Option<Vec<PathBuf>>,
     ) -> u64 {
-        let root = c
-            .roots
-            .first()
-            .expect("rows without roots are not cleaned")
-            .as_path();
+        #[expect(clippy::expect_used, reason = "rows without roots are not cleaned")]
+        let root = c.roots.first().expect("a cleaned row has a root").as_path();
         let envs: Vec<(&str, &Path)> = self
             .env
             .iter()
@@ -673,6 +670,10 @@ mod tests {
 
     type Running = fn(&process::ProcessMatcher<'_>) -> Option<bool>;
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the signature is fixed by the function pointer it is used as"
+    )]
     fn busy(_: &process::ProcessMatcher<'_>) -> Option<bool> {
         Some(true)
     }

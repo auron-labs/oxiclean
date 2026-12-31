@@ -48,7 +48,8 @@ fn main() {
     let cli = Cli::try_parse_from(&refs).unwrap_or_else(|error| exit_parse_error(&refs, error));
 
     if let Some(shell) = cli.generate_completion.as_deref() {
-        let shell = usage_rs::complete::Shell::from_name(shell).expect("the parser validates it");
+        #[expect(clippy::expect_used, reason = "the parser validates the shell name")]
+        let shell = usage_rs::complete::Shell::from_name(shell).expect("a validated shell");
         out!("{}", Cli::completion_script(shell));
         return;
     }
@@ -199,6 +200,7 @@ fn failures_of(op: Op, mark: usize) -> impl Iterator<Item = (Op, String)> {
 }
 
 /// Cache credentials while this process still owns the terminal.
+#[expect(clippy::exit, reason = "the command line decides the exit status here")]
 fn acquire_privileges() {
     let privilege = exec::privilege();
     if privilege == Privilege::None {
@@ -234,6 +236,11 @@ fn acquire_privileges() {
 
 /// An invalid option value under `--json` is reported as a JSON error object on
 /// stdout, like the other usage errors; everything else is usage's own output.
+#[expect(
+    clippy::exit,
+    clippy::print_stderr,
+    reason = "usage errors go to stderr and end the run"
+)]
 fn exit_parse_error<'v>(argv: &[&'v OsStr], error: usage_rs::Error<'static, 'v>) -> ! {
     match error {
         usage_rs::Error::Help { cmd, long } => {
@@ -268,6 +275,7 @@ fn exit_parse_error<'v>(argv: &[&'v OsStr], error: usage_rs::Error<'static, 'v>)
     }
 }
 
+#[expect(clippy::exit, reason = "the command line decides the exit status here")]
 fn exit_user_error(message: &str) -> ! {
     if output::is_json() {
         report::print_json_error(message);
@@ -277,6 +285,7 @@ fn exit_user_error(message: &str) -> ! {
     std::process::exit(2);
 }
 
+#[expect(clippy::exit, reason = "the command line decides the exit status here")]
 fn exit_invalid_projects_root(
     error: &projects::InvalidRoot,
     requested_root: &Path,

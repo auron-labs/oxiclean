@@ -1,0 +1,36 @@
+# Adapted from https://github.com/vicnaum/rust-magic-linter (assets/clippy.toml).
+
+# Complexity thresholds keep functions and types reviewable.
+cognitive-complexity-threshold = 15
+too-many-lines-threshold = 100
+type-complexity-threshold = 200
+
+# Terms that are valid in doc comments without backticks. Add the project's own.
+doc-valid-idents = [
+  "AI",
+  "API",
+  "AST",
+  "CLI",
+  "FFI",
+  "HTTP",
+  "HTTPS",
+  "JIT",
+  "JSON",
+  "JWT",
+  "LLM",
+  "MCP",
+  "OAuth",
+  "PTY",
+  "TCP",
+  "TOML",
+  "TUI",
+  "UDP",
+  "URL",
+  "UUID",
+  "WebSocket",
+]
+
+# A test reports a broken expectation by panicking.
+allow-expect-in-tests = true
+allow-panic-in-tests = true
+allow-unwrap-in-tests = true

@@ -274,6 +274,7 @@ pub(crate) fn detail(msg: &str) {
     outln!("      {}", shown(msg));
 }
 
+#[expect(clippy::cast_precision_loss, reason = "a rounded size for display")]
 pub(crate) fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -286,7 +287,7 @@ pub(crate) fn format_size(bytes: u64) -> String {
     } else if b >= KB {
         format!("{:.2} KB", b / KB)
     } else {
-        format!("{} B", bytes)
+        format!("{bytes} B")
     }
 }
 

@@ -55,8 +55,7 @@ pub(crate) fn user_cache_base(home: Option<&Path>, xdg_cache_home: Option<&Path>
     };
     let cache = xdg_cache_home
         .filter(|path| !path.as_os_str().is_empty())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".cache"));
+        .map_or_else(|| home.join(".cache"), Path::to_path_buf);
     validate_user_cache_root(&cache, home)
 }
 
@@ -72,8 +71,7 @@ pub(crate) fn user_cache_base_from_environment() -> UserCacheRoot {
 pub(crate) fn data_home(home: &Path, xdg_data_home: Option<&Path>) -> PathBuf {
     xdg_data_home
         .filter(|path| path.is_absolute())
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| home.join(".local/share"))
+        .map_or_else(|| home.join(".local/share"), Path::to_path_buf)
 }
 
 pub(crate) fn effective_uid() -> u32 {
@@ -199,9 +197,8 @@ fn validate_user_cache_root_for_uid(cache: &Path, home: &Path, uid: u32) -> User
         Ok(true) => {}
     }
 
-    let canonical = match fs::canonicalize(cache) {
-        Ok(path) => path,
-        Err(_) => return UserCacheRoot::Unsafe(UserCacheRootReason::CannotInspect),
+    let Ok(canonical) = fs::canonicalize(cache) else {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::CannotInspect);
     };
     if cache != canonical {
         return UserCacheRoot::Unsafe(UserCacheRootReason::CanonicalMismatch);
@@ -216,9 +213,8 @@ fn validate_user_cache_root_for_uid(cache: &Path, home: &Path, uid: u32) -> User
         return UserCacheRoot::Unsafe(UserCacheRootReason::HomeOrAncestor);
     }
 
-    let metadata = match fs::symlink_metadata(&canonical) {
-        Ok(metadata) => metadata,
-        Err(_) => return UserCacheRoot::Unsafe(UserCacheRootReason::CannotInspect),
+    let Ok(metadata) = fs::symlink_metadata(&canonical) else {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::CannotInspect);
     };
     if !metadata.is_dir() {
         return UserCacheRoot::Unsafe(UserCacheRootReason::NotDirectory);
@@ -617,7 +613,7 @@ mod tests {
     #[test]
     fn test_destructive_cache_root_rejects_a_root_owned_by_another_uid() {
         let (_base, home, cache) = cache_root_fixture();
-        let other_uid = if effective_uid() == 0 { 1 } else { 0 };
+        let other_uid = u32::from(effective_uid() == 0);
         assert_eq!(
             validate_user_cache_root_for_uid(&cache, &home, other_uid),
             UserCacheRoot::Unsafe(UserCacheRootReason::HomeNotOwned)

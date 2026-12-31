@@ -132,11 +132,11 @@ The crate builds with Rust 1.91. `rustix`, `which`, `tempfile`, `semver`, `parse
 
 ## CI, tests and tooling
 
-CI is the fork's `ci.yml` with pinned actions, shell contract tests and a scheduled, host-guarded, digest-pinned distro smoke run. Local tools and hooks come from mise and hk.
+CI is the fork's `ci.yml` with pinned actions, shell contract tests and a scheduled, host-guarded, digest-pinned distro smoke run. Local tools and hooks come from mise and hk. Clippy runs pedantic with panics, unwraps and printing denied; a finding is fixed, or silenced only by `#[expect(..., reason)]`.
 
-- Paths: `.github/`, `tests/`, `mise.toml`, `hk.pkl`, `.ls-lint.yml`, `.betterleaks.toml`, `.editorconfig`
+- Paths: `.github/`, `tests/`, `mise.toml`, `hk.pkl`, `clippy.toml`, `Cargo.toml` (`[lints]`), `.shellcheckrc`, `.ls-lint.yml`, `.betterleaks.toml`, `.editorconfig`
 - Check: `sh tests/distro-smoke/static_check.sh && sh tests/ci_msrv_test.sh`
-- Upstream changes: take tests and test-isolation fixes for behaviour the fork has, adapted to `tests/` and inline modules. Skip upstream workflow, action-bump and Dependabot changes and the CI scripts they run, except dependency and supply-chain checks, which go in a workflow of their own.
+- Upstream changes: take tests and test-isolation fixes for behaviour the fork has, adapted to `tests/` and inline modules. Ported code meets the fork's lint policy. Skip upstream workflow, action-bump and Dependabot changes and the CI scripts they run, except dependency and supply-chain checks, which go in a workflow of their own.
 
 ## Checks
 

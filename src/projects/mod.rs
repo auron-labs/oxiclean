@@ -117,6 +117,10 @@ pub(crate) enum CandidateKind {
 }
 
 impl CandidateKind {
+    #[expect(
+        clippy::trivially_copy_pass_by_ref,
+        reason = "serde passes the field by reference"
+    )]
     fn is_artifact(&self) -> bool {
         *self == Self::Artifact
     }

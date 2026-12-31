@@ -107,6 +107,10 @@ impl FromStr for MinAge {
 
 /// Options every operation receives.
 #[derive(Debug, Clone, Copy, Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent command-line switches"
+)]
 pub(crate) struct RunOptions {
     pub(crate) dry_run: bool,
     pub(crate) deep: bool,
@@ -154,6 +158,10 @@ pub(crate) struct RunOptions {
     unknown_flags = "error",
     args_override_self = false,
     completion
+)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "one field per command-line flag"
 )]
 pub(crate) struct Cli {
     /// Clean user cache (~/.cache)
@@ -587,9 +595,8 @@ mod tests {
 
     fn failure(args: &[&str]) -> String {
         let argv = argv(args);
-        let error = match Cli::parse_from_argv(&argv) {
-            Ok(_) => panic!("must be rejected"),
-            Err(error) => error,
+        let Err(error) = Cli::parse_from_argv(&argv) else {
+            panic!("must be rejected")
         };
         Cli::render_failure(&argv, &error)
     }
@@ -609,8 +616,8 @@ mod tests {
 
     #[test]
     fn test_all_selects_exactly_the_all_operations() {
-        let selection = resolve(&["oxiclean", "--all"]);
         use Op::*;
+        let selection = resolve(&["oxiclean", "--all"]);
         assert_eq!(
             ops(&selection),
             [Cache, Packages, Orphans, Aur, Flatpak, Snap, Journal, Trash, Coredumps, Tmp]
@@ -907,7 +914,7 @@ mod tests {
     }
 
     fn list(flag: &[&str], env: Option<&str>) -> keep::List {
-        let flag: Vec<String> = flag.iter().map(|piece| piece.to_string()).collect();
+        let flag: Vec<String> = flag.iter().map(std::string::ToString::to_string).collect();
         keep::List::parse(&flag, env)
     }
 

@@ -63,9 +63,9 @@ const RELOCATED_PROTECTED_ENV: &[&str] = &[
 
 /// Build trees and unfinished downloads also live in the cache directory, so an
 /// entry is only disposable once nothing in it has changed for this long.
-const MIN_IDLE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const MIN_IDLE: Duration = Duration::from_hours(72);
 /// The same under `--deep`.
-const DEEP_MIN_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+const DEEP_MIN_IDLE: Duration = Duration::from_hours(24);
 
 /// Top-level cache entries the wipe must leave alone.
 struct Protected {
@@ -282,7 +282,7 @@ fn base_protected_names(helpers: &[AurHelper], aur_running: bool) -> Vec<String>
     PROTECTED_MODEL_DIRS
         .iter()
         .chain(PROTECTED_STATE_DIRS)
-        .map(|name| name.to_string())
+        .map(std::string::ToString::to_string)
         .chain(
             helpers
                 .iter()
@@ -680,14 +680,14 @@ mod tests {
 
     #[test]
     fn test_pnpm_store_under_user_cache_is_protected() {
-        let script = r###"#!/bin/sh
+        let script = r#"#!/bin/sh
 case "$PNPM_CACHE_UNIT_MODE" in
   success) printf '%s\n' "$PNPM_CACHE_UNIT_ROOT/home/.cache/relocated-pnpm/store" ;;
   malformed) printf '\n' ;;
   multiline) printf '%s\n%s\n' "$PNPM_CACHE_UNIT_ROOT/home/.cache/relocated-pnpm/store" warning ;;
   failed) exit 9 ;;
 esac
-"###;
+"#;
 
         for mode in ["success", "malformed", "multiline", "failed"] {
             // The child sees only the fake pnpm: no host yarn/pnpm, no host HOME.

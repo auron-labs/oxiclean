@@ -501,7 +501,7 @@ fn run_cache_cleaners(
             );
             match cache_dir.filter(|dir| purge && dir.is_dir()) {
                 Some(dir) if elevated_delete_under(dir, Delete::Files) => {
-                    output::success("apk cache cleared")
+                    output::success("apk cache cleared");
                 }
                 Some(_) => output::error("apk cache purge failed"),
                 None => {
@@ -848,6 +848,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::print_stderr, reason = "says why a test was skipped")]
     fn test_the_real_pgrep_finds_a_process_and_not_itself() {
         let tag = format!("oxiclean_probe_{}", std::process::id());
         let pattern = format!("[o]xiclean_probe_{}", std::process::id());

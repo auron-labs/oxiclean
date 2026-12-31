@@ -13,8 +13,8 @@ use rustix::fs::{
     fstat, openat, statat, unlinkat, AtFlags, Dir, FileType, Mode, OFlags, Stat, CWD,
 };
 
-const MAX_AGE: Duration = Duration::from_secs(24 * 60 * 60);
-const VAR_TMP_MAX_AGE: Duration = Duration::from_secs(3 * 24 * 60 * 60);
+const MAX_AGE: Duration = Duration::from_hours(24);
+const VAR_TMP_MAX_AGE: Duration = Duration::from_hours(72);
 
 /// One cleanup run and what it treats as abandoned.
 struct Pass {
@@ -249,7 +249,7 @@ fn scan_tree(root: &Path, pass: &Pass, outcome: &mut ScanOutcome) {
     if FileType::from_raw_mode(root_stat.st_mode) != FileType::Directory {
         report_issue(
             outcome,
-            format!("{} is not a real directory; skipped", root.display()),
+            &format!("{} is not a real directory; skipped", root.display()),
         );
         return;
     }
@@ -273,7 +273,7 @@ fn scan_tree(root: &Path, pass: &Pass, outcome: &mut ScanOutcome) {
     {
         report_issue(
             outcome,
-            format!("{} changed while opening; skipped", root.display()),
+            &format!("{} changed while opening; skipped", root.display()),
         );
         return;
     }
@@ -392,7 +392,7 @@ fn scan_tree(root: &Path, pass: &Pass, outcome: &mut ScanOutcome) {
                         Ok(_) => {
                             report_issue(
                                 outcome,
-                                format!(
+                                &format!(
                                     "{} changed while opening; skipped",
                                     display_path.display()
                                 ),
@@ -426,6 +426,10 @@ fn scan_tree(root: &Path, pass: &Pass, outcome: &mut ScanOutcome) {
     }
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "dropping the frame closes its descriptor"
+)]
 fn finish_directory(
     directory: DirectoryFrame,
     parent_handle: Option<&OwnedFd>,
@@ -564,17 +568,17 @@ fn open_directory(parent: impl AsFd, name: impl rustix::path::Arg) -> io::Result
 }
 
 // The width and signedness of the `Stat` time fields differ by architecture.
-#[allow(clippy::unnecessary_cast)]
+#[expect(clippy::unnecessary_cast, clippy::cast_possible_truncation)]
 fn accessed(stat: &Stat) -> SystemTime {
     system_time(stat.st_atime as i64, stat.st_atime_nsec as u32)
 }
 
-#[allow(clippy::unnecessary_cast)]
+#[expect(clippy::unnecessary_cast, clippy::cast_possible_truncation)]
 fn modified(stat: &Stat) -> SystemTime {
     system_time(stat.st_mtime as i64, stat.st_mtime_nsec as u32)
 }
 
-#[allow(clippy::unnecessary_cast)]
+#[expect(clippy::unnecessary_cast, clippy::cast_possible_truncation)]
 fn changed(stat: &Stat) -> SystemTime {
     system_time(stat.st_ctime as i64, stat.st_ctime_nsec as u32)
 }
@@ -582,19 +586,19 @@ fn changed(stat: &Stat) -> SystemTime {
 fn system_time(secs: i64, nanos: u32) -> SystemTime {
     let nanos = Duration::new(0, nanos);
     if secs >= 0 {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs as u64) + nanos
+        SystemTime::UNIX_EPOCH + Duration::from_secs(secs.unsigned_abs()) + nanos
     } else {
         SystemTime::UNIX_EPOCH - Duration::from_secs(secs.unsigned_abs()) + nanos
     }
 }
 
 fn report_io_failure(outcome: &mut ScanOutcome, path: &Path, action: &str, error: &io::Error) {
-    report_issue(outcome, format!("{}: {action}: {error}", path.display()));
+    report_issue(outcome, &format!("{}: {action}: {error}", path.display()));
 }
 
-fn report_issue(outcome: &mut ScanOutcome, message: String) {
+fn report_issue(outcome: &mut ScanOutcome, message: &str) {
     outcome.failures += 1;
-    output::warning(&message);
+    output::warning(message);
 }
 
 #[cfg(test)]
@@ -702,7 +706,7 @@ mod tests {
         // Only the clock can age a status-change time, so `now` moves instead.
         let written = SystemTime::now();
         let old = written - VAR_TMP_MAX_AGE * 2;
-        let day = Duration::from_secs(24 * 60 * 60);
+        let day = Duration::from_hours(24);
         let modified_later = root.join("modified-later");
         let copied = root.join("copied-with-old-times");
         stale_file(&modified_later, old, written + day * 2, b"in use");
@@ -728,7 +732,7 @@ mod tests {
         let now = SystemTime::now();
         stale_file(
             &path,
-            now - Duration::from_secs(23 * 60 * 60),
+            now - Duration::from_hours(23),
             now - MAX_AGE - Duration::from_secs(5),
             b"recent by access time",
         );

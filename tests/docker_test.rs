@@ -1,4 +1,9 @@
-#[allow(dead_code)] // each test crate uses a subset
+#![expect(
+    clippy::unwrap_used,
+    reason = "a test reports a broken expectation by panicking"
+)]
+
+#[expect(dead_code)] // each test crate uses a subset
 mod common;
 
 use common::*;

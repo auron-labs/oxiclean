@@ -87,7 +87,7 @@ pub fn block() -> u64 {
 /// Sets the modification time of every path to 2000-01-01, so age checks
 /// treat it as long untouched. Pass children before their parent directory.
 pub fn make_old(paths: &[&Path]) {
-    let old = SystemTime::UNIX_EPOCH + Duration::from_secs(946_684_800);
+    let old = SystemTime::UNIX_EPOCH + Duration::from_hours(10_957 * 24);
     for path in paths {
         File::open(path).unwrap().set_modified(old).unwrap();
     }
@@ -149,6 +149,7 @@ pub fn git(dir: &Path, args: &[&str]) {
 /// Whether this user is held to directory permission bits. Root and processes
 /// with `CAP_DAC_OVERRIDE` are not, so tests that provoke failures by revoking
 /// permissions cannot work for them; prints a skip notice when they cannot.
+#[expect(clippy::print_stderr, reason = "says why a test was skipped")]
 pub fn permissions_enforced() -> bool {
     let dir = tempfile::tempdir().unwrap();
     let locked = dir.path().join("locked");

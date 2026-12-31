@@ -111,7 +111,8 @@ pub(crate) mod projects {
                     id = index + 1
                 )
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .concat();
         MountTable::parse(&text).unwrap()
     }
 }

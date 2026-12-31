@@ -127,11 +127,11 @@ fn is_plain_file(path: &Path) -> bool {
 
 /// The release a pointer names, if it is a real entry directly inside
 /// `releases`.
-fn release_pointer(releases: &Path, path: PathBuf) -> Option<OsString> {
+fn release_pointer(releases: &Path, path: &Path) -> Option<OsString> {
     if !path.is_absolute() || path.parent() != Some(releases) {
         return None;
     }
-    let metadata = std::fs::symlink_metadata(&path).ok()?;
+    let metadata = std::fs::symlink_metadata(path).ok()?;
     if metadata.file_type().is_symlink() || !(metadata.is_dir() || metadata.is_file()) {
         return None;
     }
@@ -146,14 +146,14 @@ fn codex_daemon_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> 
     }
     let mut keep = vec![release_pointer(
         releases,
-        std::fs::read_link(current).ok()?,
+        &std::fs::read_link(current).ok()?,
     )?];
 
     let version = std::fs::read_to_string(root.join("auto-update-version")).ok()?;
     if version.is_empty() || version.contains('\n') || version.contains('\r') {
         return None;
     }
-    keep.push(release_pointer(releases, releases.join(version))?);
+    keep.push(release_pointer(releases, &releases.join(version))?);
 
     match std::fs::read_to_string(root.join("selection-history")) {
         Ok(contents) => {
@@ -163,7 +163,7 @@ fn codex_daemon_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> 
                 if line.is_empty() {
                     return None;
                 }
-                keep.push(release_pointer(releases, releases.join(line))?);
+                keep.push(release_pointer(releases, &releases.join(line))?);
             }
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
@@ -194,7 +194,7 @@ fn json_strings<'a>(value: &'a serde_json::Value, out: &mut Vec<&'a str>) {
         serde_json::Value::String(text) => out.push(text),
         serde_json::Value::Array(items) => items.iter().for_each(|item| json_strings(item, out)),
         serde_json::Value::Object(fields) => {
-            fields.values().for_each(|item| json_strings(item, out))
+            fields.values().for_each(|item| json_strings(item, out));
         }
         _ => {}
     }
@@ -207,14 +207,14 @@ fn t3_runtime_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> {
         serde_json::from_str(&std::fs::read_to_string(root.join("service-state.json")).ok()?)
             .ok()?;
     let active = state.get("activeVersion")?.as_str()?;
-    let mut keep = vec![release_pointer(releases, releases.join(active))?];
+    let mut keep = vec![release_pointer(releases, &releases.join(active))?];
     let mut named = Vec::new();
     json_strings(&state, &mut named);
     keep.extend(
         named
             .into_iter()
             .filter(|name| !name.is_empty())
-            .filter_map(|name| release_pointer(releases, releases.join(name))),
+            .filter_map(|name| release_pointer(releases, &releases.join(name))),
     );
     keep.sort();
     keep.dedup();
@@ -250,7 +250,7 @@ fn is_t3_local_build(path: &Path, metadata: &Metadata) -> bool {
 /// back, and the newest one in case `current` was itself rolled back. Build
 /// names start with their timestamp, so they sort by age.
 fn t3_local_builds_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> {
-    let current = release_pointer(releases, std::fs::read_link(root.join("current")).ok()?)?;
+    let current = release_pointer(releases, &std::fs::read_link(root.join("current")).ok()?)?;
     let mut builds = Vec::new();
     for entry in std::fs::read_dir(releases).ok()? {
         let entry = entry.ok()?;
@@ -285,7 +285,7 @@ fn claude_keep_set(root: &Path, releases: &Path) -> Option<Vec<OsString>> {
     {
         return None;
     }
-    let current = release_pointer(releases, std::fs::read_link(launcher).ok()?)?;
+    let current = release_pointer(releases, &std::fs::read_link(launcher).ok()?)?;
     let current_modified = std::fs::symlink_metadata(releases.join(&current))
         .ok()?
         .modified()
@@ -474,6 +474,10 @@ mod tests {
     use tempfile::TempDir;
 
     /// A release is busy while it contains a `busy` file.
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the signature is fixed by the function pointer it is used as"
+    )]
     fn busy_marker(matcher: &ProcessMatcher<'_>) -> Option<bool> {
         Some(matcher.under.iter().any(|path| path.join("busy").exists()))
     }
@@ -809,7 +813,7 @@ mod tests {
         fs::create_dir_all(&versions).unwrap();
         fs::create_dir_all(&locks).unwrap();
         fs::create_dir_all(local.join("bin")).unwrap();
-        let day = Duration::from_secs(24 * 60 * 60);
+        let day = Duration::from_hours(24);
         let now = SystemTime::now();
         for (version, age_days) in [("1.0.0", 4), ("1.0.1", 3), ("1.0.2", 2), ("1.0.3", 1)] {
             let path = versions.join(version);

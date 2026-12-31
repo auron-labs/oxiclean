@@ -95,8 +95,6 @@ impl OsRelease {
 }
 
 fn classify(release: &OsRelease) -> Distro {
-    let OsRelease { id, id_like, .. } = release;
-
     const ARCH: &[&str] = &[
         "arch",
         "manjaro",
@@ -149,6 +147,8 @@ fn classify(release: &OsRelease) -> Distro {
         "eurolinux",
     ];
     const SUSE: &[&str] = &["sles", "suse"];
+
+    let OsRelease { id, id_like, .. } = release;
 
     if ARCH.contains(&id.as_str()) {
         return Distro::Arch;
@@ -376,7 +376,7 @@ pub(crate) fn is_readonly_rootfs() -> bool {
 
 // SSD/HDD/NVMe are universally recognised industry acronyms; the
 // idiomatic Rust spellings (Ssd, Hdd, Nv_me) are harder to read.
-#[allow(clippy::upper_case_acronyms)]
+#[expect(clippy::upper_case_acronyms)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DiskType {
     NVMe,
@@ -457,8 +457,8 @@ fn detect_root_disk_type() -> DiskType {
         return DiskType::Unknown;
     }
 
-    let rotational = fs::read_to_string(format!("/sys/block/{}/queue/rotational", block_name))
-        .unwrap_or_default();
+    let rotational =
+        fs::read_to_string(format!("/sys/block/{block_name}/queue/rotational")).unwrap_or_default();
 
     disk_type_from_rotational(&rotational, &block_name)
 }

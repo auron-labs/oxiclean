@@ -217,9 +217,8 @@ fn harden_path_with(
         match look(&entry) {
             Ok((true, uid, mode)) if only_root_can_change(uid, mode) => kept.push(entry),
             Ok((true, ..)) => left_out.push(entry),
-            Ok((false, ..)) => {}
-            Err(why) if why.kind() == io::ErrorKind::NotFound => {}
-            Err(_) => left_out.push(entry),
+            Err(why) if why.kind() != io::ErrorKind::NotFound => left_out.push(entry),
+            Ok((false, ..)) | Err(_) => {}
         }
     }
     if kept.is_empty() {
@@ -534,7 +533,7 @@ impl Privilege {
     /// Binary name used to invoke this helper. `Root` and `None` return an
     /// empty string — `Root` runs the command directly with no wrapper, and
     /// `None` has no wrapper to run at all.
-    pub(crate) fn name(&self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Doas => "doas",
             Self::Sudo => "sudo",
@@ -842,13 +841,11 @@ pub(crate) fn run_user_command<S: AsRef<OsStr>>(
     let mut stderr = None;
     loop {
         if status.is_none() {
-            match child.try_wait() {
-                Ok(result) => status = result,
-                Err(_) => {
-                    kill_user_process_group(&mut child);
-                    return None;
-                }
-            }
+            let Ok(result) = child.try_wait() else {
+                kill_user_process_group(&mut child);
+                return None;
+            };
+            status = result;
         }
         for (slot, receiver) in [
             (&mut stdout, &stdout_receiver),
@@ -1323,6 +1320,10 @@ esac
 
     // ── Root's environment ──
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the signature is fixed by the function pointer it is used as"
+    )]
     fn found(is_dir: bool, uid: u32, mode: u32) -> io::Result<(bool, u32, u32)> {
         Ok((is_dir, uid, mode))
     }

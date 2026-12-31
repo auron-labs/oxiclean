@@ -176,7 +176,7 @@ impl Footprint {
     }
 
     // The width and signedness of these fields differ by architecture.
-    #[allow(clippy::unnecessary_cast)]
+    #[expect(clippy::unnecessary_cast, clippy::cast_sign_loss)]
     pub(crate) fn add_stat(&mut self, stat: &Stat) {
         self.add_file(
             (stat.st_dev, stat.st_ino),
