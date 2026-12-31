@@ -68,7 +68,7 @@ Look here before writing a helper; each capability has one owner.
 | Effective uid | `roots::effective_uid()` (rustix `geteuid`); never parse `/proc/self/status` |
 | PATH lookup | `exec::resolve_user` / `exec::which` (user `PATH`), `exec::resolve_trusted` (trusted dirs); both use the `which` crate and require an executable file |
 | Trusted command exit status | `exec::status_trusted`; output via `exec::capture_trusted` (requires success) |
-| Privileged command, recorded escalator | `exec::elevated[_quiet]`, `exec::privilege()`; set once in `main`; `exec::elevated_quiet_with_input` for a command that only takes "yes" at a prompt |
+| Privileged command, recorded escalator | `exec::elevated[_quiet]`, `exec::privilege()`; set once in `main`; `exec::elevated_quiet_with_input` for a command that only takes "yes" at a prompt; `exec::elevated_output` when the exit status alone does not answer |
 | A listing where "none" and "failed" differ | `exec::list_trusted` |
 | User-`PATH` command that may run for minutes | `exec::run_user`, `exec::capture_user_unbounded` (no timeout) |
 | Age against a threshold | `removal::is_stale`; leaving recently changed entries out of a removal, `MeasuredContents::keep_recent` |

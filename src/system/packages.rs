@@ -5,7 +5,7 @@ use colored::Colorize;
 use super::{elevated_delete_under, elevated_rm, nix, should_deep, Delete};
 use crate::cli::RunOptions;
 use crate::detect::{self, DiskType, Distro, SystemInfo};
-use crate::exec::{Listing, WhenEmpty};
+use crate::exec::{Listing, Privilege, WhenEmpty};
 use crate::{exec, output, removal, roots};
 
 const PACMAN_CACHE: &str = "/var/cache/pacman/pkg";
@@ -172,44 +172,109 @@ fn portage_dir_is_safe(dir: &Path) -> bool {
     dir.file_name().is_some_and(|name| name == "portage") && dir.components().count() >= 3
 }
 
-/// True when an `emerge` build is in progress. Deleting `/var/tmp/portage`
-/// mid-build corrupts the running compile, so this is a hard guard. Uses
-/// `pgrep -f emerge`: run without a shell, the only cmdlines containing
-/// "emerge" are real emerge processes (pgrep excludes its own PID). Fails
-/// *closed* — if we can't tell, we assume a build is running and skip.
+/// What is known about `emerge` builds in progress.
+#[derive(Debug, PartialEq, Eq)]
+enum Builds {
+    Running,
+    Idle,
+    /// The question went unanswered; says how.
+    Unknown(String),
+}
+
+/// Spelled so that it does not match the command line of the `sudo` or `doas`
+/// that carries it. Otherwise deliberately wide: a false match only keeps a tree.
+const EMERGE_PATTERN: &str = "[e]merge";
+
+/// Whether a process matching `pattern` exists, as `privilege` sees it.
 ///
-/// Resolved through a trusted system path, not `$PATH`: a shadowed `pgrep` that
-/// exits non-zero would report "no build running" and hand this function's
-/// safety guarantee to whoever planted it — the sweep would then delete a live
-/// build tree. A `pgrep` we cannot vouch for is treated as unavailable, which
-/// fails closed.
-fn emerge_running() -> bool {
-    exec::status_trusted("pgrep", &["-f", "emerge"]).map_or(true, |status| status.success())
+/// Deleting `/var/tmp/portage` under a running build corrupts it. Root has to be
+/// asked: with `/proc` mounted `hidepid`, an ordinary user's `pgrep` cannot see
+/// emerge and reports none.
+fn look_for(privilege: Privilege, pattern: &str) -> Builds {
+    match exec::elevated_output(privilege, "pgrep", &["-c", "-f", pattern]) {
+        Some(out) => builds_from(
+            out.status.code(),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        ),
+        None => Builds::Unknown("pgrep could not be run".to_string()),
+    }
+}
+
+/// Read the answer of `pgrep -c`. The status alone is none: `sudo` also exits 1
+/// when it refuses, so "none" needs the printed `0` as well.
+fn builds_from(code: Option<i32>, stdout: &str, stderr: &str) -> Builds {
+    match (code, stdout.trim().parse::<u64>()) {
+        (Some(0), Ok(found)) if found > 0 => Builds::Running,
+        (Some(1), Ok(0)) => Builds::Idle,
+        _ => Builds::Unknown(unanswered(code, stdout, stderr)),
+    }
+}
+
+/// One line on how `pgrep` failed to answer. The last complaint is shown, as
+/// `sudo` opens with its lecture and closes with why it refused.
+fn unanswered(code: Option<i32>, stdout: &str, stderr: &str) -> String {
+    let status = match code {
+        Some(code) => format!("status {code}"),
+        None => "ended by a signal".to_string(),
+    };
+    let printed = match stdout.trim() {
+        "" => "nothing printed".to_string(),
+        text => format!("printed {text:?}"),
+    };
+    let complaint = match stderr.lines().map(str::trim).rfind(|l| !l.is_empty()) {
+        Some(line) => format!("; {line}"),
+        None => String::new(),
+    };
+    format!("pgrep: {status}, {printed}{complaint}")
 }
 
 /// Remove failed-build leftovers under the portage build tree. These are the
 /// half-unpacked/half-compiled remnants of interrupted or failed `emerge` runs
 /// — pure garbage that portage does not reuse. We only ever delete the
 /// *contents*, never the `portage` dir itself, and only after the guards pass:
-/// the dir exists, no emerge is running, and the path ends in `/portage`.
+/// the dir exists, the path ends in `/portage`, and root says no emerge is
+/// running.
 fn clean_portage_tmp() -> u64 {
-    let build_dir = portage_build_dir();
+    clear_build_leftovers(
+        &portage_build_dir(),
+        || look_for(exec::privilege(), EMERGE_PATTERN),
+        |dir| elevated_delete_under(dir, Delete::Contents),
+    )
+}
 
-    if !build_dir.exists() || !portage_dir_is_safe(&build_dir) {
+fn clear_build_leftovers(
+    build_dir: &Path,
+    builds: impl FnOnce() -> Builds,
+    remove: impl FnOnce(&Path) -> bool,
+) -> u64 {
+    if !build_dir.exists() || !portage_dir_is_safe(build_dir) {
         return 0;
     }
-    if emerge_running() {
-        output::skip("emerge is running — leaving build tmp untouched");
-        return 0;
-    }
-
-    let size = removal::dir_size(&build_dir);
+    // An empty tree needs no answer, nor a warning when there is none to be had.
+    let size = removal::dir_size(build_dir);
     if size == 0 {
         return 0;
     }
+    match builds() {
+        Builds::Idle => {}
+        Builds::Running => {
+            output::skip(
+                "emerge seems to be running (`pgrep -af emerge` shows what matched) — leaving build tmp untouched",
+            );
+            return 0;
+        }
+        Builds::Unknown(why) => {
+            output::warning(&format!(
+                "Cannot tell whether emerge is running ({why}) — leaving {} untouched",
+                build_dir.display()
+            ));
+            return 0;
+        }
+    }
 
     // The contents are root-owned (built via sudo emerge).
-    if !elevated_delete_under(&build_dir, Delete::Contents) {
+    if !remove(build_dir) {
         output::error("Could not clear portage build leftovers");
         return 0;
     }
@@ -739,6 +804,116 @@ pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn test_emerge_is_running_or_idle_only_when_pgrep_says_so() {
+        assert_eq!(builds_from(Some(0), "12\n", ""), Builds::Running);
+        assert_eq!(builds_from(Some(1), "0\n", ""), Builds::Idle);
+        // sudo complains and still runs the command.
+        assert_eq!(
+            builds_from(Some(1), "0\n", "sudo: unable to resolve host box\n"),
+            Builds::Idle
+        );
+        for (code, stdout, stderr) in [
+            (Some(2), "", "pgrep: regex error\n"),
+            (Some(3), "", "Error: /proc must be mounted\n"),
+            (Some(1), "", "sudo: a password is required\n"),
+            (Some(1), "", "pgrep: unrecognized option: c\n"),
+            (None, "", ""),
+            (Some(0), "", ""),
+            (Some(0), "0\n", ""),
+            (Some(1), "2\n", ""),
+            (Some(1), "none\n", ""),
+        ] {
+            let answer = builds_from(code, stdout, stderr);
+            assert!(
+                matches!(answer, Builds::Unknown(_)),
+                "{code:?} {stdout:?} {stderr:?}: {answer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_no_answer_from_pgrep_shows_the_last_complaint() {
+        let lecture = "We trust you have received the usual lecture\n\n\
+                       Sorry, user box is not allowed to execute pgrep\n\n";
+        assert_eq!(
+            unanswered(Some(1), "", lecture),
+            "pgrep: status 1, nothing printed; Sorry, user box is not allowed to execute pgrep"
+        );
+        assert_eq!(
+            unanswered(None, "none\n", ""),
+            "pgrep: ended by a signal, printed \"none\""
+        );
+    }
+
+    #[test]
+    fn test_the_real_pgrep_finds_a_process_and_not_itself() {
+        let tag = format!("oxiclean_probe_{}", std::process::id());
+        let pattern = format!("[o]xiclean_probe_{}", std::process::id());
+        // Busybox's pgrep cannot count, which `look_for` rightly calls no answer.
+        let counts = exec::elevated_output(Privilege::Root, "pgrep", &["-c", "-f", &pattern])
+            .is_some_and(|out| out.stdout.trim_ascii() == b"0");
+        if !counts {
+            eprintln!("skipped: this pgrep cannot count");
+            return;
+        }
+        assert_eq!(look_for(Privilege::Root, &pattern), Builds::Idle);
+        let _process = crate::test_support::busy_process(&tag, &[]);
+        assert_eq!(look_for(Privilege::Root, &pattern), Builds::Running);
+    }
+
+    /// A portage build tree with something in it.
+    fn leftovers() -> (tempfile::TempDir, PathBuf) {
+        let tmp = tempfile::tempdir().unwrap();
+        let build = tmp.path().join("portage");
+        fs::create_dir_all(build.join("sys-devel/gcc/work")).unwrap();
+        fs::write(build.join("sys-devel/gcc/work/a.o"), [0u8; 4096]).unwrap();
+        (tmp, build)
+    }
+
+    #[test]
+    fn test_build_leftovers_are_removed_only_when_no_emerge_is_running() {
+        let (_tmp, build) = leftovers();
+        for answer in [Builds::Running, Builds::Unknown("status 2".to_string())] {
+            let freed = clear_build_leftovers(
+                &build,
+                || answer,
+                |_| panic!("removed without knowing that no build is running"),
+            );
+            assert_eq!(freed, 0);
+        }
+
+        let mut removed = None;
+        let freed = clear_build_leftovers(
+            &build,
+            || Builds::Idle,
+            |dir| {
+                removed = Some(dir.to_path_buf());
+                true
+            },
+        );
+        assert!(freed > 0);
+        assert_eq!(removed, Some(build));
+    }
+
+    #[test]
+    fn test_nothing_is_asked_about_an_empty_or_foreign_tree() {
+        let (tmp, build) = leftovers();
+        let empty = tmp.path().join("empty/portage");
+        fs::create_dir_all(&empty).unwrap();
+        // Same contents, wrong name.
+        let elsewhere = tmp.path().join("tmp");
+        fs::rename(&build, &elsewhere).unwrap();
+        for dir in [empty, elsewhere] {
+            let freed = clear_build_leftovers(
+                &dir,
+                || panic!("asked about {}", dir.display()),
+                |_| panic!("removed from {}", dir.display()),
+            );
+            assert_eq!(freed, 0);
+        }
+    }
 
     #[test]
     fn test_find_partial_downloads_selects_files_and_dirs_and_spares_packages() {

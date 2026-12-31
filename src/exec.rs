@@ -10,7 +10,7 @@ use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -615,6 +615,24 @@ fn elevated_command(
     let mut command = trusted_command(&trusted(privilege.name())?, &[&target], &[]);
     command.args(args);
     Ok(command)
+}
+
+/// A read-only question put with root rights, for one that the exit status alone
+/// does not answer. `None` means the command was not started, and why is shown.
+pub(crate) fn elevated_output(privilege: Privilege, cmd: &str, args: &[&str]) -> Option<Output> {
+    let started =
+        elevated_command(privilege, cmd, args, resolve_trusted).and_then(|mut command| {
+            command
+                .output()
+                .map_err(|error| format!("not run: {cmd} could not be started: {error}"))
+        });
+    match started {
+        Ok(out) => Some(out),
+        Err(reason) => {
+            note(&reason);
+            None
+        }
+    }
 }
 
 /// The single choke point for privileged execution (see [`elevated_command`]).
@@ -1457,6 +1475,17 @@ esac
     fn test_elevate_root_propagates_failure() {
         assert!(!elevate_with(Privilege::Root, "false", &[], false));
         assert!(!elevate_with(Privilege::Root, "false", &[], true));
+    }
+
+    #[test]
+    fn test_elevated_output_keeps_status_and_streams_and_runs_nothing_it_may_not() {
+        let script = "printf 0; printf no >&2; exit 1";
+        let out = elevated_output(Privilege::Root, "sh", &["-c", script]).unwrap();
+        assert_eq!(out.status.code(), Some(1));
+        assert_eq!((out.stdout, out.stderr), (b"0".to_vec(), b"no".to_vec()));
+
+        assert!(elevated_output(Privilege::None, "sh", &["-c", script]).is_none());
+        assert!(elevated_output(Privilege::Root, "./sh", &["-c", script]).is_none());
     }
 
     #[test]

@@ -75,6 +75,9 @@ On openSUSE, `--orphans` removes exactly the packages it lists from
 On Gentoo without `eclean`, `--packages` can only remove every file in
 `DISTDIR`, including ones fetched by hand, so it asks first or needs `--deep`;
 `--yes` alone keeps them.
+Leftovers of failed builds in the Portage build directory are removed only when
+root finds no process whose command line mentions `emerge`; if that cannot be
+answered, the directory is left alone with a warning.
 
 `--docker` runs `docker system prune -f` and
 `docker image prune -a -f --filter until=720h`, then `docker volume prune -a -f`.
