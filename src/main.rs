@@ -53,6 +53,9 @@ fn main() {
     // Before anything that might print, including the banner and detection output.
     output::init(cli.quiet, cli.json, cli.verbose);
 
+    // Before anything looks for or starts a tool.
+    let environment_warnings = exec::restrict_environment_for_root();
+
     // `exec::elevated` uses whichever escalator was found, so `doas` works too.
     exec::set_privilege(exec::find_privilege());
 
@@ -68,6 +71,9 @@ fn main() {
     });
 
     output::banner();
+    for warning in &environment_warnings {
+        output::warning(warning);
+    }
     if selection.is_empty() {
         report::print_no_operation_selected();
         std::process::exit(1);

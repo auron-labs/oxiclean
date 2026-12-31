@@ -98,6 +98,12 @@ System tools, `sudo` and `doas` are only run from system directories, including
 installed elsewhere keeps its cache but is not run; aura, which is cleaned by
 hand, is.
 
+Run oxiclean as yourself; it asks for `sudo` where a step needs it. When it is
+started as root, it runs tools found through `PATH` only from directories that
+only root can change, and removes the environment variables that make a program
+load code from somewhere else (`LD_PRELOAD`, `PYTHONPATH` and the like). It says
+what it left out or removed.
+
 A cache directory is only emptied if it is yours and plainly a cache. Home,
 system directories, `~/.config`, `~/.local/share`, `~/.ssh`, Documents,
 Downloads and the like, and the directories the XDG config, data, state and

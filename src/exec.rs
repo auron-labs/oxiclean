@@ -4,7 +4,7 @@
 use colored::Colorize;
 use rustix::process::{kill_process_group, Pid, Signal};
 use std::env;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::MetadataExt;
@@ -82,8 +82,9 @@ fn trusted_dirs() -> Vec<&'static str> {
 /// runs triggers, all inheriting our environment. Only `PATH` is replaced; the
 /// rest is needed (`HOME`, `XDG_CACHE_HOME`, locale).
 ///
-/// `LD_PRELOAD` needs no handling: the loader ignores it across a setuid
-/// boundary, and sudo and doas both strip it.
+/// `LD_PRELOAD` and the like need no handling here: the loader ignores them
+/// across a setuid boundary, and sudo and doas strip them. A run that is already
+/// root has no such boundary, see [`restrict_environment_for_root`].
 pub(crate) fn trusted_path() -> String {
     trusted_dirs().join(":")
 }
@@ -136,6 +137,200 @@ fn trusted_command(cmd: &str, args: &[&str], envs: &[(&str, &Path)]) -> Command 
         .envs(envs.iter().copied())
         .env("PATH", trusted_path());
     command
+}
+
+// ── Root's own environment ──
+
+/// Restrict this process's environment when it is running as root, and return
+/// the warnings that say what was taken out.
+///
+/// User-`PATH` tools run with the caller's rights, and `sudo` can keep the
+/// caller's `PATH` and variables, so a root run would otherwise start tools, or
+/// load code into them, from places an ordinary user can write. Children inherit
+/// what is left.
+///
+/// Changes the process environment, so it must run before anything looks for or
+/// starts a tool, and before there is a second thread.
+pub(crate) fn restrict_environment_for_root() -> Vec<String> {
+    let root = roots::effective_uid() == 0;
+    let mut warnings = Vec::new();
+    if let Some(path) = env::var_os("PATH") {
+        if let Some((kept, left_out)) = harden_path_with(root, &path, look_at_dir) {
+            env::set_var("PATH", kept);
+            if !left_out.is_empty() {
+                warnings.push(left_out_of_path_says(&left_out));
+            }
+        }
+    }
+    let dropped = drop_env_with(root, env::vars_os(), |name| env::remove_var(name));
+    if !dropped.is_empty() {
+        warnings.push(dropped_env_says(&dropped));
+    }
+    warnings
+}
+
+/// What a directory is, as `(is a directory, owner, mode)`, following links.
+fn look_at_dir(dir: &Path) -> io::Result<(bool, u32, u32)> {
+    std::fs::metadata(dir).map(|m| (m.is_dir(), m.uid(), m.mode()))
+}
+
+/// The `PATH` root keeps and the entries to name as left out, or `None` when
+/// there is nothing to change.
+///
+/// Entries that could not hold a tool (relative, missing, not a directory) go
+/// silently; one that others can change, or that cannot be looked at, is named.
+/// With nothing left the trusted directories are used, because an empty `PATH`
+/// means the current directory.
+fn harden_path_with(
+    root: bool,
+    path: &OsStr,
+    look: impl Fn(&Path) -> io::Result<(bool, u32, u32)>,
+) -> Option<(OsString, Vec<PathBuf>)> {
+    if !root {
+        return None;
+    }
+    let mut kept: Vec<PathBuf> = Vec::new();
+    let mut left_out = Vec::new();
+    for entry in env::split_paths(path) {
+        if !entry.is_absolute() {
+            continue;
+        }
+        match look(&entry) {
+            Ok((true, uid, mode)) if only_root_can_change(uid, mode) => kept.push(entry),
+            Ok((true, ..)) => left_out.push(entry),
+            Ok((false, ..)) => {}
+            Err(why) if why.kind() == io::ErrorKind::NotFound => {}
+            Err(_) => left_out.push(entry),
+        }
+    }
+    if kept.is_empty() {
+        kept = trusted_dirs().into_iter().map(PathBuf::from).collect();
+    }
+    let new = env::join_paths(&kept).ok()?;
+    (new != path).then_some((new, left_out))
+}
+
+/// Variables that make a program load code, or read settings, from a place the
+/// caller chose: what sudo removes from an environment it keeps, and what the C
+/// library ignores in a setuid program. A trailing `*` stands for any ending.
+/// `TMPDIR` is left out because root sets it for good reasons.
+const UNSAFE_ENV_FOR_ROOT: &[&str] = &[
+    // Dynamic loader and C library.
+    "LD_*",
+    "GCONV_PATH",
+    "GETCONF_DIR",
+    "HOSTALIASES",
+    "LOCALDOMAIN",
+    "LOCPATH",
+    "MALLOC_TRACE",
+    "NIS_PATH",
+    "NLSPATH",
+    "PATH_LOCALE",
+    "RESOLV_HOST_CONF",
+    "RES_OPTIONS",
+    "TZDIR",
+    // Shells.
+    "BASH_ENV",
+    "BASHOPTS",
+    "CDPATH",
+    "ENV",
+    "FPATH",
+    "GLOBIGNORE",
+    "IFS",
+    "NULLCMD",
+    "PS4",
+    "READNULLCMD",
+    "SHELLOPTS",
+    "TMPPREFIX",
+    "ZDOTDIR",
+    // Interpreters.
+    "JAVA_TOOL_OPTIONS",
+    "PERL5DB",
+    "PERL5LIB",
+    "PERL5OPT",
+    "PERLIO_DEBUG",
+    "PERLLIB",
+    "PYTHONHOME",
+    "PYTHONINSPECT",
+    "PYTHONPATH",
+    "PYTHONUSERBASE",
+    "RUBYLIB",
+    "RUBYOPT",
+    // Terminal databases.
+    "TERMCAP",
+    "TERMINFO",
+    "TERMINFO_DIRS",
+    "TERMPATH",
+    // Kerberos.
+    "KRB5_CONFIG*",
+    "KRB5_KTNAME",
+];
+
+/// Listed by name, or a value beginning `()`, which is how bash exports a
+/// function to the programs it starts.
+fn is_unsafe_env_for_root(name: &OsStr, value: &OsStr) -> bool {
+    let name = name.as_bytes();
+    value.as_bytes().starts_with(b"()")
+        || UNSAFE_ENV_FOR_ROOT
+            .iter()
+            .any(|entry| match entry.strip_suffix('*') {
+                Some(prefix) => name.starts_with(prefix.as_bytes()),
+                None => name == entry.as_bytes(),
+            })
+}
+
+/// Call `remove` for each of `vars` that root must not pass on, and return those
+/// names, sorted and each once. Only root's environment is touched.
+fn drop_env_with(
+    root: bool,
+    vars: impl IntoIterator<Item = (OsString, OsString)>,
+    mut remove: impl FnMut(&OsStr),
+) -> Vec<OsString> {
+    if !root {
+        return Vec::new();
+    }
+    let mut names: Vec<OsString> = vars
+        .into_iter()
+        // `remove_var` panics on an empty name or one containing `=`.
+        .filter(|(name, _)| !name.is_empty() && !name.as_bytes().contains(&b'='))
+        .filter(|(name, value)| is_unsafe_env_for_root(name, value))
+        .map(|(name, _)| name)
+        .collect();
+    names.sort();
+    names.dedup();
+    for name in &names {
+        remove(name);
+    }
+    names
+}
+
+fn left_out_of_path_says(entries: &[PathBuf]) -> String {
+    let named: Vec<String> = entries.iter().map(|e| e.display().to_string()).collect();
+    format!(
+        "Root does not run tools from PATH entries that others can change, so these are left out: {}",
+        named.join(", ")
+    )
+}
+
+/// Only a few names are listed: a hostile environment can hold any number.
+fn dropped_env_says(names: &[OsString]) -> String {
+    const NAMED: usize = 8;
+    let named: Vec<_> = names
+        .iter()
+        .take(NAMED)
+        .map(|name| name.to_string_lossy())
+        .collect();
+    let more = names.len().saturating_sub(NAMED);
+    let rest = if more > 0 {
+        format!(" and {more} more")
+    } else {
+        String::new()
+    };
+    format!(
+        "Root does not pass on environment variables that can make a tool load code \
+         from somewhere the caller chose, so these are removed for this run: {}{rest}",
+        named.join(", ")
+    )
 }
 
 // ── Trusted execution ──
@@ -1083,6 +1278,170 @@ esac
         assert_eq!(capture_trusted("nonexistent_cmd_xyz", &[]), None);
         // Output from a failing command must not be mistaken for a result.
         assert_eq!(capture_trusted("sh", &["-c", "echo partial; exit 1"]), None);
+    }
+
+    // ── Root's environment ──
+
+    fn found(is_dir: bool, uid: u32, mode: u32) -> io::Result<(bool, u32, u32)> {
+        Ok((is_dir, uid, mode))
+    }
+
+    #[test]
+    fn test_root_keeps_only_the_path_entries_that_root_alone_can_change() {
+        let look = |dir: &Path| match dir.to_str().unwrap() {
+            "/usr/bin" | "/usr/local/bin" => found(true, 0, 0o755),
+            "/home/u/.local/bin" => found(true, 1000, 0o755),
+            "/opt/shared/bin" => found(true, 0, 0o775),
+            "/opt/open/bin" => found(true, 0, 0o777),
+            "/srv/tool" => found(false, 0, 0o755),
+            "/gone/bin" => Err(io::ErrorKind::NotFound.into()),
+            "/locked/bin" => Err(io::ErrorKind::PermissionDenied.into()),
+            other => panic!("{other} is not an absolute entry, and was looked at"),
+        };
+        let path = OsStr::new(
+            "/home/u/.local/bin:/usr/local/bin:/opt/shared/bin:/usr/bin:/opt/open/bin:\
+             /srv/tool:/gone/bin:/locked/bin:.::relative/bin",
+        );
+        let (new, left_out) = harden_path_with(true, path, look).unwrap();
+        assert_eq!(new, "/usr/local/bin:/usr/bin");
+        assert_eq!(
+            left_out,
+            [
+                "/home/u/.local/bin",
+                "/opt/shared/bin",
+                "/opt/open/bin",
+                "/locked/bin"
+            ]
+            .map(PathBuf::from)
+        );
+    }
+
+    #[test]
+    fn test_a_users_path_is_not_touched_and_a_safe_one_is_not_rewritten() {
+        let never =
+            |_: &Path| -> io::Result<(bool, u32, u32)> { panic!("a user's PATH was looked at") };
+        let path = OsStr::new("/home/u/.local/bin:/usr/bin");
+        assert_eq!(harden_path_with(false, path, never), None);
+
+        let roots = |_: &Path| found(true, 0, 0o755);
+        let safe = OsStr::new("/usr/local/bin:/usr/bin:/bin");
+        assert_eq!(harden_path_with(true, safe, roots), None);
+    }
+
+    #[test]
+    fn test_root_with_nothing_left_gets_the_trusted_directories() {
+        let theirs = |_: &Path| found(true, 1000, 0o755);
+        let path = OsStr::new("/home/u/bin:/home/u/.local/bin");
+        let (new, left_out) = harden_path_with(true, path, theirs).unwrap();
+        assert_eq!(new, OsString::from(trusted_path()));
+        assert_eq!(left_out.len(), 2);
+
+        // An empty PATH is the current directory to whatever searches it.
+        let never = |_: &Path| -> io::Result<(bool, u32, u32)> {
+            panic!("an entry that is not absolute was looked at")
+        };
+        let (new, left_out) = harden_path_with(true, OsStr::new(""), never).unwrap();
+        assert_eq!(new, OsString::from(trusted_path()));
+        assert!(left_out.is_empty());
+    }
+
+    /// What root takes out of this environment; what is removed has to be what
+    /// is reported.
+    fn dropped_for_root(pairs: &[(&str, &str)]) -> Vec<OsString> {
+        let vars = pairs
+            .iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)));
+        let mut removed = Vec::new();
+        let names = drop_env_with(true, vars, |name| removed.push(name.to_owned()));
+        assert_eq!(removed, names);
+        names
+    }
+
+    #[test]
+    fn test_root_does_not_pass_on_what_loads_code() {
+        let vars = [
+            ("RUBYOPT", "-rx"),
+            ("HOME", "/root"),
+            ("LD_PRELOAD", "/a.so"),
+            ("LD_PRELOAD", "/b.so"),
+            ("LD_", ""),
+            ("BASH_ENV", "/x"),
+            ("KRB5_CONFIG_FILE", "/x"),
+            ("PYTHONPATH", "/x"),
+        ];
+        assert_eq!(
+            dropped_for_root(&vars),
+            [
+                "BASH_ENV",
+                "KRB5_CONFIG_FILE",
+                "LD_",
+                "LD_PRELOAD",
+                "PYTHONPATH",
+                "RUBYOPT"
+            ]
+        );
+    }
+
+    #[test]
+    fn test_root_keeps_the_rest_and_a_name_is_matched_as_it_is_written() {
+        let kept = [
+            ("HOME", "/root"),
+            ("PATH", "/usr/bin"),
+            ("TMPDIR", "/var/tmp"),
+            ("XDG_CACHE_HOME", "/root/.cache"),
+            ("LD", "x"),
+            ("LDFLAGS", "-L/x"),
+            ("XLD_PRELOAD", "x"),
+            ("PYTHONPATHS", "x"),
+            ("pythonpath", "x"),
+            ("KRB5_CONF", "x"),
+            ("ENVIRONMENT", "x"),
+        ];
+        assert!(dropped_for_root(&kept).is_empty());
+    }
+
+    #[test]
+    fn test_root_does_not_pass_on_a_shell_function_whatever_it_is_called() {
+        let vars = [
+            ("BASH_FUNC_ls%%", "() { evil; }"),
+            ("ls", "() { evil; }"),
+            ("ALMOST", "(x) { evil; }"),
+            ("SPACED", " () { x; }"),
+        ];
+        assert_eq!(dropped_for_root(&vars), ["BASH_FUNC_ls%%", "ls"]);
+    }
+
+    #[test]
+    fn test_nothing_is_removed_from_anyone_elses_environment() {
+        let vars = [("LD_PRELOAD".into(), "/home/u/evil.so".into())];
+        let names = drop_env_with(false, vars, |name| panic!("{name:?} was removed"));
+        assert!(names.is_empty());
+    }
+
+    #[test]
+    fn test_a_name_that_cannot_be_removed_is_not_tried() {
+        // `remove_var` panics on these.
+        let vars = [
+            ("=ODD", "() { :; }"),
+            ("", "() { :; }"),
+            ("LD_PRELOAD=", "x"),
+        ];
+        assert!(dropped_for_root(&vars).is_empty());
+    }
+
+    #[test]
+    fn test_what_was_left_out_is_named_and_a_long_list_of_variables_is_counted() {
+        let said = left_out_of_path_says(&["/home/u/.local/bin".into(), "/opt/x".into()]);
+        assert!(
+            said.ends_with("so these are left out: /home/u/.local/bin, /opt/x"),
+            "{said}"
+        );
+
+        let many: Vec<OsString> = (1..=12).map(|n| format!("LD_{n:02}").into()).collect();
+        assert!(dropped_env_says(&many[..2]).ends_with("for this run: LD_01, LD_02"));
+        assert!(dropped_env_says(&many[..8]).ends_with("LD_07, LD_08"));
+        assert!(dropped_env_says(&many[..9]).ends_with("LD_08 and 1 more"));
+        assert!(dropped_env_says(&many).ends_with("LD_08 and 4 more"));
     }
 
     // ── Privilege escalation ──
