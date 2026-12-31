@@ -9,4 +9,5 @@ scope: project
 skills:
     - source: /home/aaron/Code/agent-skills/skills
       skills:
+        - maintain-github-fork
         - untangle-codebase
