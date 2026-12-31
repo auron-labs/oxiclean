@@ -118,7 +118,9 @@ With `--deep`, pinned Rust toolchains (`1.95.0`, `1.95`) that are not the
 default, an override, or selected for the current directory are removed with
 `rustup toolchain uninstall`; `stable`, `beta` and `nightly` toolchains are
 kept, and nothing is removed if any rustup probe fails.
-Some caches are
+The ccache cache and old Ruby
+gem versions also need `--deep`. For Deno only downloads and builds are removed;
+the localStorage and KV data of your scripts stay. Some caches are
 skipped while their owning tools are running.
 
 Project cleanup recognizes build markers for Cargo, Node, Python, .NET,

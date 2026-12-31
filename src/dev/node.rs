@@ -477,12 +477,16 @@ fn parse_deno_dir(output: &str) -> Option<Vec<PathBuf>> {
         .map(|path| vec![PathBuf::from(path)])
 }
 
+/// What Deno downloads or builds, `deps` being Deno 1's `remote`. Everything
+/// else stays, `location_data` above all: no download brings it back.
+const DENO_CACHE_DIRS: &[&str] = &["deps", "remote", "gen", "npm", "registries", "dl"];
+
 pub(super) static DENO: Tool = Tool {
     name: "deno",
-    note: "safe",
+    note: "safe (KV and localStorage kept)",
     redownload: false,
     busy: None,
-    kind: Kind::OwnerOrRemove(
+    kind: Kind::Subdirs(
         || {
             locate(
                 Some("DENO_DIR"),
@@ -494,11 +498,7 @@ pub(super) static DENO: Tool = Tool {
                 roots::xdg_cache_join("deno"),
             )
         },
-        Owner {
-            programs: &["deno"],
-            args: &["clean"],
-            env: &[],
-        },
+        DENO_CACHE_DIRS,
     ),
 };
 

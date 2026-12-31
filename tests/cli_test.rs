@@ -2477,3 +2477,72 @@ fn test_a_cache_that_cannot_be_removed_is_an_error_and_not_freed() {
     assert!(stdout.contains("Could not remove 1 item(s)"), "{stdout}");
     assert!(!stdout.contains("Freed 0 B"), "{stdout}");
 }
+
+#[test]
+fn test_dev_keeps_deno_data_and_leaves_ccache_and_gems_to_deep() {
+    let root = temp_root();
+    let home = root.join("home");
+    let deno = home.join(".cache/deno");
+    let ccache = home.join(".cache/ccache");
+    let gems = home.join(".gem");
+    let log = root.join("tools.log");
+    let downloaded = ["deps", "remote", "gen", "npm"].map(|dir| deno.join(dir).join("entry"));
+    let stored = deno.join("location_data/kv.sqlite3");
+    for file in downloaded.iter().chain([&stored, &ccache.join("object")]) {
+        fs::create_dir_all(file.parent().unwrap()).unwrap();
+        fs::write(file, b"fixture").unwrap();
+    }
+    fs::create_dir_all(&gems).unwrap();
+    fake_tool(
+        &root,
+        "ccache",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = --show-config ]; then echo '(default) cache_dir = {}'; else echo \"ccache $*\" >> \"$LOG\"; fi\n",
+            ccache.display()
+        ),
+    );
+    let bin = fake_tool(
+        &root,
+        "gem",
+        &format!(
+            "#!/bin/sh\nif [ \"$1\" = env ]; then echo '{}'; else echo \"gem $*\" >> \"$LOG\"; fi\n",
+            gems.display()
+        ),
+    );
+    let run = |args: &[&str]| {
+        let output = isolated_command(&root, &bin, [("LOG", &log)])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    };
+
+    run(&["--dev", "--yes"]);
+    assert!(downloaded.iter().all(|file| !file.exists()));
+    assert!(stored.exists());
+    assert!(!log.exists(), "ccache or gem ran without --deep");
+
+    run(&["--dev", "--deep", "--yes"]);
+    assert!(stored.exists());
+    assert_eq!(
+        fs::read_to_string(&log).unwrap(),
+        "ccache -C\ngem cleanup\n"
+    );
+}
+
+#[test]
+fn test_a_deno_dir_naming_the_home_directory_is_left_alone() {
+    let root = temp_root();
+    let home = root.join("home");
+    let project = home.join("npm/notes");
+    fs::create_dir_all(project.parent().unwrap()).unwrap();
+    fs::write(&project, b"not a cache").unwrap();
+
+    let output = isolated_command(&root, &root.join("bin"), [("DENO_DIR", &home)])
+        .args(["--dev", "--yes"])
+        .output()
+        .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    assert!(project.exists());
+}

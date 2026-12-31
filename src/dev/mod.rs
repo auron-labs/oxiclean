@@ -15,9 +15,12 @@
 //!   `pnpm store prune`.
 //! * **go**'s module cache is read-only; `rm -rf` fails. Use `go clean
 //!   -modcache`.
-//! * Anything that triggers a re-download on next build is gated behind
-//!   `--deep`. Re-extracting from a local `.crate` file doesn't count as
-//!   re-download.
+//! * **deno**'s directory is not only a cache: `location_data` holds the
+//!   localStorage and KV data of the scripts that were run. Only what Deno
+//!   downloads or builds is emptied, and `deno clean` is never run.
+//! * Anything that makes the next build download, compile or install again is
+//!   gated behind `--deep`. Re-extracting from a local `.crate` file doesn't
+//!   count as re-download.
 
 mod agents;
 mod node;
@@ -47,7 +50,8 @@ struct Tool {
     name: &'static str,
     /// Short note shown in the summary (e.g. "store prune", "re-extract only").
     note: &'static str,
-    /// Cleaning forces a re-download on the next build, so it needs `--deep`.
+    /// Cleaning means downloading, compiling or installing again on the next
+    /// build, so it needs `--deep`.
     redownload: bool,
     /// Processes that make the cache unsafe to touch.
     busy: Option<Busy>,
@@ -69,6 +73,9 @@ type Stale = fn(&OsStr, &Metadata, SystemTime) -> bool;
 enum Kind {
     /// Delete the resolved directories' contents in place.
     Remove(Paths),
+    /// Like `Remove`, for directories that also hold data: only the contents of
+    /// the named subdirectories go.
+    Subdirs(Paths, &'static [&'static str]),
     /// The owner tool cleans; without it, delete the contents in place.
     OwnerOrRemove(Paths, Owner),
     /// A Go build cache.
@@ -200,6 +207,16 @@ impl Kind {
     fn scan(&self, tool: &'static Tool, ctx: &Ctx) -> Vec<DevCache> {
         let row = match self {
             Kind::Remove(paths) => scope::scan_roots(ctx, tool, paths(), Sizing::Removal),
+            Kind::Subdirs(paths, names) => {
+                // The parent is validated too: `$HOME/npm` alone would pass.
+                let subdirs = paths().and_then(|paths| ctx.validate(paths)).map(|roots| {
+                    roots
+                        .iter()
+                        .flat_map(|root| names.iter().map(|name| root.join(name)))
+                        .collect()
+                });
+                scope::scan_roots(ctx, tool, subdirs, Sizing::Removal)
+            }
             Kind::OwnerOrRemove(paths, owner) => {
                 let sizing = if owner.program().is_some() {
                     Sizing::Walk
@@ -236,7 +253,7 @@ impl Kind {
 
     fn clean(&self, c: &mut DevCache, ctx: &Ctx) -> u64 {
         match self {
-            Kind::Remove(_) => scope::clean_measured(c, ctx, |_, _| true),
+            Kind::Remove(_) | Kind::Subdirs(..) => scope::clean_measured(c, ctx, |_, _| true),
             Kind::OwnerOrRemove(paths, owner) => match owner.program() {
                 Some(program) => owner.run(program, &[], c, ctx, paths()),
                 None => scope::clean_measured(c, ctx, |_, _| true),
@@ -272,6 +289,7 @@ impl Kind {
     fn cache_paths(&self) -> Option<Vec<PathBuf>> {
         Some(match self {
             Kind::Remove(paths)
+            | Kind::Subdirs(paths, _)
             | Kind::OwnerOrRemove(paths, _)
             | Kind::GoBuild(paths)
             | Kind::Owner(paths, _)

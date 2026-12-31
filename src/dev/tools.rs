@@ -132,8 +132,8 @@ fn parse_ccache_cache_dir(output: &str) -> Option<Vec<PathBuf>> {
 
 pub(super) static CCACHE: Tool = Tool {
     name: "ccache",
-    note: "safe",
-    redownload: false,
+    note: "empties the compile cache; next build recompiles",
+    redownload: true,
     busy: None,
     kind: Kind::Owner(
         || {
@@ -369,10 +369,12 @@ fn gem_paths() -> Option<Vec<PathBuf>> {
     })
 }
 
+/// A project whose `Gemfile.lock` names a removed version needs
+/// `bundle install` again.
 pub(super) static GEM: Tool = Tool {
     name: "ruby gems (old versions)",
-    note: "gem cleanup",
-    redownload: false,
+    note: "old versions; locked projects need bundle install",
+    redownload: true,
     busy: None,
     kind: Kind::Unsized {
         paths: gem_paths,
