@@ -37,6 +37,12 @@ const PROTECTED_MODEL_DIRS: &[&str] = &["huggingface", "torch", "whisper"];
 ///   which are how unsaved edits come back after a crash.
 const PROTECTED_STATE_DIRS: &[&str] = &["codex-runtimes", "JetBrains", "Google", "vim"];
 
+/// Whether `--cache` never removes the top-level entry `name`, and no other
+/// flag does either.
+pub(crate) fn is_spared_anyway(name: &str) -> bool {
+    PROTECTED_MODEL_DIRS.contains(&name) || PROTECTED_STATE_DIRS.contains(&name)
+}
+
 /// Cache directories that hold a running browser's live profile data, with the
 /// process names that mean the browser is running.
 const GUARDED_BROWSER_DIRS: &[(&str, &[&str])] = &[

@@ -36,7 +36,7 @@ impl Summary<'_> {
 }
 
 /// Version of the `--json` documents' shape. Fields are only added within one.
-const JSON_SCHEMA: u32 = 1;
+pub(crate) const JSON_SCHEMA: u32 = 1;
 
 /// The detected system and the mode banners; nothing in `--json` mode.
 /// `--quiet` drops the machine's description and the dry-run banner.

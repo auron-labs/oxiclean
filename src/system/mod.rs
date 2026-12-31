@@ -37,7 +37,7 @@ pub(crate) use journal::journal;
 pub(crate) use packages::{orphans, pkg_cache};
 pub(crate) use trash::trash;
 pub(crate) use trim::trim;
-pub(crate) use user_cache::user_cache;
+pub(crate) use user_cache::{is_spared_anyway, user_cache};
 
 use std::fs;
 use std::io;

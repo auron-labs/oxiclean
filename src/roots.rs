@@ -2,6 +2,7 @@
 //! home/XDG resolution, the invoking uid, and the protected system-path policy.
 
 use std::env;
+use std::fmt;
 use std::fs;
 use std::io;
 use std::os::unix::ffi::OsStrExt;
@@ -138,6 +139,31 @@ pub(crate) enum UserCacheRootReason {
     WritableByOthers,
     CanonicalMismatch,
     CannotInspect,
+}
+
+impl fmt::Display for UserCacheRootReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::InvalidHomePath => "$HOME is not set, or is not an absolute path",
+            Self::HomeMissing => "$HOME does not exist",
+            Self::HomeNotDirectory => "$HOME is not a directory",
+            Self::HomeSymlink => "$HOME is, or passes through, a symlink",
+            Self::HomeNotOwned => "$HOME belongs to another user",
+            Self::BroadHome => "$HOME is a system or top-level directory",
+            Self::RootHomeRequiresRoot => "$HOME is /root and this is not root",
+            Self::InvalidPath => "not an absolute path without . or ..",
+            Self::NotDirectory => "not a directory",
+            Self::Symlink => "is, or passes through, a symlink",
+            Self::NotOwned => "belongs to another user",
+            Self::ProtectedPath => "a system directory",
+            Self::BroadPath => "a top-level directory",
+            Self::HomeOrAncestor => "your home directory, or one above it",
+            Self::Reserved => "a directory of settings, data, keys or personal files",
+            Self::WritableByOthers => "other users can write to it",
+            Self::CanonicalMismatch => "leads somewhere other than it says",
+            Self::CannotInspect => "cannot be looked at",
+        })
+    }
 }
 
 /// Validate a user-cache root derived from `XDG_CACHE_HOME` or `HOME`.

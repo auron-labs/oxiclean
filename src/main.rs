@@ -5,6 +5,7 @@ mod cli;
 mod detect;
 mod dev;
 mod docker;
+mod doctor;
 mod exec;
 mod keep;
 mod mounts;
@@ -56,10 +57,22 @@ fn main() {
     output::init(cli.quiet, cli.json, cli.verbose);
 
     // Before anything looks for or starts a tool.
-    let environment_warnings = exec::restrict_environment_for_root();
+    let restricted = exec::restrict_environment_for_root();
 
     // `exec::elevated` uses whichever escalator was found, so `doas` works too.
     exec::set_privilege(exec::find_privilege());
+
+    // After the restriction and the choice of escalator, so that the report
+    // describes the machine as a run would find it.
+    if cli.doctor {
+        let facts = doctor::gather(&SystemInfo::detect(), &restricted);
+        if output::is_json() {
+            outln!("{}", doctor::json(&facts));
+        } else {
+            out!("{}", doctor::text(&facts));
+        }
+        return;
+    }
 
     // Self-update is a standalone mode: it ignores the cleanup flags.
     if cli.update {
@@ -74,7 +87,7 @@ fn main() {
     });
 
     output::banner();
-    for warning in &environment_warnings {
+    for warning in &restricted.warnings() {
         output::warning(warning);
     }
     if selection.is_empty() {

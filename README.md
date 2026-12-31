@@ -223,6 +223,26 @@ This operation never escalates privileges.
 
 ## Output and troubleshooting
 
+`--doctor` shows what OxiClean finds on this machine, without cleaning anything.
+Run it when a step is skipped and you don't know why, or before you report a
+problem:
+
+```sh
+oxiclean --doctor
+oxiclean --doctor --json
+```
+
+It lists the detected distribution and package manager, whether it runs as root
+or would use `sudo` or `doas`, which of the programs a cleanup starts it can
+find and where, whether `--cache` would use your cache directory or refuse it,
+which variables that move a cache are set, and what each entry of
+`OXICLEAN_KEEP` and `OXICLEAN_SKIP` comes to. Nothing is changed and no password
+is asked for; the only programs it starts are the package-ownership queries that
+`--update` makes. Paths below your home directory are shown as `~` and the
+variables that move a cache are listed by name, so check the rest before you
+paste the output into a bug report. `--doctor` goes with no other flag but
+`--json`.
+
 `--json` emits one JSON object on stdout and suppresses prompts and helper
 chatter. Destructive confirmations are declined unless the required options
 are supplied. `--update` cannot be combined with JSON output. `--quiet`

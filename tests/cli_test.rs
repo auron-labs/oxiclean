@@ -2406,6 +2406,8 @@ fn test_a_json_run_and_the_refusals_keep_their_exit_status_without_a_stdout() {
     let root = temp_root();
     for (args, status) in [
         (vec!["--cache", "--json", "--yes"], 0),
+        (vec!["--doctor"], 0),
+        (vec!["--doctor", "--json"], 0),
         (vec![], 1),
         (vec!["--update", "--json"], 2),
     ] {
@@ -3051,4 +3053,212 @@ fn test_cache_points_at_dev_only_when_that_would_clean_something() {
         assert!(out.status.success(), "{out:?}");
         assert_eq!(said(&out).contains(HINT), hinted, "{args:?} {list}");
     }
+}
+
+/// The value of the row `label` in the doctor's text.
+fn doctor_row<'a>(said: &'a str, label: &str) -> Option<&'a str> {
+    said.lines()
+        .find_map(|line| line.strip_prefix(&format!("  {label:<15} ")))
+}
+
+/// A run of `--doctor` that succeeds, with the `bin` of the home on `PATH`.
+fn doctor(root: &Path, args: &[&str], envs: &[(&str, &OsStr)]) -> String {
+    let output = isolated_command(root, &root.join("home/bin"), envs.iter().copied())
+        .arg("--doctor")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    said(&output)
+}
+
+#[test]
+fn test_the_doctor_describes_the_machine_and_changes_and_starts_nothing() {
+    let root = home_with_cache();
+    let log = root.join("started");
+    let script = format!("#!/bin/sh\necho \"$0 $*\" >> '{}'\n", log.display());
+    for name in [
+        "doas", "snap", "flatpak", "docker", "git", "npm", "yarn", "pnpm", "go",
+    ] {
+        write_executable(&root.join("home/bin").join(name), &script);
+    }
+
+    let out = doctor(&root, &[], &[]);
+    for part in [
+        "\nSystem\n",
+        "\nRun\n",
+        "\nTools\n",
+        "\nPlaces\n",
+        "\nEnvironment\n",
+    ] {
+        assert!(out.contains(part), "no {part:?} in\n{out}");
+    }
+    assert!(out.starts_with("OxiClean "), "{out}");
+    assert_eq!(doctor_row(&out, "Home"), Some("usable"), "{out}");
+    assert_eq!(doctor_row(&out, "Cache"), Some("ok: ~/.cache"), "{out}");
+    assert_eq!(doctor_row(&out, "docker"), Some("~/bin/docker"), "{out}");
+    let variables = if rustix::process::geteuid().is_root() {
+        "nothing removed"
+    } else {
+        "as you have them"
+    };
+    assert_eq!(doctor_row(&out, "Variables"), Some(variables), "{out}");
+    assert!(!out.contains(root.to_str().unwrap()), "{out}");
+
+    // A tool of the person's own is never shown as where privileged commands
+    // look: it is the system's, or it is marked as found through PATH only.
+    for name in ["doas", "snap", "flatpak"] {
+        let found = doctor_row(&out, name).unwrap();
+        let marked =
+            format!("~/bin/{name} (only on your PATH, which privileged commands do not search)");
+        assert!(found.starts_with('/') || found == marked, "{name}: {found}");
+    }
+    assert!(!log.exists(), "{:?}", fs::read_to_string(&log));
+    assert_eq!(remaining(&root).len(), 5);
+}
+
+#[test]
+fn test_the_doctor_json_is_one_document() {
+    let root = home_with_cache();
+    let out = doctor(&root, &["--json"], &[]);
+    assert_eq!(out.trim_end().lines().count(), 1, "{out}");
+    assert!(!out.contains('\u{1b}'), "{out}");
+    assert!(!out.contains(root.to_str().unwrap()), "{out}");
+
+    let doc: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["schema"], 1);
+    assert_eq!(doc["status"], "ok");
+    assert_eq!(doc["errors"], serde_json::json!([]));
+    assert_eq!(doc["version"], env!("CARGO_PKG_VERSION"));
+    assert!(doc["system"]["distro"].is_string(), "{out}");
+    assert!(doc["run"]["privilege"].is_string(), "{out}");
+    assert!(
+        doc["tools"].as_array().is_some_and(|t| !t.is_empty()),
+        "{out}"
+    );
+    assert_eq!(doc["places"]["home"], "usable", "{out}");
+    assert_eq!(
+        doc["places"]["cache"],
+        serde_json::json!({"state": "ok", "detail": "~/.cache"})
+    );
+}
+
+#[test]
+fn test_the_doctor_is_a_mode_of_its_own() {
+    let root = home_with_cache();
+    for args in [
+        &["--all"][..],
+        &["--full"],
+        &["--cache"],
+        &["--dev"],
+        &["--update"],
+        &["--yes"],
+        &["--dry-run"],
+        &["--skip", "cache"],
+        &["--keep", "mozilla"],
+    ] {
+        let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
+            .arg("--doctor")
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {output:?}");
+        assert!(output.stdout.is_empty(), "{args:?}: {output:?}");
+    }
+    assert_eq!(remaining(&root).len(), 5);
+}
+
+#[test]
+fn test_the_doctor_says_when_the_cache_is_refused_and_still_hides_the_home() {
+    let root = home_with_cache();
+    let home = root.join("home");
+    let out = doctor(&root, &[], &[("XDG_CACHE_HOME", home.as_os_str())]);
+    assert_eq!(
+        doctor_row(&out, "Cache"),
+        Some("refused: XDG_CACHE_HOME=~: your home directory, or one above it"),
+        "{out}"
+    );
+    assert!(!out.contains(home.to_str().unwrap()), "{out}");
+}
+
+#[test]
+fn test_the_doctor_hides_the_home_under_the_name_of_the_program_and_the_one_of_home() {
+    // The program is found at its real path, and `$HOME` may lead there through
+    // a link. Both are the home directory, and neither is written out.
+    let root = temp_root();
+    let home = fs::canonicalize(&*root).unwrap().join("home");
+    let program = home.join("bin/oxiclean");
+    fs::create_dir_all(program.parent().unwrap()).unwrap();
+    // A child copies it: a file open for writing here can be inherited by a
+    // child another test is starting, which then fails to run it.
+    let copied = Command::new("cp")
+        .arg(env!("CARGO_BIN_EXE_oxiclean"))
+        .arg(&program)
+        .status()
+        .unwrap();
+    assert!(copied.success());
+    let linked = root.join("linked-home");
+    std::os::unix::fs::symlink(&home, &linked).unwrap();
+
+    for args in [&["--doctor"][..], &["--doctor", "--json"]] {
+        let output = Command::new(&program)
+            .env_clear()
+            .env("HOME", &linked)
+            .env("PATH", root.join("bin"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        let out = said(&output);
+        for spelling in [&home, &linked] {
+            assert!(!out.contains(spelling.to_str().unwrap()), "{out}");
+        }
+        assert!(out.contains("~/bin/oxiclean"), "{out}");
+    }
+}
+
+#[test]
+fn test_the_doctor_names_the_variables_that_move_a_cache_and_not_what_they_hold() {
+    let root = temp_root();
+    let out = doctor(
+        &root,
+        &[],
+        &[
+            ("UV_CACHE_DIR", OsStr::new("/private/elsewhere")),
+            ("PIP_CACHE_DIR", OsStr::new("/other/secret")),
+            ("GOPATH", OsStr::new("")),
+        ],
+    );
+    assert_eq!(
+        doctor_row(&out, "Moved caches"),
+        Some("set: PIP_CACHE_DIR, UV_CACHE_DIR"),
+        "{out}"
+    );
+    for kept_back in ["private", "elsewhere", "secret"] {
+        assert!(!out.contains(kept_back), "{kept_back} in\n{out}");
+    }
+}
+
+#[test]
+fn test_the_doctor_lists_the_keep_and_skip_lists_without_stopping_at_a_mistake() {
+    let root = home_with_cache();
+    let envs = [
+        ("OXICLEAN_KEEP", OsStr::new("mozilla:../x")),
+        ("OXICLEAN_SKIP", OsStr::new("uv,pacakges")),
+    ];
+    let out = doctor(&root, &[], &envs);
+    for line in [
+        "mozilla: kept",
+        "uv: left out of --dev",
+        "pacakges: not the name of an operation or of a --dev tool",
+    ] {
+        assert!(out.contains(line), "no {line:?} in\n{out}");
+    }
+    assert!(out.contains("  ../x: has .. in it"), "{out}");
+
+    let doc: serde_json::Value = serde_json::from_str(&doctor(&root, &["--json"], &envs)).unwrap();
+    assert_eq!(doc["places"]["keep"][0]["status"], "not_understood");
+    assert_eq!(doc["places"]["keep"][1]["status"], "kept");
+    assert_eq!(doc["places"]["skip"][0]["status"], "dev_tool");
+    assert_eq!(doc["places"]["skip"][1]["status"], "not_understood");
 }

@@ -111,6 +111,11 @@ impl List {
         List { entries }
     }
 
+    /// Every name as it was written, known or not, in that order.
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.entries.iter().map(|entry| entry.name.as_str())
+    }
+
     /// Whether `name` is on the list, however it was written.
     pub(crate) fn leaves_out(&self, name: &str) -> bool {
         self.entries.iter().any(|entry| entry.name == name)

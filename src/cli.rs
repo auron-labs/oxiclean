@@ -146,6 +146,7 @@ pub(crate) struct RunOptions {
         help = "Preview everything including dev caches"
     ),
     example("oxiclean --full --dry-run", help = "Preview the deepest clean"),
+    example("oxiclean --doctor", help = "Show what oxiclean finds on this machine"),
     example(
         "oxiclean --generate-completion bash > ~/.local/share/bash-completion/completions/oxiclean",
         help = "Install bash completions"
@@ -333,6 +334,42 @@ pub(crate) struct Cli {
     /// only; package-manager installs are told to use their package manager).
     #[usage(short = 'u', long)]
     pub(crate) update: bool,
+
+    /// Show what oxiclean finds on this machine and what it would refuse, then
+    /// exit. Changes nothing and asks for no password. Paths below your home
+    /// directory are shown as ~. Works with --json.
+    #[usage(
+        long,
+        conflicts(
+            "--cache",
+            "--packages",
+            "--orphans",
+            "--aur",
+            "--flatpak",
+            "--snap",
+            "--journal",
+            "--trash",
+            "--coredumps",
+            "--tmp",
+            "--dev",
+            "--docker",
+            "--trim",
+            "--all",
+            "--full",
+            "--skip",
+            "--keep",
+            "--deep",
+            "--yes",
+            "--dry-run",
+            "--quiet",
+            "--verbose",
+            "--generate-completion",
+            "--update",
+            "--projects-root",
+            "--projects-min-age"
+        )
+    )]
+    pub(crate) doctor: bool,
 
     /// Scan and clean stale project artifacts below DIR (opt-in; not included in --all)
     #[usage(long, value_name = "DIR", conflicts("--update"))]
@@ -673,6 +710,43 @@ mod tests {
         for name in ["projects", "bogus"] {
             assert!(try_resolve(&parse(&["oxiclean", "--full", "--skip", name])).is_err());
         }
+    }
+
+    /// Next to something that cleans, or asks, one of the two would be quietly
+    /// ignored. A flag that is added later fails this until the conflicts of
+    /// `--doctor` list it.
+    #[test]
+    fn test_the_doctor_goes_with_nothing_but_json() {
+        let kdl = Cli::to_kdl();
+        let mut tried = 0;
+        for line in kdl.lines().filter_map(|line| line.strip_prefix("flag ")) {
+            let long = line
+                .split([' ', '"'])
+                .find(|word| word.starts_with("--"))
+                .expect("every flag has a long name");
+            if ["--doctor", "--json", "--help", "--version"].contains(&long) {
+                continue;
+            }
+            let mut args = vec!["oxiclean", "--doctor", long];
+            match long {
+                "--skip" => args.push("cache"),
+                "--keep" => args.push("mozilla"),
+                "--generate-completion" => args.push("bash"),
+                "--projects-root" => args.push("/x"),
+                "--projects-min-age" => args.extend(["7", "--projects-root", "/x"]),
+                _ => {}
+            }
+            let error = Cli::parse_from_argv(&argv(&args)).err();
+            assert!(
+                matches!(error, Some(usage_rs::Error::ConflictingFlags { .. })),
+                "{args:?} was not refused as a conflict"
+            );
+            tried += 1;
+        }
+        assert!(tried >= 25, "{tried}");
+
+        let alone = parse(&["oxiclean", "--doctor", "--json"]);
+        assert!(alone.doctor && alone.json);
     }
 
     /// The choices are spelled out in the attribute, so they can fall behind.

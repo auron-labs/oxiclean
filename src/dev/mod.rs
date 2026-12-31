@@ -449,6 +449,45 @@ const DEFAULT_USER_CACHES: &[(&str, &str)] = &[
     ("aube", "aube"),
     ("composer", "composer"),
     ("go", "go-build"),
+    ("golangci-lint", "golangci-lint"),
+];
+
+/// The tool, by its `skip_name`, whose default location in the user cache is
+/// the entry `dir`.
+pub(crate) fn default_cache_owner(dir: &str) -> Option<&'static str> {
+    DEFAULT_USER_CACHES
+        .iter()
+        .find(|(_, owned)| *owned == dir)
+        .map(|&(tool, _)| tool)
+}
+
+/// The variables that move a cache which `--dev` cleans, as `--doctor` names
+/// them. A resolver, or a tool that is asked for its cache location, that starts
+/// to honour another one belongs here as well.
+pub(crate) const MOVABLE_CACHES: &[&str] = &[
+    "BUN_INSTALL_CACHE_DIR",
+    "CARGO_HOME",
+    "CCACHE_DIR",
+    "CODEX_HOME",
+    "COMPOSER_CACHE_DIR",
+    "COREPACK_HOME",
+    "DENO_DIR",
+    "GEM_PATH",
+    "GOCACHE",
+    "GOLANGCI_LINT_CACHE",
+    "GOMODCACHE",
+    "GOPATH",
+    "GRADLE_USER_HOME",
+    "MISE_CACHE_DIR",
+    "MISE_DATA_DIR",
+    "NUGET_PACKAGES",
+    "PIP_CACHE_DIR",
+    "RUSTUP_HOME",
+    "T3CODE_HOME",
+    "T3CODE_LOCAL_PREFIX",
+    "UV_CACHE_DIR",
+    "YARN_CACHE_FOLDER",
+    "YARN_GLOBAL_FOLDER",
 ];
 
 /// Every cache directory the `--dev` scan would resolve, wherever the tool is

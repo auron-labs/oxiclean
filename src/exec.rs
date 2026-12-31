@@ -141,8 +141,29 @@ fn trusted_command(cmd: &str, args: &[&str], envs: &[(&str, &Path)]) -> Command 
 
 // ── Root's own environment ──
 
+/// What [`restrict_environment_for_root`] took out of root's environment.
+#[derive(Debug, Default)]
+pub(crate) struct Restricted {
+    pub(crate) path_entries: Vec<PathBuf>,
+    pub(crate) variables: Vec<OsString>,
+}
+
+impl Restricted {
+    /// What a run says about it.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut warnings = Vec::new();
+        if !self.path_entries.is_empty() {
+            warnings.push(left_out_of_path_says(&self.path_entries));
+        }
+        if !self.variables.is_empty() {
+            warnings.push(dropped_env_says(&self.variables));
+        }
+        warnings
+    }
+}
+
 /// Restrict this process's environment when it is running as root, and return
-/// the warnings that say what was taken out.
+/// what was taken out.
 ///
 /// User-`PATH` tools run with the caller's rights, and `sudo` can keep the
 /// caller's `PATH` and variables, so a root run would otherwise start tools, or
@@ -151,22 +172,19 @@ fn trusted_command(cmd: &str, args: &[&str], envs: &[(&str, &Path)]) -> Command 
 ///
 /// Changes the process environment, so it must run before anything looks for or
 /// starts a tool, and before there is a second thread.
-pub(crate) fn restrict_environment_for_root() -> Vec<String> {
+pub(crate) fn restrict_environment_for_root() -> Restricted {
     let root = roots::effective_uid() == 0;
-    let mut warnings = Vec::new();
+    let mut path_entries = Vec::new();
     if let Some(path) = env::var_os("PATH") {
         if let Some((kept, left_out)) = harden_path_with(root, &path, look_at_dir) {
             env::set_var("PATH", kept);
-            if !left_out.is_empty() {
-                warnings.push(left_out_of_path_says(&left_out));
-            }
+            path_entries = left_out;
         }
     }
-    let dropped = drop_env_with(root, env::vars_os(), |name| env::remove_var(name));
-    if !dropped.is_empty() {
-        warnings.push(dropped_env_says(&dropped));
+    Restricted {
+        path_entries,
+        variables: drop_env_with(root, env::vars_os(), |name| env::remove_var(name)),
     }
-    warnings
 }
 
 /// What a directory is, as `(is a directory, owner, mode)`, following links.

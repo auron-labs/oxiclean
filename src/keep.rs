@@ -63,7 +63,7 @@ pub(crate) enum Held {
 
 impl Held {
     /// The top-level entry that is kept, if one is.
-    fn entry(&self) -> Option<&str> {
+    pub(crate) fn entry(&self) -> Option<&str> {
         match self {
             Held::Entry(name) | Held::Within(name) => Some(name),
             Held::Everything | Held::Outside => None,
@@ -104,6 +104,16 @@ impl List {
             .map(|p| format!("{}: '{}' {}", p.origin.says(), p.given, p.why))
     }
 
+    /// The entries that can be used, in the order they were written.
+    pub(crate) fn entries(&self) -> &[Entry] {
+        &self.entries
+    }
+
+    /// Each entry that cannot be used, as written, and why.
+    pub(crate) fn problems(&self) -> impl Iterator<Item = (&str, &'static str)> {
+        self.problems.iter().map(|p| (p.given.as_str(), p.why))
+    }
+
     /// What each entry comes to when the cache directory is `base` and `~` is
     /// `home`.
     pub(crate) fn held(&self, base: &Path, home: Option<&Path>) -> Vec<(&Entry, Held)> {
@@ -115,9 +125,14 @@ impl List {
 }
 
 impl Entry {
+    /// The entry as it was written.
+    pub(crate) fn given(&self) -> &str {
+        &self.given
+    }
+
     /// See [`List::held`]. A path is read as it is written: a link in it is not
     /// followed.
-    fn held(&self, base: &Path, home: Option<&Path>) -> Held {
+    pub(crate) fn held(&self, base: &Path, home: Option<&Path>) -> Held {
         let given = self.given.as_str();
         let path = match given.strip_prefix('~') {
             Some(rest) => match home {
