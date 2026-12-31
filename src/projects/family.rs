@@ -134,7 +134,7 @@ impl ArtifactFamily {
             Self::Cargo => &["Cargo.toml"],
             Self::Cmake => &["CMakeLists.txt"],
             Self::CmakeOrMeson => &["CMakeLists.txt", "meson.build"],
-            Self::Node => &["package.json"],
+            Self::Node | Self::VscodeTest => &["package.json"],
             Self::Python => &["pyproject.toml", "setup.py", "setup.cfg"],
             Self::NodeOrPython => &["package.json", "pyproject.toml", "setup.py", "setup.cfg"],
             Self::Composer => &["composer.json"],
@@ -149,7 +149,6 @@ impl ArtifactFamily {
             Self::Zig => &["build.zig"],
             Self::Swift => &["Package.swift"],
             Self::CocoaPods => &["Podfile"],
-            Self::VscodeTest => &["package.json"],
         };
         for name in names {
             let marker = directory.join(name);
@@ -206,10 +205,10 @@ fn dotnet_marker(directory: &Path) -> Result<MarkerMatch, CandidateReason> {
     };
     let mut markers = Vec::new();
     for entry in entries {
-        if !entry
+        if entry
             .file_name()
             .to_str()
-            .is_some_and(|name| dotnet_project_stem(name).is_some())
+            .is_none_or(|name| dotnet_project_stem(name).is_none())
         {
             continue;
         }

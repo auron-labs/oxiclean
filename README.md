@@ -6,34 +6,45 @@ filesystem checks before deletion.
 
 ## Install
 
-Build with Rust 1.91 or newer and a C compiler/linker:
+Prebuilt binaries cover x86_64 and aarch64 Linux, each for GNU libc or musl.
+
+With [`bin`](https://github.com/aaronflorey/bin):
+
+```sh
+bin install github.com/auron-labs/oxiclean
+oxiclean --version
+```
+
+Update a `bin` install with `bin update oxiclean`.
+
+Or use the install script, which picks the binary for your architecture and libc
+and installs it to `/usr/local/bin`, requesting privileges when necessary. It
+needs `curl` or `wget`:
+
+```sh
+curl -fsSLO https://raw.githubusercontent.com/auron-labs/oxiclean/main/install.sh
+less install.sh
+sh install.sh
+```
+
+Set `OXICLEAN_LIBC=gnu` or `OXICLEAN_LIBC=musl` only when detection needs
+overriding. To update a script install, review the release notes and run
+`oxiclean --update`. It downloads over HTTPS only and gives up on a transfer
+that stalls. Package-manager-owned installs must be updated through their
+package manager.
+
+You can also download `oxiclean-<arch>-linux-<libc>` and `checksums.txt` from the
+[releases page](https://github.com/auron-labs/oxiclean/releases).
+
+To build from source instead, with Rust 1.91 or newer and a C compiler/linker:
 
 ```sh
 git clone https://github.com/auron-labs/oxiclean.git
 cd oxiclean
 cargo install --path . --locked
-oxiclean --version
 ```
 
-The [releases page](https://github.com/auron-labs/oxiclean/releases) is the
-destination for prebuilt Linux binaries: x86_64 and aarch64, each for GNU libc
-or musl. Until a release with these assets is published, use the source
-installation above.
-
-Once binaries are available, inspect and run the installer from your checkout:
-
-```sh
-less install.sh
-sh install.sh
-```
-
-The installer needs `curl` or `wget` and installs to `/usr/local/bin`, requesting
-privileges when necessary. It detects architecture and libc; set
-`OXICLEAN_LIBC=gnu` or `OXICLEAN_LIBC=musl` only when detection needs overriding.
-Use `oxiclean --update` for prebuilt installs after reviewing release notes. It
-downloads over HTTPS only and gives up on a transfer that stalls.
-Package-manager-owned installs must be updated through their package manager.
-Source installs can be rebuilt with `cargo install --path . --locked --force`.
+Rebuild a source install with `cargo install --path . --locked --force`.
 
 ## Preview first
 
@@ -45,8 +56,8 @@ oxiclean --projects-root "$HOME/Code" --projects-min-age 14 --dry-run
 ```
 
 Review the selected paths and actions before removing `--dry-run`. `--all`
-selects system cleanup; project artifacts, development caches, Docker, TRIM,
-and OpenCode conversation maintenance require their own explicit selection.
+selects system cleanup; project artifacts, development caches, Docker, and TRIM
+require their own explicit selection.
 `--full` selects everything `--all` does plus development caches, Docker and
 TRIM, all in `--deep` mode. Add `--projects-root DIR` to include project
 artifacts. The usual confirmation prompts still apply.
@@ -263,8 +274,7 @@ OxiClean runs, unless your environment already sets the variable.
 If an operation skips a path, check its explanation before changing permissions
 or adding privileges. Unknown ownership, active tools, protected roots, and
 read-only mounts can deliberately prevent cleanup. A failed helper's stderr is
-reported; use `--verbose` to investigate further. Missing release assets require
-a source install.
+reported; use `--verbose` to investigate further.
 
 Use `oxiclean --help` for the complete flag reference. To generate completions:
 

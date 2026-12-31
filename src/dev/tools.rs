@@ -289,7 +289,7 @@ const GO_CLEAN_CACHE: Owner = Owner {
 /// How long an entry must be unused to be removed while Go may be running. Go
 /// updates an entry's modification time when it uses it, at most once an hour,
 /// and itself removes entries that way during other builds after five days.
-const GO_BUILD_IDLE: Duration = Duration::from_secs(24 * 60 * 60);
+const GO_BUILD_IDLE: Duration = Duration::from_hours(24);
 
 /// Clear the whole cache while no Go command runs, else only idle entries.
 pub(super) fn clean_go_build(c: &DevCache, ctx: &Ctx, paths: Paths) -> u64 {
@@ -771,6 +771,7 @@ mod tests {
     /// while the tool is idle; a busy or unreadable process table frees nothing.
     #[test]
     fn a_go_build_cache_in_use_loses_only_idle_entries() {
+        type Running = fn(&ProcessMatcher<'_>) -> Option<bool>;
         let Some(base) = isolated(
             concat!(
                 module_path!(),
@@ -791,10 +792,9 @@ mod tests {
         };
         let configured = base.join("go-cache");
         let default = base.join("home/.cache/go-build");
-        let hour = Duration::from_secs(60 * 60);
+        let hour = Duration::from_hours(1);
         let mut ctx = Ctx::new(false, |_| Some(true));
 
-        type Running = fn(&ProcessMatcher<'_>) -> Option<bool>;
         for running in [(|_| Some(true)) as Running, |_| None] {
             ctx.running = running;
             for (tool, root) in [(&GO_BUILD, &configured), (&GO_BUILD_DEFAULT, &default)] {
@@ -859,6 +859,7 @@ mod tests {
 
     #[test]
     fn mise_and_gh_caches_are_cleaned_only_while_the_tools_are_idle() {
+        type Running = fn(&crate::process::ProcessMatcher<'_>) -> Option<bool>;
         let Some(base) = isolated(
             concat!(
                 module_path!(),
@@ -891,7 +892,6 @@ mod tests {
             [&MISE, &GH].map(|tool| tool.kind.scan(tool, ctx).pop().expect("row scanned"))
         };
 
-        type Running = fn(&crate::process::ProcessMatcher<'_>) -> Option<bool>;
         let mut ctx = Ctx::new(false, |_| Some(true));
         for running in [(|_| Some(true)) as Running, |_| None] {
             ctx.running = running;

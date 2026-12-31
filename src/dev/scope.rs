@@ -97,6 +97,7 @@ pub(super) fn non_overlapping_roots(roots: &[PathBuf]) -> Vec<PathBuf> {
 }
 
 /// How a scanned row's size is established.
+#[derive(Clone, Copy)]
 pub(super) enum Sizing {
     /// Snapshot the contents; cleaning removes exactly what was snapshotted.
     Removal,
@@ -275,6 +276,10 @@ pub(super) mod tests {
         ctx
     }
 
+    #[expect(
+        clippy::unnecessary_wraps,
+        reason = "the signature is fixed by the function pointer it is used as"
+    )]
     pub(in crate::dev) fn idle(_: &ProcessMatcher<'_>) -> Option<bool> {
         Some(false)
     }

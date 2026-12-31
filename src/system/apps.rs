@@ -15,9 +15,9 @@ use crate::{exec, output, removal, roots};
 /// missing `flatpak` yields 0, which makes the caller's before/after difference
 /// 0 — it reports "no unused runtimes" rather than inventing a count.
 fn flatpak_ref_count() -> usize {
-    exec::capture_trusted("flatpak", &["list", "--columns=ref"])
-        .map(|out| out.lines().filter(|l| !l.trim().is_empty()).count())
-        .unwrap_or(0)
+    exec::capture_trusted("flatpak", &["list", "--columns=ref"]).map_or(0, |out| {
+        out.lines().filter(|l| !l.trim().is_empty()).count()
+    })
 }
 
 pub(crate) fn flatpak(opts: RunOptions, sys: &SystemInfo) -> u64 {

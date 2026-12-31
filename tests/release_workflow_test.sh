@@ -39,7 +39,7 @@ has release-please-config.json '"path": "PKGBUILD"'
 
 version=$(sed -n '/^\[package\]/,/^\[/s/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)
 [ -n "$version" ] || fail 'missing package version'
-manifest=$(sed -n 's/.*: "\([0-9][^"]*\)".*/\1/p' .release-please-manifest.json)
+manifest=$(sed -n 's/.*: *"\([0-9][^"]*\)".*/\1/p' .release-please-manifest.json)
 [ "$version" = "$manifest" ] || fail "manifest $manifest differs from Cargo.toml $version"
 pkgver=$(sed -n 's/^pkgver=\([^ ]*\).*/\1/p' PKGBUILD)
 [ "$version" = "$pkgver" ] || fail "PKGBUILD $pkgver differs from Cargo.toml $version"
@@ -54,7 +54,8 @@ grep -Fxq "    name_template: 'oxiclean-{{ replace .Target \"-unknown-linux-\" \
 	fail 'unexpected asset name template'
 has .goreleaser.yaml "post: 'sh tests/release_artifact_check.sh"
 [ -x tests/release_artifact_check.sh ] || fail 'missing release artifact check'
-[ "$(grep -c '^      - [a-z0-9_]*-unknown-linux-' .goreleaser.yaml)" -eq 4 ] || fail 'expected four Linux targets'
+targets=$(grep -c '^      - [a-z0-9_]*-unknown-linux-' .goreleaser.yaml || true)
+[ "$targets" -eq 4 ] || fail 'expected four Linux targets'
 for arch in x86_64 aarch64; do
 	for libc in gnu musl; do
 		grep -Fxq "      - $arch-unknown-linux-$libc" .goreleaser.yaml || fail "missing target $arch-unknown-linux-$libc"

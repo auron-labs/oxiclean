@@ -22,7 +22,7 @@ OxiClean is a single-binary Rust 2021 Linux CLI for cleaning distro/package-mana
 | Run all tests | `mise exec -- cargo test` | Before final handoff when practical |
 | Run one test by name | `mise exec -- cargo test test_help_flag` | Focused iteration |
 | Run integration test file | `mise exec -- cargo test --test cli_test` | CLI behavior changes |
-| Lint | `mise exec -- cargo clippy -- -D warnings` | Match CI |
+| Lint | `mise exec -- cargo clippy --locked --all-targets --all-features -- -D warnings` | Match CI |
 | Format check | `mise exec -- cargo fmt -- --check` | Match CI |
 | Apply formatting | `mise exec -- cargo fmt` | Before handoff if formatting changed |
 
@@ -91,6 +91,7 @@ Look here before writing a helper; each capability has one owner.
 
 ## Testing Notes
 
+- The clippy policy is `[lints.clippy]` in `Cargo.toml` with `clippy.toml`. Fix a finding; where the code has to stay, use `#[expect(..., reason = "...")]`, since `#[allow]` is denied.
 - Unit tests live inline in `src/*.rs`; integration CLI tests live in `tests/cli_test.rs`.
 - Use focused Cargo filters while iterating, for example `mise exec -- cargo test distro_from_str` or `mise exec -- cargo test --test cli_test test_json_output_is_valid_json`.
 - CLI integration tests intentionally use safe flags such as `--dry-run`, `--help`, `--version`, and JSON dry-runs.

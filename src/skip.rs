@@ -191,7 +191,7 @@ mod tests {
     const FULL: Scope = Scope { full: true, ..NONE };
 
     fn list(flag: &[&str], env: Option<&str>) -> List {
-        let flag: Vec<String> = flag.iter().map(|value| value.to_string()).collect();
+        let flag: Vec<String> = flag.iter().map(std::string::ToString::to_string).collect();
         List::parse(&flag, env)
     }
 
@@ -282,6 +282,6 @@ mod tests {
         assert_eq!(said(ALL), ["cache"]);
         assert_eq!(said(DEV), ["uv"]);
         assert_eq!(said(FULL), ["uv", "cache", "dev"]);
-        assert!(said(NONE).is_empty());
+        assert!(said(NONE).is_empty(), "{:?}", said(NONE));
     }
 }

@@ -48,7 +48,7 @@ fn scan(
     context: &RunContext,
 ) -> Result<(MeasuredContents, Option<SystemTime>), CandidateReason> {
     let tracked = match tracking(logs, marker) {
-        Tracking::Untracked => Default::default(),
+        Tracking::Untracked => std::collections::HashSet::default(),
         Tracking::Tracked => tracked_names(logs).ok_or(CandidateReason::GitCheckFailed)?,
         Tracking::Uncertain => return Err(CandidateReason::GitCheckFailed),
     };

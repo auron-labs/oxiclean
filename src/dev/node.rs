@@ -555,7 +555,7 @@ mod tests {
         .is_none());
     }
 
-    const PNPM_SCRIPT: &str = r###"#!/bin/sh
+    const PNPM_SCRIPT: &str = r#"#!/bin/sh
 if [ "$*" = "store path" ]; then
   case "$PNPM_UNIT_MODE" in
     failed) exit 9 ;;
@@ -584,7 +584,7 @@ elif [ "$*" = "store prune" ]; then
 else
   exit 8
 fi
-"###;
+"#;
 
     const PNPM_MODES: [&str; 6] = [
         "success",

@@ -126,6 +126,10 @@ fn apport_report_files(dir: &Path) -> Vec<PathBuf> {
     entries
         .flatten()
         .filter(|entry| {
+            #[expect(
+                clippy::case_sensitive_file_extension_comparisons,
+                reason = "apport writes these extensions in lower case"
+            )]
             let is_report_name = entry
                 .file_name()
                 .to_str()

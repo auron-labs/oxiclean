@@ -120,8 +120,9 @@ fn process_running_at(matcher: &ProcessMatcher<'_>, proc_root: &Path) -> Option<
                     return Some(true)
                 }
                 Ok(_) => {}
-                Err(error) if process_disappeared(&error) => continue,
-                Err(error) if error.kind() == io::ErrorKind::PermissionDenied => {}
+                Err(error)
+                    if process_disappeared(&error)
+                        || error.kind() == io::ErrorKind::PermissionDenied => {}
                 Err(_) => return None,
             }
         }

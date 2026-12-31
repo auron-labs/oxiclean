@@ -305,7 +305,7 @@ fn moved_caches(var: &dyn Fn(&str) -> Option<OsString>) -> Vec<String> {
     dev::MOVABLE_CACHES
         .iter()
         .filter(|name| var(name).is_some_and(|value| !value.is_empty()))
-        .map(|name| name.to_string())
+        .map(std::string::ToString::to_string)
         .collect()
 }
 
@@ -952,8 +952,16 @@ mod tests {
             home_spellings(Some(Path::new("/no/such/home"))),
             ["/no/such/home"]
         );
-        assert!(home_spellings(Some(Path::new("relative"))).is_empty());
-        assert!(home_spellings(None).is_empty());
+        assert!(
+            home_spellings(Some(Path::new("relative"))).is_empty(),
+            "{:?}",
+            home_spellings(Some(Path::new("relative")))
+        );
+        assert!(
+            home_spellings(None).is_empty(),
+            "{:?}",
+            home_spellings(None)
+        );
     }
 
     #[test]
@@ -1369,7 +1377,7 @@ mod tests {
             include_str!("dev/tools.rs"),
         ]
         .iter()
-        .flat_map(|source| source.split("\n#[cfg(test)]").next())
+        .filter_map(|source| source.split("\n#[cfg(test)]").next())
         .flat_map(str::split_whitespace)
         .collect()
     }

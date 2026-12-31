@@ -86,8 +86,7 @@ fn is_elf(path: &Path) -> bool {
     let mut buf = [0u8; 4];
     File::open(path)
         .and_then(|mut f| f.read_exact(&mut buf))
-        .map(|_| buf == [0x7f, b'E', b'L', b'F'])
-        .unwrap_or(false)
+        .is_ok_and(|()| buf == [0x7f, b'E', b'L', b'F'])
 }
 
 /// Result of asking a package manager whether it owns a path.
@@ -535,15 +534,12 @@ fn run_with_backend<B: UpdateBackend>(backend: &mut B, yes: bool) -> i32 {
         return 0;
     }
 
-    let asset = match backend.select_asset() {
-        Some(asset) => asset,
-        None => {
-            output::error(&format!(
-                "no prebuilt binary for {} — build from source: cargo install --git https://github.com/{REPO}",
-                std::env::consts::ARCH
-            ));
-            return 1;
-        }
+    let Some(asset) = backend.select_asset() else {
+        output::error(&format!(
+            "no prebuilt binary for {} — build from source: cargo install --git https://github.com/{REPO}",
+            std::env::consts::ARCH
+        ));
+        return 1;
     };
     let url = format!(
         "https://github.com/{REPO}/releases/download/{}/{asset}",
@@ -827,7 +823,7 @@ mod tests {
                     b.release = Ok(Release {
                         tag_name: env!("CARGO_PKG_VERSION").to_string(),
                         body: None,
-                    })
+                    });
                 },
                 0,
                 false,

@@ -274,6 +274,7 @@ pub(crate) fn detail(msg: &str) {
     outln!("      {}", shown(msg));
 }
 
+#[expect(clippy::cast_precision_loss, reason = "a rounded size for display")]
 pub(crate) fn format_size(bytes: u64) -> String {
     const KB: f64 = 1024.0;
     const MB: f64 = KB * 1024.0;
@@ -286,7 +287,7 @@ pub(crate) fn format_size(bytes: u64) -> String {
     } else if b >= KB {
         format!("{:.2} KB", b / KB)
     } else {
-        format!("{} B", bytes)
+        format!("{bytes} B")
     }
 }
 
@@ -412,7 +413,11 @@ mod tests {
         failures.record("first");
         failures.record("second");
         assert_eq!(failures.since(mark), ["first", "second"]);
-        assert!(failures.since(failures.count).is_empty());
+        assert!(
+            failures.since(failures.count).is_empty(),
+            "{:?}",
+            failures.since(failures.count)
+        );
     }
 
     #[test]
@@ -423,7 +428,11 @@ mod tests {
         }
         assert_eq!(failures.count, KEPT_FAILURES + 25);
         assert_eq!(failures.since(0).len(), KEPT_FAILURES);
-        assert!(failures.since(KEPT_FAILURES + 5).is_empty());
+        assert!(
+            failures.since(KEPT_FAILURES + 5).is_empty(),
+            "{:?}",
+            failures.since(KEPT_FAILURES + 5)
+        );
     }
 
     #[test]

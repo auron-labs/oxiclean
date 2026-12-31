@@ -37,7 +37,7 @@ fn trash_manifests(
                 match removal::MeasuredContents::scan_selected_lenient(&root, |_, _| true) {
                     Ok(manifest) => manifests.push((path, manifest)),
                     Err(error) => {
-                        output::error(&format!("Cannot read {}: {error}", path.display()))
+                        output::error(&format!("Cannot read {}: {error}", path.display()));
                     }
                 }
             }

@@ -235,7 +235,7 @@ mod tests {
     use super::*;
 
     fn parse(flag: &[&str], env: Option<&str>) -> List {
-        let flag: Vec<String> = flag.iter().map(|piece| piece.to_string()).collect();
+        let flag: Vec<String> = flag.iter().map(std::string::ToString::to_string).collect();
         List::parse(&flag, env)
     }
 
@@ -382,7 +382,11 @@ mod tests {
                 "Kept because of OXICLEAN_KEEP: chromium",
             ]
         );
-        assert!(kept_lines(&added, &[]).is_empty());
+        assert!(
+            kept_lines(&added, &[]).is_empty(),
+            "{:?}",
+            kept_lines(&added, &[])
+        );
     }
 
     #[test]
