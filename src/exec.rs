@@ -189,11 +189,7 @@ pub(crate) fn status_trusted<S: AsRef<OsStr>>(cmd: &str, args: &[S]) -> io::Resu
         .status()
 }
 
-/// Stdout of a trusted command that exited successfully, trimmed. Used for
-/// output we act on with root behind it: `pacman -Qdtq` and
-/// `zypper packages --orphaned` produce the package list that is then fed to a
-/// privileged removal command, so a shadowed binary does not need to run as
-/// root itself — it just has to name packages, and we delete them. `None` when
+/// Stdout of a trusted command that exited successfully, trimmed. `None` when
 /// the tool is not in a trusted directory or fails, which callers already
 /// treat as "not available".
 pub(crate) fn capture_trusted(cmd: &str, args: &[&str]) -> Option<String> {
@@ -238,6 +234,9 @@ fn classify_listing(code: Option<i32>, stdout: &str, stderr: &str, empty: WhenEm
 }
 
 /// [`capture_trusted`] for a listing, telling an empty one from a failed one.
+///
+/// Package lists that are fed to a privileged removal come through here: a
+/// shadowed binary would not need to run as root itself, only to name packages.
 pub(crate) fn list_trusted(cmd: &str, args: &[&str], empty: WhenEmpty) -> Listing {
     let Some(target) = resolve_trusted(cmd) else {
         note(&format!("{cmd} is not in a directory trusted for root"));

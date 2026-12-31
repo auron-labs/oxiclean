@@ -470,6 +470,54 @@ fn run_cache_cleaners(
     0
 }
 
+/// What a person reads before being asked whether to remove `pkgs`.
+fn show_orphans<S: AsRef<str>>(pkgs: &[S]) {
+    output::info(&format!("Found {} orphan(s):", pkgs.len()));
+    for pkg in pkgs {
+        output::detail(&format!("{} {}", "\u{2022}".dimmed(), pkg.as_ref()));
+    }
+}
+
+/// The names in the table `zypper packages` prints: a header, a rule of dashes
+/// and pluses, then `status | repository | name | version | arch` rows. The
+/// table is found by the rule's shape, so the header's wording does not matter.
+fn zypper_table_names(listing: &str) -> Vec<String> {
+    let is_rule = |line: &&str| {
+        let line = line.trim();
+        line.contains('+') && line.chars().all(|c| c == '-' || c == '+')
+    };
+    let mut lines = listing.lines();
+    let Some(rule) = lines.find(is_rule) else {
+        return Vec::new();
+    };
+    let columns = rule.matches('+').count() + 1;
+    let mut names: Vec<String> = Vec::new();
+    for line in lines {
+        let cells: Vec<&str> = line.split('|').map(str::trim).collect();
+        // Only installed rows (status `i`, `i+`, ...) are packages to remove.
+        if cells.len() != columns || !cells[0].starts_with('i') {
+            continue;
+        }
+        let name = cells.get(2).copied().unwrap_or_default();
+        if !name.is_empty() && !names.iter().any(|seen| seen == name) {
+            names.push(name.to_string());
+        }
+    }
+    names
+}
+
+/// Packages installed as dependencies that nothing installed needs any more.
+/// Not `--orphaned`: that is everything no enabled repository offers, including
+/// software installed on purpose. `None` when zypper could not be asked.
+fn zypper_unneeded() -> Option<Vec<String>> {
+    let args = ["packages", "--unneeded"];
+    match exec::list_trusted("zypper", &args, WhenEmpty::Exit0) {
+        Listing::Found(out) => Some(zypper_table_names(&out)),
+        Listing::Nothing => Some(Vec::new()),
+        Listing::Failed => None,
+    }
+}
+
 pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
     output::section("Orphaned Packages");
 
@@ -499,10 +547,7 @@ pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
                 }
             };
             let pkgs: Vec<&str> = out.lines().collect();
-            output::info(&format!("Found {} orphan(s):", pkgs.len()));
-            for p in &pkgs {
-                output::detail(&format!("{} {}", "\u{2022}".dimmed(), p));
-            }
+            show_orphans(&pkgs);
             if opts.dry_run {
                 output::info("[DRY RUN] Would remove above packages");
                 return 0;
@@ -546,39 +591,34 @@ pub(crate) fn orphans(opts: RunOptions, distro: &Distro) -> u64 {
         }
 
         Distro::Suse => {
-            let args = ["packages", "--orphaned"];
-            let out = match exec::list_trusted("zypper", &args, WhenEmpty::Exit0) {
-                Listing::Found(out) => out,
-                Listing::Nothing => String::new(),
-                Listing::Failed => {
-                    output::error(
-                        "Could not list orphaned packages (zypper packages --orphaned failed)",
-                    );
-                    return 0;
-                }
+            let Some(pkgs) = zypper_unneeded() else {
+                output::error(
+                    "Could not list orphaned packages (zypper packages --unneeded failed)",
+                );
+                return 0;
             };
-            let pkgs: Vec<&str> = out
-                .lines()
-                .filter(|l| l.contains('|') && !l.contains("---") && !l.contains("Name"))
-                .filter_map(|l| l.split('|').nth(2))
-                .map(str::trim)
-                .filter(|name| !name.is_empty())
-                .collect();
-
             if pkgs.is_empty() {
                 output::success("No orphans found");
                 return 0;
             }
-            output::info(&format!("Found {} orphan(s)", pkgs.len()));
+            show_orphans(&pkgs);
             if opts.dry_run {
                 output::info("[DRY RUN] Would remove above packages");
                 return 0;
             }
             if opts.yes || output::confirm("Remove orphaned packages? [y/N]:") {
-                let mut args: Vec<&str> = vec!["remove", "-y", "--clean-deps"];
-                args.extend(&pkgs);
+                // Exactly what was shown, hence no `--clean-deps`.
+                let mut args: Vec<&str> = vec!["remove", "-y"];
+                args.extend(pkgs.iter().map(String::as_str));
                 if exec::elevated("zypper", &args) {
                     output::success("Orphans removed");
+                    // Dependencies of the removed packages are unneeded only now.
+                    let more = zypper_unneeded().map_or(0, |left| left.len());
+                    if more > 0 {
+                        output::info(&format!(
+                            "{more} more package(s) are unneeded now. Run --orphans again to see them"
+                        ));
+                    }
                 } else {
                     output::error("Failed to remove orphans");
                 }
@@ -693,6 +733,45 @@ mod tests {
             get("DISTDIR=/first\n#DISTDIR=/ignored\nDISTDIR=\"/second\"\n"),
             Some("/second".into())
         );
+    }
+
+    #[test]
+    fn test_zypper_names_come_from_the_installed_rows_of_the_table() {
+        // A translated header, notices around the table and names containing
+        // "Name" or "---" must not change what is read.
+        let listing = "\
+Loading repository data...
+Reading installed packages...
+
+Z  | Quelle | Paket          | Version | Arch
+---+--------+----------------+---------+-------
+i  | repo   | perl-Sub-Name  | 0.27    | noarch
+i+ | repo   | Name           | 1       | x86_64
+il | repo   | build---tools  | 1       | x86_64
+v  | repo   | other-version  | 1       | x86_64
+   | repo   | not-installed  | 1       | x86_64
+i  | repo   | too-few        | 1
+i  | repo   |                | 1       | x86_64
+a notice that has no bars
+i  | other  | Name           | 2       | x86_64
+";
+        assert_eq!(
+            zypper_table_names(listing),
+            ["perl-Sub-Name", "Name", "build---tools"]
+        );
+    }
+
+    #[test]
+    fn test_zypper_output_without_a_table_names_nothing() {
+        for listing in [
+            "",
+            "Loading repository data...\nNo packages found.\n",
+            "i | repo | libfoo1 | 1 | x86_64\n",
+            "-----\ni | repo | libfoo1 | 1 | x86_64\n",
+            "--+--\ni | libfoo1\n",
+        ] {
+            assert!(zypper_table_names(listing).is_empty(), "{listing:?}");
+        }
     }
 
     #[test]
