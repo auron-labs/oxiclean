@@ -312,7 +312,7 @@ mod tests {
         );
 
         let read = read_repository(&repository, &[]);
-        assert!(read.downloaded.is_empty());
+        assert!(read.downloaded.is_empty(), "{:?}", read.downloaded);
         assert_eq!(read.kept, 2);
     }
 
@@ -387,7 +387,7 @@ mod tests {
         symlink(&outside, repository.join("outside")).unwrap();
 
         let mounted = read_repository(&repository, &[repository.join(DOWNLOADED)]);
-        assert!(mounted.downloaded.is_empty());
+        assert!(mounted.downloaded.is_empty(), "{:?}", mounted.downloaded);
 
         clean_row(&mut row(&ctx, &repository).unwrap(), &ctx);
         assert!(outside.join("1.0/a.jar").is_file());

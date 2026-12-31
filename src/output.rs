@@ -413,7 +413,11 @@ mod tests {
         failures.record("first");
         failures.record("second");
         assert_eq!(failures.since(mark), ["first", "second"]);
-        assert!(failures.since(failures.count).is_empty());
+        assert!(
+            failures.since(failures.count).is_empty(),
+            "{:?}",
+            failures.since(failures.count)
+        );
     }
 
     #[test]
@@ -424,7 +428,11 @@ mod tests {
         }
         assert_eq!(failures.count, KEPT_FAILURES + 25);
         assert_eq!(failures.since(0).len(), KEPT_FAILURES);
-        assert!(failures.since(KEPT_FAILURES + 5).is_empty());
+        assert!(
+            failures.since(KEPT_FAILURES + 5).is_empty(),
+            "{:?}",
+            failures.since(KEPT_FAILURES + 5)
+        );
     }
 
     #[test]

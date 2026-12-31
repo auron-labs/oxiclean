@@ -1,10 +1,3 @@
-#![expect(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    reason = "a test reports a broken expectation by panicking"
-)]
-
 #[expect(dead_code)] // each test crate uses a subset
 mod common;
 
@@ -150,7 +143,11 @@ fn assert_invalid_projects_root_json(root: &Path, extra_args: &[&str], home: Opt
     assert_eq!(projects["root"], root.to_string_lossy().as_ref());
     assert_eq!(projects["min_age_days"], 7);
     assert_eq!(projects["status"], "incomplete");
-    assert!(projects["candidates"].as_array().unwrap().is_empty());
+    assert!(
+        projects["candidates"].as_array().unwrap().is_empty(),
+        "{:?}",
+        projects["candidates"].as_array().unwrap()
+    );
     assert_eq!(projects["warnings"].as_array().unwrap().len(), 1);
     assert_warning_shape(&projects["warnings"][0]);
     assert_eq!(projects["warnings"][0]["path"], ".");
@@ -1956,7 +1953,11 @@ fn test_projects_json_report_contains_relative_candidates_and_status() {
     assert_json_report_shape(&json);
     assert_projects_shape(&json["projects"]);
     assert_candidate_shape(&json["projects"]["candidates"][0]);
-    assert!(json["projects"]["warnings"].as_array().unwrap().is_empty());
+    assert!(
+        json["projects"]["warnings"].as_array().unwrap().is_empty(),
+        "{:?}",
+        json["projects"]["warnings"].as_array().unwrap()
+    );
     assert!(json["projects"]["candidates"][0]["age_days"].is_number());
     assert_eq!(
         json["operations"]["projects"].as_u64().unwrap(),
@@ -2285,7 +2286,11 @@ fn test_projects_mixed_monorepo_ownership_order_and_aggregate_contract() {
     assert_projects_shape(&json["projects"]);
     assert_eq!(json["dry_run"], true);
     assert_eq!(json["projects"]["status"], "ok");
-    assert!(json["projects"]["warnings"].as_array().unwrap().is_empty());
+    assert!(
+        json["projects"]["warnings"].as_array().unwrap().is_empty(),
+        "{:?}",
+        json["projects"]["warnings"].as_array().unwrap()
+    );
     assert_eq!(
         json["operations"]
             .as_object()
@@ -2564,7 +2569,7 @@ fn test_dotnet_first_run_setup_is_off_unless_the_caller_chose_otherwise() {
 
     assert!(output.status.success(), "{output:?}");
     let calls = fs::read_to_string(&log).unwrap();
-    assert!(!calls.is_empty());
+    assert!(!calls.is_empty(), "nothing was run");
     assert!(calls.lines().all(|line| line == "1 false 0"), "{calls}");
 }
 

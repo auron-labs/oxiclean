@@ -952,8 +952,16 @@ mod tests {
             home_spellings(Some(Path::new("/no/such/home"))),
             ["/no/such/home"]
         );
-        assert!(home_spellings(Some(Path::new("relative"))).is_empty());
-        assert!(home_spellings(None).is_empty());
+        assert!(
+            home_spellings(Some(Path::new("relative"))).is_empty(),
+            "{:?}",
+            home_spellings(Some(Path::new("relative")))
+        );
+        assert!(
+            home_spellings(None).is_empty(),
+            "{:?}",
+            home_spellings(None)
+        );
     }
 
     #[test]

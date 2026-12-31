@@ -282,6 +282,6 @@ mod tests {
         assert_eq!(said(ALL), ["cache"]);
         assert_eq!(said(DEV), ["uv"]);
         assert_eq!(said(FULL), ["uv", "cache", "dev"]);
-        assert!(said(NONE).is_empty());
+        assert!(said(NONE).is_empty(), "{:?}", said(NONE));
     }
 }

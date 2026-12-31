@@ -1,8 +1,3 @@
-#![expect(
-    clippy::unwrap_used,
-    reason = "a test reports a broken expectation by panicking"
-)]
-
 #[expect(dead_code)] // each test crate uses a subset
 mod common;
 
@@ -229,7 +224,7 @@ fn declined_docker_cleanup_never_prunes() {
     let status = child.wait().unwrap();
 
     assert!(status.success());
-    assert!(prune_lines(&root).is_empty());
+    assert!(prune_lines(&root).is_empty(), "{:?}", prune_lines(&root));
 }
 
 #[test]
@@ -243,7 +238,7 @@ fn docker_json_without_yes_never_prunes() {
     assert!(output.status.success());
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["operations"]["docker"], 0);
-    assert!(prune_lines(&root).is_empty());
+    assert!(prune_lines(&root).is_empty(), "{:?}", prune_lines(&root));
 }
 
 #[test]

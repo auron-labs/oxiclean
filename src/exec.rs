@@ -1384,7 +1384,7 @@ esac
         };
         let (new, left_out) = harden_path_with(true, OsStr::new(""), never).unwrap();
         assert_eq!(new, OsString::from(trusted_path()));
-        assert!(left_out.is_empty());
+        assert!(left_out.is_empty(), "{left_out:?}");
     }
 
     /// What root takes out of this environment; what is removed has to be what
@@ -1439,7 +1439,11 @@ esac
             ("KRB5_CONF", "x"),
             ("ENVIRONMENT", "x"),
         ];
-        assert!(dropped_for_root(&kept).is_empty());
+        assert!(
+            dropped_for_root(&kept).is_empty(),
+            "{:?}",
+            dropped_for_root(&kept)
+        );
     }
 
     #[test]
@@ -1457,7 +1461,7 @@ esac
     fn test_nothing_is_removed_from_anyone_elses_environment() {
         let vars = [("LD_PRELOAD".into(), "/home/u/evil.so".into())];
         let names = drop_env_with(false, vars, |name| panic!("{name:?} was removed"));
-        assert!(names.is_empty());
+        assert!(names.is_empty(), "{names:?}");
     }
 
     #[test]
@@ -1468,7 +1472,11 @@ esac
             ("", "() { :; }"),
             ("LD_PRELOAD=", "x"),
         ];
-        assert!(dropped_for_root(&vars).is_empty());
+        assert!(
+            dropped_for_root(&vars).is_empty(),
+            "{:?}",
+            dropped_for_root(&vars)
+        );
     }
 
     #[test]

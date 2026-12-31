@@ -885,7 +885,10 @@ mod tests {
         assert!(!merged.exists() && !tip.exists());
         assert!(report.bytes() > 0);
         // The branch survives and the repository no longer lists the worktree.
-        assert!(!git_output(&repo, &["branch", "--list", "merged"]).is_empty());
+        assert!(
+            !git_output(&repo, &["branch", "--list", "merged"]).is_empty(),
+            "the merged branch is gone"
+        );
         assert!(!git_output(&repo, &["worktree", "list"]).contains("merged"));
     }
 
