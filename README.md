@@ -90,6 +90,11 @@ oxiclean --docker --dry-run
 oxiclean --all --dry-run --json
 ```
 
+System tools, `sudo` and `doas` are only run from system directories, including
+`/run/wrappers/bin` and `/run/current-system/sw/bin` on NixOS. An AUR helper
+installed elsewhere keeps its cache but is not run; aura, which is cleaned by
+hand, is.
+
 `--skip` requires `--all` or `--full`. Accepted names are `cache`, `packages`,
 `orphans`, `aur`, `flatpak`, `snap`, `journal`, `trash`, `coredumps`, and `tmp`,
 plus `dev`, `docker` and `trim` with `--full`.

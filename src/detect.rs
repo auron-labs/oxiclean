@@ -324,11 +324,14 @@ impl SystemInfo {
 }
 
 /// Every AUR helper installed on this system, in [`AUR_HELPERS`] order.
+///
+/// Looked up on the user's `PATH`, so that a helper kept outside the system
+/// directories still has its cache protected. It is not run from there.
 fn aur_helpers() -> Vec<AurHelper> {
     AUR_HELPERS
         .iter()
         .copied()
-        .filter(|h| crate::exec::which_trusted(h.bin))
+        .filter(|h| crate::exec::which(h.bin))
         .collect()
 }
 
@@ -463,12 +466,32 @@ fn detect_root_disk_type() -> DiskType {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{isolated, write_executable};
 
     fn distro_from_str(content: &str) -> Distro {
         classify(&OsRelease::parse(content))
     }
 
     // ── AUR helper table ──
+
+    #[test]
+    fn test_a_helper_outside_the_system_directories_is_still_detected() {
+        let Some(_) = isolated(
+            concat!(
+                module_path!(),
+                "::test_a_helper_outside_the_system_directories_is_still_detected"
+            ),
+            "",
+            |dir| {
+                write_executable(&dir.join("aura"), "#!/bin/sh\n");
+                vec![("PATH", dir.into())]
+            },
+        ) else {
+            return;
+        };
+        let names: Vec<&str> = aur_helpers().iter().map(|h| h.bin).collect();
+        assert_eq!(names, ["aura"]);
+    }
 
     #[test]
     fn test_pruned_dirs_never_include_user_state() {

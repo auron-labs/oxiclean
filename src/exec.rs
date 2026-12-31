@@ -7,6 +7,7 @@ use std::env;
 use std::ffi::OsStr;
 use std::io::{self, Read, Write};
 use std::os::unix::ffi::OsStrExt;
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -41,7 +42,40 @@ const TRUSTED_BIN_DIRS: &[&str] = &[
     "/nix/var/nix/profiles/default/bin",
 ];
 
-/// The `PATH` handed to every trusted child: [`TRUSTED_BIN_DIRS`] only.
+/// NixOS keeps the setuid wrappers (`sudo`, `doas`) and the system's tools in
+/// these and in no standard directory. Each is used only while root alone can
+/// change it. The standard directories are not checked: Debian's
+/// `/usr/local/bin` is group-writable and would be lost.
+const NIXOS_WRAPPER_DIR: &str = "/run/wrappers/bin";
+const NIXOS_SYSTEM_DIR: &str = "/run/current-system/sw/bin";
+
+fn only_root_can_change(uid: u32, mode: u32) -> bool {
+    uid == 0 && mode & 0o022 == 0
+}
+
+/// Links are followed, because `/run/current-system` is one: the directory they
+/// lead to is what counts.
+fn is_root_controlled(dir: &Path) -> bool {
+    std::fs::metadata(dir).is_ok_and(|m| m.is_dir() && only_root_can_change(m.uid(), m.mode()))
+}
+
+/// The directories a privileged command may come from, in search order. The
+/// wrappers lead, as in a NixOS `PATH`, so that the setuid `sudo` is found
+/// before a plain copy of it.
+fn trusted_dirs_with(checked: impl Fn(&Path) -> bool) -> Vec<&'static str> {
+    let nixos = |dir: &'static str| checked(Path::new(dir)).then_some(dir);
+    nixos(NIXOS_WRAPPER_DIR)
+        .into_iter()
+        .chain(TRUSTED_BIN_DIRS.iter().copied())
+        .chain(nixos(NIXOS_SYSTEM_DIR))
+        .collect()
+}
+
+fn trusted_dirs() -> Vec<&'static str> {
+    trusted_dirs_with(is_root_controlled)
+}
+
+/// The `PATH` handed to every trusted child: [`trusted_dirs`] only.
 ///
 /// [`resolve_trusted`] fixes which binary we launch; this fixes what that binary
 /// finds when it shells out itself — pacman runs hooks, emerge runs ebuilds, apk
@@ -51,7 +85,7 @@ const TRUSTED_BIN_DIRS: &[&str] = &[
 /// `LD_PRELOAD` needs no handling: the loader ignores it across a setuid
 /// boundary, and sudo and doas both strip it.
 pub(crate) fn trusted_path() -> String {
-    TRUSTED_BIN_DIRS.join(":")
+    trusted_dirs().join(":")
 }
 
 /// Look `cmd` up in `search_path`. A name containing a separator is only
@@ -65,7 +99,7 @@ fn find_executable(cmd: &OsStr, search_path: Option<&OsStr>, cwd: &Path) -> Opti
     ::which::which_in(cmd, search_path, cwd).ok()
 }
 
-/// Resolve `cmd` to an absolute path inside [`TRUSTED_BIN_DIRS`], ignoring
+/// Resolve `cmd` to an absolute path inside [`trusted_dirs`], ignoring
 /// `$PATH`. Returns `None` when it isn't there, which callers treat as "not
 /// available" — refusing beats running something unverified as root.
 ///
@@ -375,7 +409,7 @@ fn elevated_command(
         resolve(name).ok_or_else(|| {
             format!(
                 "not run: {name} is not in a directory trusted for root ({})",
-                TRUSTED_BIN_DIRS.join(", ")
+                trusted_dirs().join(", ")
             )
         })
     };
@@ -721,7 +755,7 @@ esac
     fn test_resolve_trusted_ignores_path_entirely() {
         // The exploit this guards: a `pacman` planted in ~/.local/bin ran as root
         // because we handed the bare name to `doas`, which searches the caller's
-        // $PATH. An executable outside TRUSTED_BIN_DIRS must never resolve, even
+        // $PATH. An executable outside the trusted directories must never resolve, even
         // when $PATH points straight at it.
         let Some(dir) = isolated(
             concat!(
@@ -751,9 +785,49 @@ esac
         let sh = resolve_trusted("sh").expect("sh must resolve");
         assert!(sh.starts_with('/'), "must be an absolute path, got {sh}");
         assert!(
-            TRUSTED_BIN_DIRS.iter().any(|d| sh.starts_with(d)),
+            trusted_dirs().iter().any(|d| sh.starts_with(d)),
             "{sh} resolved outside the trusted set"
         );
+    }
+
+    #[test]
+    fn test_only_a_directory_root_alone_can_change_is_trusted() {
+        // The mode a stat reports carries the file type too.
+        for mode in [0o755, 0o555, 0o700, 0o040_755] {
+            assert!(only_root_can_change(0, mode), "{mode:o}");
+        }
+        for mode in [0o775, 0o757, 0o777, 0o041_777] {
+            assert!(!only_root_can_change(0, mode), "{mode:o}");
+        }
+        assert!(!only_root_can_change(1000, 0o755));
+        assert!(!only_root_can_change(1000, 0o555));
+    }
+
+    #[test]
+    fn test_a_directory_is_judged_by_where_its_links_lead() {
+        let dir = tempfile::tempdir().unwrap();
+        let link = dir.path().join("link-to-usr-bin");
+        std::os::unix::fs::symlink("/usr/bin", &link).unwrap();
+
+        assert!(is_root_controlled(&link));
+        assert!(!is_root_controlled(&link.join("env")), "not a directory");
+        assert!(!is_root_controlled(&dir.path().join("missing")));
+        if roots::effective_uid() != 0 {
+            assert!(!is_root_controlled(dir.path()));
+        }
+    }
+
+    #[test]
+    fn test_the_nixos_directories_are_trusted_only_when_checked() {
+        assert_eq!(trusted_dirs_with(|_| false), TRUSTED_BIN_DIRS);
+
+        let wrappers = trusted_dirs_with(|d| d == Path::new(NIXOS_WRAPPER_DIR));
+        assert_eq!(wrappers[0], NIXOS_WRAPPER_DIR);
+        assert_eq!(&wrappers[1..], TRUSTED_BIN_DIRS);
+
+        let system = trusted_dirs_with(|d| d == Path::new(NIXOS_SYSTEM_DIR));
+        assert_eq!(system.last(), Some(&NIXOS_SYSTEM_DIR));
+        assert_eq!(&system[..system.len() - 1], TRUSTED_BIN_DIRS);
     }
 
     #[test]

@@ -76,6 +76,15 @@ fn prune_targets(h: &AurHelper, deep: bool) -> Vec<&'static str> {
 /// dispatch so an unsafe `XDG_CACHE_HOME` cannot reach either a helper process
 /// or a manual prune. A helper's cache dir is named after its binary.
 fn clean_helper(h: &AurHelper, cache_root: &roots::UserCacheRoot, opts: RunOptions) -> u64 {
+    // Helpers are detected on the user's `PATH`, but a command is only started
+    // from a system directory. One cleaned by hand is never started.
+    if h.clean.is_some() && !exec::which_trusted(h.bin) {
+        output::skip(&format!(
+            "{} is not in a system directory (/usr/bin and the like), so it is not run",
+            h.bin
+        ));
+        return 0;
+    }
     let roots::UserCacheRoot::Safe(cache_base) = cache_root else {
         output::error(&format!("{}: cannot determine cache directory", h.bin));
         return 0;
@@ -204,6 +213,24 @@ mod tests {
         let unsafe_root = roots::UserCacheRoot::Unsafe(roots::UserCacheRootReason::InvalidPath);
         assert_eq!(clean_helper(&helper, &unsafe_root, yes()), 0);
         assert!(!Path::new(marker).exists());
+    }
+
+    #[test]
+    fn test_a_helper_outside_the_system_directories_is_not_reported_as_failed() {
+        let (_tmp, _cache, root) = cache_fixture();
+        let helper = AurHelper {
+            bin: "oxiclean-test-helper",
+            clean: Some(&["-Sc"]),
+            deep_clean: None,
+            prune_dirs: &[],
+            prune_dirs_deep: &[],
+        };
+        let mark = output::failure_count();
+
+        assert_eq!(clean_helper(&helper, &root, yes()), 0);
+        assert!(output::failures_since(mark)
+            .iter()
+            .all(|failure| !failure.contains(helper.bin)));
     }
 
     #[test]
