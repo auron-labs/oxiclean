@@ -296,7 +296,7 @@ fn test_quiet_hides_banner_and_info_lines_but_keeps_the_summary() {
     cache_and_trash_fixture(&root);
     let run = |args: &[&str]| {
         let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
-            .args(["--cache", "--dry-run"])
+            .args(["--cache", "--dry-run", "--deep"])
             .args(args)
             .output()
             .unwrap();
@@ -305,6 +305,7 @@ fn test_quiet_hides_banner_and_info_lines_but_keeps_the_summary() {
     };
 
     let normal = run(&[]);
+    assert!(normal.contains("System:") && normal.contains("Distro:"));
     assert!(normal.contains("Fast Cross-Distribution Linux System Cleaner"));
     assert!(normal.contains('ℹ'));
 
@@ -312,6 +313,11 @@ fn test_quiet_hides_banner_and_info_lines_but_keeps_the_summary() {
     assert!(!quiet.contains("Oxi Clean"), "{quiet}");
     assert!(!quiet.contains("Fast Cross-Distribution"), "{quiet}");
     assert!(!quiet.contains('ℹ'), "{quiet}");
+    assert!(
+        !quiet.contains("System:") && !quiet.contains("Distro:"),
+        "{quiet}"
+    );
+    assert!(quiet.contains("DEEP CLEAN MODE"), "{quiet}");
     assert!(quiet.contains("Total freed"), "{quiet}");
 }
 

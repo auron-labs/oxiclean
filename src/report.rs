@@ -38,10 +38,33 @@ impl Summary<'_> {
 const JSON_SCHEMA: u32 = 1;
 
 /// The detected system and the mode banners; nothing in `--json` mode.
+/// `--quiet` drops the machine's description and the dry-run banner.
 pub(crate) fn print_system_info(sys: &SystemInfo, opts: RunOptions) {
     if output::is_json() {
         return;
     }
+    if !output::is_quiet() {
+        print_machine(sys);
+        if opts.dry_run {
+            outln!();
+            outln!(
+                "  {}",
+                "⚠  DRY RUN MODE — no changes will be made".yellow().bold()
+            );
+        }
+    }
+    if opts.deep {
+        outln!();
+        outln!(
+            "  {}",
+            "⚠  DEEP CLEAN MODE — aggressive cleaning enabled"
+                .red()
+                .bold()
+        );
+    }
+}
+
+fn print_machine(sys: &SystemInfo) {
     outln!(
         "  {} {}",
         "System:".white().bold(),
@@ -72,22 +95,6 @@ pub(crate) fn print_system_info(sys: &SystemInfo, opts: RunOptions) {
             "  {} {}",
             "⚠".yellow().bold(),
             "HDD detected — cleanup may take longer".yellow()
-        );
-    }
-    if opts.dry_run && !output::is_quiet() {
-        outln!();
-        outln!(
-            "  {}",
-            "⚠  DRY RUN MODE — no changes will be made".yellow().bold()
-        );
-    }
-    if opts.deep {
-        outln!();
-        outln!(
-            "  {}",
-            "⚠  DEEP CLEAN MODE — aggressive cleaning enabled"
-                .red()
-                .bold()
         );
     }
 }

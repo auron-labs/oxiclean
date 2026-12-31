@@ -195,7 +195,8 @@ This operation never escalates privileges.
 `--json` emits one JSON object on stdout and suppresses prompts and helper
 chatter. Destructive confirmations are declined unless the required options
 are supplied. `--update` cannot be combined with JSON output. `--quiet`
-reduces informational output; `--verbose` shows helper output in human mode.
+reduces informational output, including the system description; `--verbose`
+shows helper output in human mode.
 
 The exit status is 0 when every step did what it was asked and 1 when any step
 reported a failure, including an incomplete project scan; an unusable command
