@@ -187,6 +187,7 @@ asset names are the contract `install.sh` and `src/update.rs` rely on.
 
 [CHANGELOG.md](CHANGELOG.md) tracks changes. Report issues at
 [auron-labs/oxiclean](https://github.com/auron-labs/oxiclean/issues).
+Report vulnerabilities privately, as [SECURITY.md](SECURITY.md) describes.
 
 ## License and attribution
 
