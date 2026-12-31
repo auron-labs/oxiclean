@@ -36,6 +36,8 @@ const REPO: &str = "auron-labs/oxiclean";
 
 /// Generous for a cold start of a freshly downloaded binary; `--version` itself is instant.
 const VERIFY_TIMEOUT: Duration = Duration::from_secs(10);
+const API_TIMEOUT: Duration = Duration::from_secs(30);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Deserialize)]
 struct Release {
@@ -167,22 +169,30 @@ fn user_agent() -> String {
     format!("oxiclean/{}", env!("CARGO_PKG_VERSION"))
 }
 
+/// An HTTPS-only request, redirects included, that gives up after `within`.
+fn get(url: &str, within: Duration) -> ureq::RequestBuilder<ureq::typestate::WithoutBody> {
+    ureq::get(url)
+        .header("User-Agent", &user_agent())
+        .config()
+        .https_only(true)
+        .max_redirects(5)
+        .timeout_global(Some(within))
+        .build()
+}
+
 fn fetch_latest() -> Result<Release, String> {
-    let mut resp = ureq::get(format!(
-        "https://api.github.com/repos/{REPO}/releases/latest"
-    ))
-    .header("User-Agent", &user_agent())
-    .header("Accept", "application/vnd.github+json")
-    .call()
-    .map_err(|e| e.to_string())?;
+    let url = format!("https://api.github.com/repos/{REPO}/releases/latest");
+    let mut resp = get(&url, API_TIMEOUT)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .map_err(|e| e.to_string())?;
     resp.body_mut()
         .read_json::<Release>()
         .map_err(|e| e.to_string())
 }
 
 fn download(url: &str, file: &mut File) -> Result<(), String> {
-    let mut resp = ureq::get(url)
-        .header("User-Agent", &user_agent())
+    let mut resp = get(url, DOWNLOAD_TIMEOUT)
         .call()
         .map_err(|e| e.to_string())?;
     let mut reader = resp.body_mut().as_reader();
@@ -577,6 +587,13 @@ fn run_with_backend<B: UpdateBackend>(backend: &mut B, yes: bool) -> i32 {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn download_refuses_plain_http() {
+        let mut file = tempfile::tempfile().unwrap();
+        let error = download("http://127.0.0.1:9/oxiclean", &mut file).unwrap_err();
+        assert!(error.contains("https"), "{error}");
+    }
 
     /// A private directory for replace/permission tests; reset its mode before
     /// dropping so cleanup works after a test narrows it.

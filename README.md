@@ -30,7 +30,8 @@ sh install.sh
 The installer needs `curl` or `wget` and installs to `/usr/local/bin`, requesting
 privileges when necessary. It detects architecture and libc; set
 `OXICLEAN_LIBC=gnu` or `OXICLEAN_LIBC=musl` only when detection needs overriding.
-Use `oxiclean --update` for prebuilt installs after reviewing release notes.
+Use `oxiclean --update` for prebuilt installs after reviewing release notes. It
+downloads over HTTPS only and gives up on a transfer that stalls.
 Package-manager-owned installs must be updated through their package manager.
 Source installs can be rebuilt with `cargo install --path . --locked --force`.
 
