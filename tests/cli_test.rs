@@ -3016,8 +3016,8 @@ fn test_a_dev_tool_that_is_left_out_is_neither_started_nor_cleaned() {
     );
     let uv = root.join("home/.cache/uv/entry");
     let cargo = root.join("home/.cargo/registry/cache/index/foo.crate");
-    let npm = root.join("home/.npm/_cacache/entry");
-    for file in [&uv, &cargo, &npm] {
+    let yarn = root.join("home/.yarn/berry/cache/entry");
+    for file in [&uv, &cargo, &yarn] {
         fs::create_dir_all(file.parent().unwrap()).unwrap();
         fs::write(file, b"fixture").unwrap();
     }
@@ -3029,7 +3029,7 @@ fn test_a_dev_tool_that_is_left_out_is_neither_started_nor_cleaned() {
     );
     assert!(out.status.success(), "{out:?}");
     assert!(uv.exists() && cargo.exists(), "{out:?}");
-    assert!(!npm.exists(), "{out:?}");
+    assert!(!yarn.exists(), "{out:?}");
     assert!(!root.join("home/uv-calls").exists(), "uv was started");
 }
 
