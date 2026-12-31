@@ -181,6 +181,9 @@ pub(super) struct Invocation<'a> {
 /// Run owner commands for `rows`, but only while the roots `current` resolves
 /// to are still the ones scanned. Returns the bytes freed from the rows' roots.
 ///
+/// The commands' output is captured, so each one is announced, and each row
+/// gets a result line.
+///
 /// The scope is checked once, before the first command: a command may remove
 /// its own root, which would make a re-check between commands fail for the rest
 /// of one planned sequence. A failed or timed-out command leaves the outcome
@@ -196,21 +199,34 @@ pub(super) fn run_owner(
         ctx.warn(rows[0].name);
         return 0;
     }
-    let remaining = || {
-        rows.iter()
-            .map(|row| bytes_in(&row.action_roots))
-            .sum::<u64>()
-    };
-    let before = remaining();
-    // Keeps helper chatter out of JSON output; verbose mode still shows it.
-    let ok = commands.iter().all(|command| {
-        exec::run_quiet_user(command.program, command.args, exec::OWNER_TIMEOUT, envs)
+    let before: Vec<u64> = rows.iter().map(|row| bytes_in(&row.action_roots)).collect();
+    let name = rows[0].name;
+    let failed = commands.iter().find_map(|command| {
+        let program = Path::new(command.program)
+            .file_name()
+            .map_or(command.program.into(), |file| file.to_string_lossy());
+        let line = format!("{program} {}", command.args.join(" "));
+        output::info(&format!("Cleaning {name}: {line}"));
+        // Keeps helper chatter out of JSON output; verbose mode still shows it.
+        let ok = exec::run_quiet_user(command.program, command.args, exec::OWNER_TIMEOUT, envs);
+        (!ok).then_some(line)
     });
-    if ok {
-        before.saturating_sub(remaining())
-    } else {
-        0
+    if let Some(line) = failed {
+        output::error(&format!("{name}: `{line}` failed"));
+        return 0;
     }
+    rows.iter()
+        .zip(before)
+        .map(|(row, before)| {
+            let freed = before.saturating_sub(bytes_in(&row.action_roots));
+            if freed > 0 {
+                output::success(&format!("{}: {}", row.name, output::format_size(freed)));
+            } else if row.size > 0 {
+                output::info(&format!("{}: nothing freed", row.name));
+            }
+            freed
+        })
+        .sum()
 }
 
 /// The scanned roots and the currently resolved roots are the same set, and

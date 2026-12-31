@@ -3,8 +3,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use colored::Colorize;
-
 use crate::cli::RunOptions;
 use crate::detect::AurHelper;
 use crate::{output, process, removal, roots};
@@ -295,11 +293,12 @@ where
         return 0;
     }
 
+    let mark = output::failure_count();
     let freed = manifest.remove_selected(|path, _| {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
         browser_cache_is_idle(&name, browser_running)
     });
-    output::success(&format!("Freed {}", output::format_size(freed).green()));
+    output::freed(freed, mark);
     freed
 }
 

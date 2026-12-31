@@ -152,6 +152,10 @@ line exits with 2. The JSON object carries `schema`, `status` (`ok` or `error`)
 and `errors`, a list of `{"operation", "message"}`. Project scan details stay
 under `projects`.
 
+The .NET SDK's first-run setup (banner, telemetry, development certificate,
+`PATH` edit and workload check) is switched off for the `dotnet` commands
+OxiClean runs, unless your environment already sets the variable.
+
 If an operation skips a path, check its explanation before changing permissions
 or adding privileges. Unknown ownership, active tools, protected roots, and
 read-only mounts can deliberately prevent cleanup. A failed helper's stderr is

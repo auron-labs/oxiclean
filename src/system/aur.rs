@@ -81,6 +81,7 @@ fn clean_helper(h: &AurHelper, cache_root: &roots::UserCacheRoot, opts: RunOptio
         return 0;
     };
     let cache_dir = cache_base.join(h.bin);
+    let mark = output::failure_count();
     let size_before = removal::dir_size(&cache_dir);
 
     match h.clean {
@@ -118,16 +119,22 @@ fn clean_helper(h: &AurHelper, cache_root: &roots::UserCacheRoot, opts: RunOptio
     }
 
     let freed = size_before.saturating_sub(removal::dir_size(&cache_dir));
-    if freed > 0 {
-        output::success(&format!(
-            "{} — freed {}",
-            h.bin,
-            output::format_size(freed).green()
-        ));
-    } else {
-        output::success(&format!("{} — already clean", h.bin));
+    if let Some(line) = helper_summary(h.bin, freed, output::failure_count() > mark) {
+        output::success(&line);
     }
     freed
+}
+
+/// "Already clean" is not said over a failure that left the cache as it was.
+fn helper_summary(bin: &str, freed: u64, failed: bool) -> Option<String> {
+    if freed > 0 {
+        Some(format!(
+            "{bin} — freed {}",
+            output::format_size(freed).green()
+        ))
+    } else {
+        (!failed).then(|| format!("{bin} — already clean"))
+    }
 }
 
 /// A manual-prune target only when it remains an owned, canonical directory
@@ -262,6 +269,16 @@ mod tests {
         assert!(cache.join("aura/builds").is_dir());
         assert_eq!(fs::read_dir(cache.join("aura/builds")).unwrap().count(), 0);
         assert!(cache.join("aura/snapshots/restore.json").is_file());
+    }
+
+    #[test]
+    fn test_a_helper_that_failed_is_not_called_already_clean() {
+        assert_eq!(
+            helper_summary("paru", 0, false).as_deref(),
+            Some("paru — already clean")
+        );
+        assert_eq!(helper_summary("paru", 0, true), None);
+        assert!(helper_summary("paru", 4096, true).is_some_and(|line| line.contains("freed")));
     }
 
     #[test]

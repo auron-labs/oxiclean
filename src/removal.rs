@@ -10,6 +10,8 @@ use std::time::{Duration, SystemTime};
 
 use rustix::fs::{FileType, Stat};
 
+use crate::output;
+
 /// Whether something last touched at `latest` is at least `threshold` old at
 /// `now`. A timestamp in the future is never stale.
 pub(crate) fn is_stale(now: SystemTime, latest: SystemTime, threshold: Duration) -> bool {
@@ -325,8 +327,11 @@ impl MeasuredContents {
     }
 
     /// Remove matching entries accepted by a final no-follow metadata check.
+    /// Entries that could not be removed are reported as one error.
     pub(crate) fn remove_selected(self, mut remove: impl FnMut(&Path, &Metadata) -> bool) -> u64 {
         let mut freed = 0u64;
+        let mut failed = 0usize;
+        let mut first_failure = None;
         for entry in self.entries {
             if !self.root_identity.is_at(&self.root) {
                 break;
@@ -341,6 +346,14 @@ impl MeasuredContents {
                     } else {
                         fs::remove_file(&entry.path)
                     };
+                    if let Err(error) = &result {
+                        if error.kind() != io::ErrorKind::NotFound {
+                            failed += 1;
+                            first_failure.get_or_insert_with(|| {
+                                format!("{}: {error}", entry.path.display())
+                            });
+                        }
+                    }
                     if result.is_ok() {
                         RemovalObservation::Removed
                     } else if entry.identity.kind == FileKind::Directory
@@ -364,6 +377,12 @@ impl MeasuredContents {
                 Err(_) => RemovalObservation::Unknown,
             };
             freed = freed.saturating_add(credited_bytes(entry.usage.bytes, observation));
+        }
+        if let Some(first) = first_failure {
+            output::error(&format!(
+                "Could not remove {failed} item(s) in {}: {first}",
+                self.root.display()
+            ));
         }
         freed
     }

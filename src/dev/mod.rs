@@ -566,11 +566,12 @@ pub(crate) fn run(opts: RunOptions) -> u64 {
         return 0;
     }
 
+    let mark = output::failure_count();
     let freed: u64 = caches
         .chunk_by_mut(|a, b| std::ptr::eq(a.tool, b.tool))
         .map(|rows| clean_group(rows, &ctx))
         .sum();
-    output::success(&format!("Freed {}", output::format_size(freed).green()));
+    output::freed(freed, mark);
     freed
 }
 

@@ -400,6 +400,19 @@ fn spawn_reader(mut pipe: impl Read + Send + 'static) -> mpsc::Receiver<io::Resu
     receiver
 }
 
+/// Keeps a cleanup run from triggering the .NET SDK's first-command setup:
+/// the banner, telemetry, a development certificate, a `PATH` edit and a
+/// workload check, each with its own switch.
+const DOTNET_DEFAULTS: [(&str, &str); 6] = [
+    ("DOTNET_NOLOGO", "1"),
+    ("DOTNET_CLI_TELEMETRY_OPTOUT", "1"),
+    ("DOTNET_GENERATE_ASPNET_CERTIFICATE", "false"),
+    ("DOTNET_ADD_GLOBAL_TOOLS_TO_PATH", "false"),
+    ("DOTNET_SKIP_WORKLOAD_INTEGRITY_CHECK", "1"),
+    // Read by older SDKs only.
+    ("DOTNET_SKIP_FIRST_TIME_EXPERIENCE", "1"),
+];
+
 /// Run a user-PATH tool to completion within `timeout`, capturing both pipes.
 ///
 /// The child gets the inherited `$PATH`, `/` as its working directory and a
@@ -415,6 +428,10 @@ pub(crate) fn run_user_command<S: AsRef<OsStr>>(
 ) -> Option<UserCommandOutput> {
     let target = resolve_user(cmd)?;
     let mut command = Command::new(target);
+    if Path::new(cmd).file_name() == Some(OsStr::new("dotnet")) {
+        let unset = |(key, _): &(&str, &str)| env::var_os(key).is_none();
+        command.envs(DOTNET_DEFAULTS.into_iter().filter(unset));
+    }
     command
         .args(args)
         .envs(envs.iter().copied())
@@ -509,7 +526,13 @@ pub(crate) fn run_quiet_user(
         let _ = io::stdout().write_all(&output.stdout);
         let _ = io::stderr().write_all(&output.stderr);
     } else if !output.success {
-        replay_stderr(&output.stderr);
+        // MSBuild-based tools report errors on stdout.
+        let explanation = if output.stderr.trim_ascii().is_empty() {
+            &output.stdout
+        } else {
+            &output.stderr
+        };
+        replay_stderr(explanation);
     }
     output.success
 }

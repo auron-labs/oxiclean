@@ -91,9 +91,10 @@ fn trash_at_home(home: &Path, data_home: Option<&Path>, dry_run: bool) -> u64 {
         return 0;
     }
 
+    let mark = output::failure_count();
     let freed = remove_trash_manifests(home, manifests);
 
-    output::success(&format!("Freed {}", output::format_size(freed).green()));
+    output::freed(freed, mark);
     freed
 }
 

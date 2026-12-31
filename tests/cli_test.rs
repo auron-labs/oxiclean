@@ -1244,7 +1244,7 @@ fn test_bun_owner_failure_frees_nothing_and_never_deletes_directly() {
         .args(["--dev", "--deep", "--yes", "--json"])
         .output()
         .unwrap();
-    assert!(result.status.success(), "{result:?}");
+    assert_eq!(result.status.code(), Some(1), "{result:?}");
     let report: serde_json::Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["operations"]["dev"], 0);
     assert!(
@@ -1360,7 +1360,11 @@ fn test_corepack_missing_or_failing_owner_preserves_cache_and_reports_zero() {
             .output()
             .unwrap();
 
-        assert!(output.status.success(), "{label}: {output:?}");
+        assert_eq!(
+            output.status.code(),
+            Some(i32::from(owner_fails)),
+            "{label}: {output:?}"
+        );
         let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
         assert_eq!(report["operations"]["dev"], 0, "{label}");
         assert!(entry.exists(), "{label}: cache was deleted directly");
@@ -2353,4 +2357,123 @@ fn test_a_refused_root_fails_even_a_dry_run_and_only_its_operation_is_blamed() {
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["status"], "error", "{report}");
     assert_eq!(report["schema"], 1, "{report}");
+}
+
+/// A `uv` whose cache holds one unused file of 7 bytes and whose `cache clean`
+/// runs `clean`.
+fn fake_uv(root: &Path, clean: &str) -> (PathBuf, PathBuf) {
+    let cache = root.join("home/.cache/uv");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(cache.join("entry"), b"fixture").unwrap();
+    let bin = fake_tool(
+        root,
+        "uv",
+        &format!(
+            "#!/bin/sh\ncase \"$*\" in\n  'cache dir') printf '%s\\n' '{}' ;;\n  'cache clean') {clean} ;;\nesac\n",
+            cache.display()
+        ),
+    );
+    (bin, cache.join("entry"))
+}
+
+fn uv_clean(clean: &str, mode: &[&str]) -> std::process::Output {
+    let root = temp_root();
+    let (bin, _) = fake_uv(&root, clean);
+    isolated_command(&root, &bin, NO_ENVS)
+        .args(["--dev", "--deep", "--yes"])
+        .args(mode)
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn test_a_failed_owner_command_is_named_explained_and_not_followed_by_freed() {
+    // MSBuild-based tools report errors on stdout only.
+    let clean = "echo 'disk on fire'; exit 2";
+    let output = uv_clean(clean, &[]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for expected in [
+        "Cleaning uv: uv cache clean",
+        "uv: `uv cache clean` failed",
+        "disk on fire",
+    ] {
+        assert!(stdout.contains(expected), "missing {expected}: {stdout}");
+    }
+    assert!(!stdout.contains("Freed"), "{stdout}");
+
+    let output = uv_clean(clean, &["--json"]);
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(
+        report["errors"],
+        serde_json::json!([{"operation": "dev", "message": "uv: `uv cache clean` failed"}])
+    );
+}
+
+#[test]
+fn test_each_owner_cleaned_cache_gets_a_result_line() {
+    // `$PATH` holds only the fake tools.
+    for (clean, result, total) in [
+        ("/bin/rm \"$HOME/.cache/uv/entry\"", "uv: 7 B", "Freed 7 B"),
+        ("echo chatter", "uv: nothing freed", "Freed 0 B"),
+    ] {
+        let output = uv_clean(clean, &[]);
+        assert_eq!(output.status.code(), Some(0), "{output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains(result), "{stdout}");
+        assert!(stdout.contains(total), "{stdout}");
+        assert!(!stdout.contains("chatter"), "{stdout}");
+    }
+}
+
+#[test]
+fn test_dotnet_first_run_setup_is_off_unless_the_caller_chose_otherwise() {
+    let root = temp_root();
+    let log = root.join("dotnet.log");
+    let bin = fake_tool(
+        &root,
+        "dotnet",
+        "#!/bin/sh\necho \"$DOTNET_NOLOGO $DOTNET_GENERATE_ASPNET_CERTIFICATE $DOTNET_CLI_TELEMETRY_OPTOUT\" >> \"$DOTNET_LOG\"\n",
+    );
+
+    let output = isolated_command(
+        &root,
+        &bin,
+        [
+            ("DOTNET_LOG", log.as_os_str()),
+            ("DOTNET_CLI_TELEMETRY_OPTOUT", "0".as_ref()),
+        ],
+    )
+    .args(["--dev", "--dry-run"])
+    .output()
+    .unwrap();
+
+    assert!(output.status.success(), "{output:?}");
+    let calls = fs::read_to_string(&log).unwrap();
+    assert!(!calls.is_empty());
+    assert!(calls.lines().all(|line| line == "1 false 0"), "{calls}");
+}
+
+#[test]
+fn test_a_cache_that_cannot_be_removed_is_an_error_and_not_freed() {
+    if !permissions_enforced() {
+        return;
+    }
+    let root = temp_root();
+    let locked = root.join("home/.cache/app");
+    fs::create_dir_all(&locked).unwrap();
+    fs::write(locked.join("data"), b"fixture").unwrap();
+    make_old(&[&locked.join("data"), &locked]);
+    let _guard = ModeGuard::set(&locked, 0o500, 0o755);
+
+    let output = isolated_command(&root, &root.join("bin"), NO_ENVS)
+        .args(["--cache", "--yes"])
+        .output()
+        .unwrap();
+
+    assert_eq!(output.status.code(), Some(1), "{output:?}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("Could not remove 1 item(s)"), "{stdout}");
+    assert!(!stdout.contains("Freed 0 B"), "{stdout}");
 }

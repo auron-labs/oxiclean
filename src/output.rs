@@ -188,6 +188,14 @@ pub(crate) fn error(msg: &str) {
     outln!("    {} {}", "✘".red().bold(), msg);
 }
 
+/// Close a cleanup with what it freed. Freeing nothing after a failure since
+/// `mark` (an earlier [`failure_count`]) is not a success, so nothing is said.
+pub(crate) fn freed(bytes: u64, mark: usize) {
+    if bytes > 0 || failure_count() == mark {
+        success(&format!("Freed {}", format_size(bytes).green()));
+    }
+}
+
 // Info, skip and detail lines are chatter: quiet mode hides them too.
 
 pub(crate) fn info(msg: &str) {

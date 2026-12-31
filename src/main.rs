@@ -113,8 +113,8 @@ fn main() {
         errors.extend(failures_of(op, mark));
     }
     if let Some(root) = &projects_root {
-        let report = projects::run(cli.projects_min_age.0, opts, root, command_time);
         let mark = output::failure_count();
+        let report = projects::run(cli.projects_min_age.0, opts, root, command_time);
         projects::print_report(&report);
         errors.extend(failures_of(Op::Projects, mark));
         results.push((Op::Projects, report.bytes()));
