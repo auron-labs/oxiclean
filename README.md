@@ -114,6 +114,10 @@ what it left out or removed. If `$HOME` is then not root's alone (`sudo -E`, or
 a sudoers file that keeps `HOME`), `--cache`, `--trash`, `--dev`, `--aur` and
 `--flatpak` are not run and the run fails; run them as that user.
 
+`--cache` also keeps model weights (Hugging Face, torch, whisper) and
+application data stored there: JetBrains and Android Studio (`~/.cache/Google`)
+Local History, and Vim's swap, undo and backup files.
+
 A cache directory is only emptied if it is yours and plainly a cache. Home,
 system directories, `~/.config`, `~/.local/share`, `~/.ssh`, Documents,
 Downloads and the like, and the directories the XDG config, data, state and

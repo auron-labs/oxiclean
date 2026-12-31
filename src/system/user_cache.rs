@@ -18,17 +18,23 @@ use crate::{output, process, removal, roots};
 //     `--dev` owns and cleans with the correct per-tool command. When one of
 //     these is present we skip it here and print a single hint pointing the
 //     user at `--dev`.
-//   * `PROTECTED_STATE_DIRS` — cache-adjacent state no cleaner owns; kept
-//     silently.
+//   * `PROTECTED_STATE_DIRS` — application data that is not a cache and that no
+//     cleaner owns; kept silently.
 
 /// Model-weight caches: multi-GB downloads a user grabbed on purpose (nobody
 /// clears a 40 GB model as routine cleanup). Not "leftovers", and not something
 /// `--dev` touches either — so `--cache` keeps them silently.
-const PROTECTED_MODEL_DIRS: &[&str] = &["huggingface", "torch"];
+const PROTECTED_MODEL_DIRS: &[&str] = &["huggingface", "torch", "whisper"];
 
-/// Cache-adjacent state that no cleaner owns. Keep it silently rather than
-/// suggesting `--dev`, which cannot clean the whole tree safely.
-const PROTECTED_STATE_DIRS: &[&str] = &["codex-runtimes"];
+/// State in the cache dir that no cleaner owns. Keep it silently rather than
+/// suggesting `--dev`, which cannot clean these trees safely. Names are spelled
+/// as the applications create them.
+///
+/// * `JetBrains`, and `Google` for Android Studio: the IDEs' Local History lives
+///   there.
+/// * `vim`: swap, undo and backup files (Arch's `vim-runtime` points them here),
+///   which are how unsaved edits come back after a crash.
+const PROTECTED_STATE_DIRS: &[&str] = &["codex-runtimes", "JetBrains", "Google", "vim"];
 
 /// Cache directories that hold a running browser's live profile data, with the
 /// process names that mean the browser is running.
@@ -426,6 +432,33 @@ mod tests {
         for kept in ["huggingface", "codex-runtimes"] {
             assert!(skipped.contains(&kept.to_string()), "{kept}");
             assert!(cache.join(kept).is_dir(), "{kept}");
+        }
+    }
+
+    #[test]
+    fn test_application_state_and_model_weights_are_kept_by_exact_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cache = tmp.path();
+        let kept = [
+            "whisper/small.pt",
+            "JetBrains/IntelliJIdea2026.1/LocalHistory/changes.storageData",
+            "Google/AndroidStudio2025.2/LocalHistory/changes.storageData",
+            "vim/swap/%home%u%notes.txt.swp",
+        ];
+        // Other applications' caches, with names close to the protected ones.
+        let disposable = ["google-chrome/Default/Cache/data_0", "vimb/webkit/cache"];
+        for file in kept.iter().chain(&disposable) {
+            write(cache.join(file), 8);
+        }
+
+        let (_, skipped) = clean(cache, &base_protected_names(&[], false), Some(false));
+
+        assert_eq!(skipped.len(), 4, "{skipped:?}");
+        for file in kept {
+            assert!(cache.join(file).is_file(), "{file}");
+        }
+        for file in disposable {
+            assert!(!cache.join(file).exists(), "{file}");
         }
     }
 
