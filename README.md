@@ -95,6 +95,13 @@ System tools, `sudo` and `doas` are only run from system directories, including
 installed elsewhere keeps its cache but is not run; aura, which is cleaned by
 hand, is.
 
+A cache directory is only emptied if it is yours and plainly a cache. Home,
+system directories, `~/.config`, `~/.local/share`, `~/.ssh`, Documents,
+Downloads and the like, and the directories the XDG config, data, state and
+runtime variables name are refused. So is a directory outside your home that
+others can write to. If `XDG_CACHE_HOME` moves the user cache somewhere else,
+`--cache` asks before cleaning it, or needs `--yes` (always with `--json`).
+
 `--skip` requires `--all` or `--full`. Accepted names are `cache`, `packages`,
 `orphans`, `aur`, `flatpak`, `snap`, `journal`, `trash`, `coredumps`, and `tmp`,
 plus `dev`, `docker` and `trim` with `--full`.

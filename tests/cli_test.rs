@@ -3,6 +3,7 @@ mod common;
 
 use common::*;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -2545,4 +2546,74 @@ fn test_a_deno_dir_naming_the_home_directory_is_left_alone() {
 
     assert!(output.status.success(), "{output:?}");
     assert!(project.exists());
+}
+
+/// An old, unprotected entry in a cache that `XDG_CACHE_HOME` moved.
+fn moved_cache(root: &Path) -> (PathBuf, PathBuf) {
+    let cache = root.join("moved-cache");
+    let entry = cache.join("stale");
+    fs::create_dir_all(&cache).unwrap();
+    fs::write(&entry, b"cached").unwrap();
+    make_old(&[&entry]);
+    (cache, entry)
+}
+
+fn run_cache(root: &Path, cache: &Path, args: &[&str], answer: &str) -> std::process::Output {
+    let mut child = isolated_command(root, &root.join("bin"), [("XDG_CACHE_HOME", cache)])
+        .arg("--cache")
+        .args(args)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(answer.as_bytes())
+        .unwrap();
+    child.wait_with_output().unwrap()
+}
+
+#[test]
+fn test_a_moved_cache_is_cleaned_only_after_a_yes() {
+    for (args, answer, cleaned, status) in [
+        (&[][..], "", false, 0),
+        (&[][..], "n\n", false, 0),
+        (&[][..], "y\n", true, 0),
+        (&["--yes"][..], "", true, 0),
+        (&["--json"][..], "y\n", false, 1),
+        (&["--json", "--yes"][..], "", true, 0),
+        (&["--dry-run"][..], "", false, 0),
+    ] {
+        let root = temp_root();
+        let (cache, entry) = moved_cache(&root);
+        let output = run_cache(&root, &cache, args, answer);
+
+        assert_eq!(output.status.code(), Some(status), "{args:?}: {output:?}");
+        assert_eq!(!entry.exists(), cleaned, "{args:?} {answer:?}: {output:?}");
+    }
+}
+
+#[test]
+fn test_cache_refuses_settings_and_state_directories() {
+    let root = temp_root();
+    let config = root.join("home/.config");
+    let state = root.join("state");
+    for dir in [&config, &state] {
+        fs::create_dir_all(dir).unwrap();
+        let entry = dir.join("keep");
+        fs::write(&entry, b"settings").unwrap();
+        make_old(&[&entry]);
+
+        let output = isolated_command(&root, &root.join("bin"), [("XDG_CACHE_HOME", dir)])
+            .env("XDG_STATE_HOME", &state)
+            .args(["--cache", "--yes"])
+            .output()
+            .unwrap();
+
+        assert_eq!(output.status.code(), Some(1), "{output:?}");
+        assert!(entry.exists(), "{} was emptied", dir.display());
+    }
 }

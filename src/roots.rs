@@ -106,6 +106,8 @@ pub(crate) enum UserCacheRootReason {
     ProtectedPath,
     BroadPath,
     HomeOrAncestor,
+    Reserved,
+    WritableByOthers,
     CanonicalMismatch,
     CannotInspect,
 }
@@ -170,8 +172,38 @@ fn validate_user_cache_root_for_uid(cache: &Path, home: &Path, uid: u32) -> User
     if metadata.uid() != uid {
         return UserCacheRoot::Unsafe(UserCacheRootReason::NotOwned);
     }
+    if is_reserved(&canonical, &home) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::Reserved);
+    }
+    // Every default location is under HOME, so a root outside it was named by
+    // the environment or a tool.
+    if !canonical.starts_with(&home) && is_writable_by_others(&metadata) {
+        return UserCacheRoot::Unsafe(UserCacheRootReason::WritableByOthers);
+    }
 
     UserCacheRoot::Safe(canonical)
+}
+
+/// Whether `root` is itself a directory of settings, data, keys or personal
+/// files. Only the directory: what lies under one may well be a cache.
+fn is_reserved(root: &Path, home: &Path) -> bool {
+    RESERVED_UNDER_HOME
+        .iter()
+        .map(|dir| home.join(dir))
+        .chain(
+            RESERVED_ENV
+                .iter()
+                .filter_map(|var| env_path(var))
+                .filter(|dir| dir.is_absolute()),
+        )
+        .any(|dir| fs::canonicalize(dir).is_ok_and(|dir| dir == root))
+}
+
+/// World-writable, or writable by a group other than the caller's own.
+fn is_writable_by_others(metadata: &fs::Metadata) -> bool {
+    let mode = metadata.mode();
+    mode & 0o002 != 0
+        || (mode & 0o020 != 0 && metadata.gid() != rustix::process::getegid().as_raw())
 }
 
 fn validate_home_boundary(home: &Path, uid: u32) -> Result<PathBuf, UserCacheRootReason> {
@@ -243,6 +275,31 @@ fn inspect_path_without_symlinks(path: &Path) -> Result<bool, UserCacheRootReaso
     Ok(true)
 }
 
+const RESERVED_UNDER_HOME: &[&str] = &[
+    ".config",
+    ".local",
+    ".local/share",
+    ".local/state",
+    ".gnupg",
+    ".ssh",
+    "Desktop",
+    "Documents",
+    "Downloads",
+    "Music",
+    "Pictures",
+    "Public",
+    "Templates",
+    "Videos",
+];
+
+/// Variables naming directories that are never a cache.
+const RESERVED_ENV: &[&str] = &[
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+];
+
 /// System trees no cleaner may operate in, cache or project.
 const SYSTEM_TREES: &[&str] = &[
     "/etc",
@@ -258,6 +315,7 @@ const SYSTEM_TREES: &[&str] = &[
     "/var/cache",
     "/var/spool",
     "/lost+found",
+    "/nix/store",
 ];
 
 /// `/usr` trees that hold the distribution's files. A cache root may not be
@@ -309,7 +367,7 @@ pub(crate) fn is_protected_projects_root(root: &Path) -> bool {
 
 fn is_broad_root(path: &Path) -> bool {
     [
-        "/", "/tmp", "/var/tmp", "/mnt", "/media", "/srv", "/opt", "/home", "/var",
+        "/", "/tmp", "/var/tmp", "/mnt", "/media", "/srv", "/opt", "/home", "/var", "/nix",
     ]
     .iter()
     .any(|root| path == Path::new(root))
@@ -444,6 +502,59 @@ mod tests {
             validate_user_cache_root_for_uid(&cache, &home, effective_uid()),
             UserCacheRoot::Safe(fs::canonicalize(&cache).unwrap())
         );
+    }
+
+    #[test]
+    fn test_destructive_cache_root_rejects_reserved_directories_but_not_what_is_under_them() {
+        let (_base, home, _) = cache_root_fixture();
+        let trash = home.join(".local/share/Trash/files");
+        fs::create_dir_all(&trash).unwrap();
+
+        for reserved in [
+            ".config",
+            ".local",
+            ".local/share",
+            ".local/state",
+            ".ssh",
+            ".gnupg",
+            "Documents",
+            "Downloads",
+            "Desktop",
+        ] {
+            let dir = home.join(reserved);
+            fs::create_dir_all(&dir).unwrap();
+            assert_eq!(
+                validate_user_cache_root(&dir, &home),
+                UserCacheRoot::Unsafe(UserCacheRootReason::Reserved),
+                "{reserved}"
+            );
+        }
+        assert_eq!(
+            validate_user_cache_root(&trash, &home),
+            UserCacheRoot::Safe(fs::canonicalize(&trash).unwrap())
+        );
+    }
+
+    #[test]
+    fn test_destructive_cache_root_outside_home_must_not_be_writable_by_others() {
+        use crate::test_support::ModeGuard;
+
+        let (base, home, _) = cache_root_fixture();
+        let outside = base.path().join("shared");
+        fs::create_dir_all(&outside).unwrap();
+        for (mode, safe) in [(0o700, true), (0o775, true), (0o777, false)] {
+            let _mode = ModeGuard::set(&outside, mode, 0o700);
+            let expected = if safe {
+                UserCacheRoot::Safe(fs::canonicalize(&outside).unwrap())
+            } else {
+                UserCacheRoot::Unsafe(UserCacheRootReason::WritableByOthers)
+            };
+            assert_eq!(
+                validate_user_cache_root(&outside, &home),
+                expected,
+                "{mode:o}"
+            );
+        }
     }
 
     #[test]

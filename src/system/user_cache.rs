@@ -1,4 +1,5 @@
 use std::cell::RefCell;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -135,7 +136,41 @@ pub(crate) fn user_cache(opts: RunOptions, helpers: &[AurHelper], aur_running: b
     if recent > 0 && manifest.bytes() == 0 {
         return 0;
     }
+    let standard = roots::home_join(".cache").and_then(|dir| fs::canonicalize(dir).ok());
+    if standard.as_deref() != Some(cache.as_path()) && manifest.bytes() > 0 {
+        if opts.dry_run {
+            output::info(&format!(
+                "XDG_CACHE_HOME moves the cache to {}; a real run asks first (or needs --yes)",
+                cache.display()
+            ));
+        } else if !relocated_cache_allowed(&cache, opts.yes) {
+            return 0;
+        }
+    }
     remove_cache(manifest, opts.dry_run, &mut browser_running)
+}
+
+/// Nothing but the environment says a moved cache is one, so emptying it needs
+/// an answer. `--json` has nobody to ask.
+fn relocated_cache_allowed(cache: &Path, yes: bool) -> bool {
+    if yes {
+        return true;
+    }
+    if output::is_json() {
+        output::error(&format!(
+            "XDG_CACHE_HOME points to {}; not cleaned without --yes",
+            cache.display()
+        ));
+        return false;
+    }
+    let allowed = output::confirm(&format!(
+        "XDG_CACHE_HOME points to {}. Clean what is inside it? [y/N]:",
+        cache.display()
+    ));
+    if !allowed {
+        output::skip("Left alone");
+    }
+    allowed
 }
 
 /// The names to protect inside the cache base: the static lists, the cache dirs

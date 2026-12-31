@@ -208,13 +208,9 @@ pub(super) static CARGO_GIT_DB: Tool = Tool {
 
 fn go_modcache() -> Option<Vec<PathBuf>> {
     if roots::env_path("GOMODCACHE").is_none() {
+        // Go downloads modules under the first GOPATH entry only.
         if let Some(gopath) = env_path_list("GOPATH") {
-            return Some(
-                gopath
-                    .into_iter()
-                    .map(|path| path.join("pkg/mod"))
-                    .collect(),
-            );
+            return Some(vec![gopath[0].join("pkg/mod")]);
         }
     }
     locate(
@@ -530,6 +526,21 @@ mod tests {
             parse_mise_prunable(r#"{"zig":[{"install_path":"zig","installed":true}]}"#).is_none()
         );
         assert!(parse_mise_prunable("mise ERROR").is_none());
+    }
+
+    #[test]
+    fn a_gopath_list_names_one_module_cache() {
+        let Some(root) = isolated(
+            concat!(module_path!(), "::a_gopath_list_names_one_module_cache"),
+            "",
+            |root| {
+                let list = std::env::join_paths([root.join("one"), root.join("two")]).unwrap();
+                vec![("GOPATH", list)]
+            },
+        ) else {
+            return;
+        };
+        assert_eq!(go_modcache(), Some(vec![root.join("one/pkg/mod")]));
     }
 
     #[test]
